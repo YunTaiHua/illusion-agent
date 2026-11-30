@@ -40,6 +40,7 @@ import type {
   BrowserPickResult,
   PendingToolCall,
   PluginSnapshot,
+  HookEntry,
   PreviewTab,
   RuleSnapshot,
   SessionFileItem,
@@ -416,6 +417,8 @@ export interface WebSocketSessionState {
   skills: SkillSnapshot[];
   plugins: PluginSnapshot[];
   rules: RuleSnapshot[];
+  /** 钩子声明全量清单（web_resources，随目录联动；设置页钩子 Tab 数据源） */
+  hookEntries: HookEntry[];
   /** 智能体与后台任务列表（web_agent_tasks，随会话隔离；右栏 Agents 区块数据源） */
   agentTasks: AgentTaskItem[];
   /** 文件树缓存：目录相对路径 → 子条目（'' 为根；懒加载，右栏 Files 区块数据源） */
@@ -671,6 +674,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const [skills, setSkills] = useState<SkillSnapshot[]>([]);
   const [plugins, setPlugins] = useState<PluginSnapshot[]>([]);
   const [rules, setRules] = useState<RuleSnapshot[]>([]);
+  const [hookEntries, setHookEntries] = useState<HookEntry[]>([]);
   // === 右栏扩展：智能体与任务 / 文件树 / Git 状态 / 文件预览 ===
   const [agentTasks, setAgentTasks] = useState<AgentTaskItem[]>([]);
   const [fileTree, setFileTree] = useState<Record<string, FileTreeNode[]>>({});
@@ -1684,6 +1688,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     setMcpServers([]);
     setPlugins([]);
     setRules([]);
+    setHookEntries([]);
     clearSessionScopedData();
     setFileTree({});
     setFileTreeLoadingPaths([]);
@@ -2421,7 +2426,13 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         setPlugins((res.plugins as PluginSnapshot[]) ?? []);
         setRules((res.rules as RuleSnapshot[]) ?? []);
         setMcpServers((res.mcp_servers as McpServerSnapshot[]) ?? []);
+        setHookEntries(res.hooks ?? []);
         setResourcesCwd(evt.cwd ?? null);
+        return;
+      }
+      if (evt.type === 'web_module_toggle_error') {
+        // 模块启停失败属于一次设置面板操作，保留当前对话的流式内容和运行状态。
+        if (evt.message) onCommandResultRef.current?.(evt.message, 'error');
         return;
       }
       if (evt.type === 'browser_state') {
@@ -2742,6 +2753,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       // 全局状态
       tasks, builtinCommands, mcpServers, skills, rules, modelOptions,
       plugins: connected && resourcesMatchView && !awaitingNewSession ? plugins : [],
+      hookEntries: connected && resourcesMatchView && !awaitingNewSession ? hookEntries : [],
       slashCommands: view?.cwd && resourcesCwd && view.cwd !== resourcesCwd ? EMPTY_SLASH_COMMANDS : slashCommands,
       agentTasks, fileTree, fileTreeLoadingPaths, gitStatus, gitLoading,
       sessionFiles, sessionFilesLoading,

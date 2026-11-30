@@ -15,7 +15,7 @@
  * @module RightPanel
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import { useTheme, type Theme } from '../hooks/useTheme';
 import AutoScrollText from './AutoScrollText';
@@ -277,7 +277,7 @@ export default function RightPanel({
         {skills.filter((s) => s.kind !== 'command').length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_skills')}</div>
         ) : skills.filter((s) => s.kind !== 'command').map((s) => (
-          <ItemRow key={s.name} name={s.name} description={s.description} tag={s.source === 'project' ? 'P' : undefined} />
+          <ItemRow key={s.name} lang={lang} name={s.name} description={s.description} tag={s.source === 'project' ? 'P' : undefined} disabled={s.enabled === false} />
         ))}
       </CollapsibleSection>
 
@@ -296,7 +296,7 @@ export default function RightPanel({
         {mcpServers.length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_mcp')}</div>
         ) : mcpServers.map((s) => (
-          <ItemRow key={s.name} name={s.name} description={s.state} tag={s.tool_count != null ? `${s.tool_count}t` : undefined} />
+          <ItemRow key={s.name} lang={lang} name={s.name} description={s.state} tag={s.tool_count != null ? `${s.tool_count}t` : undefined} disabled={s.enabled === false} />
         ))}
       </CollapsibleSection>
 
@@ -334,7 +334,7 @@ export default function RightPanel({
         {rules.length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_rules')}</div>
         ) : rules.map((r) => (
-          <ItemRow key={`${r.source}-${r.name}`} name={r.name} description="" tag={r.source === 'project' ? 'P' : undefined} />
+          <ItemRow key={`${r.source}-${r.name}`} lang={lang} name={r.name} description="" tag={r.source === 'project' ? 'P' : undefined} disabled={r.enabled === false} />
         ))}
       </CollapsibleSection>
       </>
@@ -539,7 +539,7 @@ export function CollapsibleSection({
 
 // ---- 单行项目 ----
 
-function ItemRow({ name, description, tag }: { name: string; description: string; tag?: string }) {
+function ItemRow({ lang, name, description, tag, disabled }: { lang: UiLanguage; name: string; description: string; tag?: string; disabled?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const hasDesc = !!description?.trim();
 
@@ -552,9 +552,12 @@ function ItemRow({ name, description, tag }: { name: string; description: string
         className={`as-host w-[calc(100%_+_1rem)] flex items-center gap-2 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors ${hasDesc ? 'glass-option-hover cursor-pointer' : 'cursor-default'}`}
         title={hasDesc ? description : name}
       >
-        <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
+        <AutoScrollText trigger="parent" className={`font-medium flex-1 min-w-0 text-left ${disabled ? 'text-content-disabled' : 'text-content-primary'}`}>
           {name}
         </AutoScrollText>
+        {disabled && (
+          <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
+        )}
         {tag && (
           <span className="text-[10px] text-primary/80 bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{tag}</span>
         )}
@@ -577,14 +580,18 @@ function PluginRow({ plugin, lang, onToggle }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const [pending, setPending] = useState(false);
+  /** 乐观值：点击立即翻转，资源快照回推后以服务端状态为准 */
+  const [optimistic, setOptimistic] = useState<boolean | null>(null);
+  useEffect(() => { setOptimistic(null); }, [plugin.enabled]);
   const hasDesc = !!plugin.description?.trim();
 
   const handleToggle = (v: boolean) => {
     if (!onToggle) return;
+    setOptimistic(v);
     setPending(true);
     onToggle(plugin, v);
-    // 乐观更新：资源快照回推后由父层刷新 enabled；此处仅短暂禁用防连点
-    setTimeout(() => setPending(false), 600);
+    setTimeout(() => setPending(false), 300);
+    window.setTimeout(() => setOptimistic((cur) => (cur === v ? null : cur)), 2000);
   };
 
   return (
@@ -605,7 +612,7 @@ function PluginRow({ plugin, lang, onToggle }: {
           <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
         )}
         <ToggleSwitch
-          checked={plugin.enabled}
+          checked={optimistic ?? plugin.enabled}
           onChange={handleToggle}
           disabled={!onToggle || pending}
           label={plugin.name}

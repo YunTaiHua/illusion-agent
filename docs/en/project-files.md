@@ -2,7 +2,7 @@
 
 ## Project plugin permissions
 
-`<project>/.illusion/permissions.json` stores the `enabled_plugins` map for plugins installed in that project. Its `denied_plugins` list blocks named plugins from any source within the workspace, and `["*"]` blocks all plugins. A deny takes precedence over a `true` switch. The Web switch and terminal `/plugin enable` or `/plugin disable` commands choose the settings file by installation scope. See [Plugin Enable/Disable](extensions.md#plugin-enabledisable).
+`<project>/.illusion/permissions.json` stores the `enabled_plugins` map for plugins installed in that project; it also acts as the project policy layer for plugins from any source, overriding user-level values for the same name. The Web switch and terminal `/plugin enable` or `/plugin disable` commands choose the settings file by installation scope. See [Plugin Enable/Disable](extensions.md#plugin-enabledisable).
 
 ## AI Instruction Files (CLAUDE.md / ILLUSION.md / AGENTS.md)
 
@@ -147,7 +147,7 @@ Memory entries can be managed through:
 ### Enable/Disable & Custom Directory
 
 - `settings.json` → `memory.enabled: false` fully disables the memory system (no prompt injection, no search, no background extraction)
-- Project `permissions.json` → `denied_memory: true` disables memory for a single project
+- Project `permissions.json` → `enabled_memory: false` disables memory for a single project
 - `settings.json` → `memory.directory: "~/my-memory"` sets a custom memory directory (also configurable in the web settings dialog)
 - `memory.extract_model` / `memory.dream_model`: model references (`env_N.model_M` format) for the extraction / consolidation sub-agents; unset inherits the current model
 

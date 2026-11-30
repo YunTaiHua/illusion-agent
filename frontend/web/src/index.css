@@ -105,6 +105,8 @@
   /* 小圆 badge 背景（count/tag 胶囊，右栏区块与单轮变更条共用）—
      浅色下半透明白不可辨，用淡墨底保证可读 */
   --badge-bg-subtle: rgba(15, 23, 42, 0.07);
+  /* 徽标描边：浅色淡墨、深色弱白（远低于文字亮度，避免白边突兀） */
+  --badge-border: rgba(15, 23, 42, 0.09);
 
   /* 聊天内容列与输入框卡片宽度：输入框卡片比聊天区每边宽约 17px，圆角错开避免遮盖 */
   --chat-content-width: 896px;
@@ -181,6 +183,7 @@
 
   /* badge 背景：深色模式下改为深色半透明，让亮色文字（primary/secondary）清晰可读 */
   --badge-bg-subtle: rgba(255, 255, 255, 0.08);
+  --badge-border: rgba(255, 255, 255, 0.055);
 
   /* 行内代码背景：深色下保留 hover 背景 */
   --inline-code-bg: var(--bg-hover);

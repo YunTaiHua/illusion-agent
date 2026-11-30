@@ -28,6 +28,7 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
+from illusion.config.enabled import lookup, resolve
 from illusion.config.paths import (
     get_mcp_config_file_path,
     get_project_dot_mcp_config_file_path,
@@ -207,13 +208,10 @@ def _parse_mcp_config_dict(
 
 def load_mcp_server_configs(settings: Any, plugins: list[LoadedPlugin], cwd: str | Path | None = None) -> dict[str, object]:
     """加载并按设置、用户目录、项目目录和插件顺序合并 MCP 配置。"""
-    # 加载项目级权限配置
+    # 加载项目级权限配置（统一 enabled_mcp_servers 启用映射）
     from illusion.permissions.loader import load_project_permissions
     project_permissions = load_project_permissions(cwd) if cwd else None
-
-    # 检查是否禁用所有 MCP 服务器
-    if project_permissions and "*" in project_permissions.denied_mcp_servers:
-        return {}
+    project_prefs = dict(project_permissions.enabled_mcp_servers) if project_permissions else {}
 
     # 保留已有 settings 配置优先级，目录配置按用户级到项目级覆盖。
     servers = {
@@ -253,14 +251,157 @@ def load_mcp_server_configs(settings: Any, plugins: list[LoadedPlugin], cwd: str
                 continue
             servers.setdefault(f"{plugin.manifest.name}:{name}", config)
 
-    # 过滤掉被禁用的 MCP 服务器
-    if project_permissions:
+    # 项目级启用映射：精确名 > "*"，缺省沿用各配置自身的 enabled 标记
+    if project_prefs:
         servers = {
             name: cfg for name, cfg in servers.items()
-            if name not in project_permissions.denied_mcp_servers
+            if resolve(name, project_prefs)
         }
 
     return servers
+
+
+def set_user_mcp_file_server_enabled(name: str, enabled: bool) -> bool:
+    """在用户级 ``mcp.json`` 中设置单个服务器的 enabled 标记。
+
+    禁用时显式写入 ``"enabled": false``，启用时移除该键（恢复默认
+    启用，保持文件最小化）。文件不存在或未找到该服务器时返回 False，
+    由调用方决定回退路径。文件其余内容（注释性字段、其他服务器、
+    包装结构）原样保留。
+
+    Raises:
+        TypeError: 文件根对象不是 JSON 对象
+        ValueError: 文件损坏或写入失败
+    """
+    from illusion.utils.atomic_write import atomic_write_text
+
+    path = get_mcp_config_file_path()
+    try:
+        if not path.is_file():
+            return False
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read MCP config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise TypeError(f"MCP config {path} must contain a JSON object")
+
+    server_map = _extract_server_map(raw)
+    if server_map is None:
+        # 裸映射与单服务器格式：条目直接位于根对象
+        server_map = raw
+    if name not in server_map or not isinstance(server_map.get(name), dict):
+        return False
+
+    entry = server_map[name]
+    if enabled:
+        entry.pop("enabled", None)
+    else:
+        entry["enabled"] = False
+
+    try:
+        # 单用户本地配置：原子替换即可，不强制创建旁路锁文件
+        atomic_write_text(
+            path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
+        )
+    except OSError as exc:
+        raise ValueError(f"Cannot write MCP config {path}: {exc}") from exc
+    return True
+
+
+def _read_mcp_config_entries(config_file: Path) -> list[tuple[str, dict[str, Any]]]:
+    """读取一个 MCP JSON 配置文件的全部服务器条目（不做禁用过滤）。
+
+    供设置面板完整回显启停状态；文件缺失或损坏时返回空列表。
+    """
+    try:
+        if not config_file.is_file():
+            return []
+        raw = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read MCP config %s: %s", config_file, exc)
+        return []
+    if not isinstance(raw, dict):
+        return []
+    server_map = _extract_server_map(raw)
+    if server_map is None:
+        if not _looks_like_server_config(raw):
+            server_map = raw if raw and all(
+                isinstance(value, dict) and _looks_like_server_config(value)
+                for value in raw.values()
+            ) else {}
+        else:
+            server_map = {"_inline": raw}
+    return [
+        (name, cfg) for name, cfg in server_map.items()
+        if isinstance(name, str) and isinstance(cfg, dict)
+    ]
+
+
+def collect_mcp_catalog(
+    settings: Any,
+    plugins: list[LoadedPlugin] | None = None,
+    cwd: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """收集全部 MCP 服务器配置（含禁用项），供设置面板展示与启停回显。
+
+    发现口径与 :func:`load_mcp_server_configs` 一致（settings.mcp_servers →
+    用户 mcp.json → 项目 mcp.json → 已启用插件命名空间），但保留禁用
+    条目并回显每项的 scope 与 enabled（配置 enabled 标记 + 项目级
+    enabled_mcp_servers 映射综合结果）。
+    """
+    from illusion.permissions.loader import load_project_permissions
+
+    project_permissions = load_project_permissions(cwd) if cwd else None
+    project_prefs = dict(project_permissions.enabled_mcp_servers) if project_permissions else {}
+
+    catalog: list[dict[str, Any]] = []
+    index_by_name: dict[str, int] = {}
+
+    def add_entry(name: str, cfg: dict[str, Any], scope: str, *, namespaced: bool = False) -> None:
+        normalized = _normalize_server_config_type(cfg)
+        config_enabled = cfg.get("enabled", True) is not False
+        # 项目级映射显式声明时覆盖配置自身的 enabled 标记（可整组关闭/单独启用）
+        declared = lookup(project_prefs, name)
+        entry = {
+            "name": name,
+            "scope": scope,
+            "type": str(normalized.get("type", "stdio")),
+            "detail": str(normalized.get("command") or normalized.get("url") or ""),
+            "enabled": config_enabled if declared is None else declared,
+            "namespaced": namespaced,
+        }
+        if name in index_by_name:
+            # 同名后续来源（项目文件/插件）覆盖前序条目，与生效配置的合并优先级一致
+            catalog[index_by_name[name]] = entry
+            return
+        index_by_name[name] = len(catalog)
+        catalog.append(entry)
+
+    # 1. settings.mcp_servers（用户级，已解析为配置对象）
+    for name, cfg in getattr(settings, "mcp_servers", {}).items():
+        add_entry(str(name), cfg.model_dump() if hasattr(cfg, "model_dump") else dict(cfg), "user")
+
+    # 2. 用户级 mcp.json
+    for name, cfg in _read_mcp_config_entries(get_mcp_config_file_path()):
+        add_entry(name, cfg, "user")
+
+    if cwd is not None:
+        # 3. 项目级 mcp.json（.mcp.json 为缺省回退入口）
+        project_path = get_project_mcp_config_file_path(cwd)
+        if not project_path.is_file():
+            project_path = get_project_dot_mcp_config_file_path(cwd)
+        for name, cfg in _read_mcp_config_entries(project_path):
+            add_entry(name, cfg, "project")
+
+        # 4. 已启用插件的命名空间服务器
+        for plugin in plugins or []:
+            if not getattr(plugin, "enabled", True):
+                continue
+            for name, config in getattr(plugin, "mcp_servers", {}).items():
+                cfg = config.model_dump() if hasattr(config, "model_dump") else dict(config)
+                add_entry(f"{plugin.manifest.name}:{name}", cfg, "plugin", namespaced=True)
+
+    return catalog
 
 
 def load_mcp_config_from_string(cfg: str) -> dict[str, object]:

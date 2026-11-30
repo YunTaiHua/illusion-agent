@@ -359,6 +359,8 @@ class WebApiDispatcher:
             "web_browser_interact": self.handle_web_browser_interact,
             # 插件启用/禁用开关
             "web_plugin_toggle": self.handle_web_plugin_toggle,
+            # 七大扩展模块启停开关（设置页模块 Tab）
+            "web_module_toggle": self.handle_web_module_toggle,
         }
 
     # === emit 辅助：委托给 host ===
@@ -1145,13 +1147,19 @@ class WebApiDispatcher:
         key = _cwd_key(bundle.cwd)
         if snapshot_cache is not None and key in snapshot_cache:
             shared = snapshot_cache[key]
+            # MCP 清单必须保持完整结构（含 scope/enabled）：状态随连接变化，
+            # 不能复用其它连接的旧列表或降级为仅状态字段（否则前端开关
+            # 回弹、作用域丢失后启停按错误层级路由）
             resources = {
                 **shared,
                 "slash_commands": slash_resource_entries(bundle, shared["skills"]),
-                "mcp_servers": _collect_mcp_statuses(bundle),
+                "mcp_servers": _collect_mcp_catalog(
+                    bundle, bundle.current_settings(), bundle.current_plugins(),
+                ),
             }
         else:
-            resources = _collect_resources(bundle)
+            # 技能/插件/钩子收集涉及磁盘扫描，放线程池避免阻塞事件循环
+            resources = await asyncio.to_thread(_collect_resources, bundle)
             if snapshot_cache is not None:
                 snapshot_cache[key] = resources
         await self._emit(BackendEvent(
@@ -1568,6 +1576,9 @@ class WebApiDispatcher:
         settings: Any,
         scope: str,
         workspace: str | None = None,
+        *,
+        enabled_prefs: tuple[dict[str, bool], dict[str, bool]] | None = None,
+        storage_scope: str | None = None,
     ) -> dict[str, Any]:
         """将代理定义序列化为 AgentsTab 条目。
 
@@ -1579,11 +1590,24 @@ class WebApiDispatcher:
             settings: 当前 Settings（用于模型引用解析与能力查询）
             scope: 作用域（builtin / user / project / plugin）
             workspace: 项目级代理所属工作区路径（其余作用域为 None）
+            enabled_prefs: 预取的 (项目级, 用户级) enabled_agents 映射；
+                缺省按 workspace/cwd 现取（批量序列化时应预先传入复用）
+            storage_scope: 启停写入的存储作用域（插件代理按其安装作用域
+                传入 user/project；缺省按 scope 推断）
 
         Returns:
             dict[str, Any]: 可直接 JSON 序列化的代理条目
         """
-        from illusion.coordinator.agent_definitions import GOAL_VERIFIER_AGENT_NAME
+        from illusion.config.enabled import resolve
+        from illusion.coordinator.agent_definitions import (
+            GOAL_VERIFIER_AGENT_NAME,
+            get_agent_enabled_preferences,
+        )
+
+        project_prefs, user_prefs = (
+            enabled_prefs if enabled_prefs is not None
+            else get_agent_enabled_preferences(workspace)
+        )
 
         raw_model = str(agent.model or "").strip()
         override = ""
@@ -1611,6 +1635,10 @@ class WebApiDispatcher:
             "workspace": workspace,
             "color": agent.color,
             "background": agent.background,
+            # 启停回显（统一 enabled_agents 映射：项目级覆盖用户级）
+            "enabled": resolve(agent.name, project_prefs, user_prefs),
+            # 启停写入作用域：项目级资源/项目级插件 → project，其余 → user
+            "storage_scope": storage_scope or ("project" if scope == "project" else "user"),
             # goal 专用标记（前端展示"Goal 专用"徽标；仅内置 goal-verifier 为 True）
             "goal_specific": agent.name == GOAL_VERIFIER_AGENT_NAME,
             # 生效模型引用（env_N.model_M）；None 表示继承当前会话模型
@@ -1640,6 +1668,7 @@ class WebApiDispatcher:
         from illusion.config.settings import load_settings
         from illusion.coordinator.agent_definitions import (
             GOAL_VERIFIER_AGENT_NAME,
+            get_agent_enabled_preferences,
             get_builtin_agent_definitions,
             get_goal_verifier_definition,
             load_agents_dir,
@@ -1651,24 +1680,26 @@ class WebApiDispatcher:
             host = getattr(self, "_host", None)
             active_bundle = host._active_bundle() if host is not None else None
             cwd = active_bundle.cwd if active_bundle is not None else None
+        # 全局条目按当前工作区解析（项目级映射随目录生效），整批复用一次读取
+        global_prefs = get_agent_enabled_preferences(cwd)
         global_entries: list[dict[str, Any]] = []
 
         for agent in get_builtin_agent_definitions():
             global_entries.append(
-                self._serialize_agent_entry(agent, settings, "builtin"))
+                self._serialize_agent_entry(agent, settings, "builtin", enabled_prefs=global_prefs))
 
         # 内置 goal-verifier（内部专用，独立配置模型）：作为内置条目展示。
         # 用户/项目级创建了同名定义时不附加（以用户定义为准，避免重复条目）
         for agent in load_agents_dir(get_config_dir() / "agents"):
             global_entries.append(
-                self._serialize_agent_entry(agent, settings, "user"))
+                self._serialize_agent_entry(agent, settings, "user", enabled_prefs=global_prefs))
         if not any(
             e.get("name") == GOAL_VERIFIER_AGENT_NAME
             for e in global_entries if e.get("scope") == "user"
         ):
             global_entries.append(
                 self._serialize_agent_entry(
-                    get_goal_verifier_definition(), settings, "builtin"))
+                    get_goal_verifier_definition(), settings, "builtin", enabled_prefs=global_prefs))
 
         try:
             import os as _os
@@ -1683,15 +1714,20 @@ class WebApiDispatcher:
                 for agent_def in getattr(plugin, "agents", []) or []:
                     if isinstance(agent_def, AgentDefinition):
                         global_entries.append(
-                            self._serialize_agent_entry(agent_def, settings, "plugin"))
+                            self._serialize_agent_entry(
+                                agent_def, settings, "plugin", enabled_prefs=global_prefs,
+                                storage_scope="project" if getattr(plugin, "scope", "user") == "project" else "user"))
         except Exception:
             log.exception("收集插件代理失败")
 
         projects: list[dict[str, Any]] = []
         for view in workspace_registry.resolve_workspace_views():
             agents_dir = Path(view["path"]) / ".illusion" / "agents"
+            # 项目级条目按各自工作区解析（项目级映射按目录隔离）
+            project_prefs = get_agent_enabled_preferences(view["path"])
             entries = [
-                self._serialize_agent_entry(agent, settings, "project", view["path"])
+                self._serialize_agent_entry(
+                    agent, settings, "project", view["path"], enabled_prefs=project_prefs)
                 for agent in load_agents_dir(agents_dir)
             ]
             projects.append({
@@ -2443,6 +2479,10 @@ class WebApiDispatcher:
             for key, group in api._plugin_workspace_groups(project_key).items():
                 try:
                     manager = api._refresh_plugin_workspace(key, group, name, views)
+                    # 插件可能携带 MCP 服务器：并行对账连接与工具挂载
+                    await _sync_mcp_runtime(group)
+                    # 插件启停会改变技能/命令/子智能体清单：重建系统提示词
+                    _refresh_engine_prompts(group)
                     if manager is not None:
                         retired.append((group[0].cwd, manager))
                 except Exception:
@@ -2469,6 +2509,16 @@ class WebApiDispatcher:
             if peer is not host or active_key != target_key:
                 snapshots.append((peer._web_api, active))
         snapshots.append((self, target))
+        # 去重：同一连接同一 bundle 只推一份（peers 已含 host 时避免重复推送）
+        deduped: list[tuple[Any, Any]] = []
+        seen_snapshots: set[tuple[int, int]] = set()
+        for api, bundle in snapshots:
+            marker = (id(api), id(bundle))
+            if marker in seen_snapshots:
+                continue
+            seen_snapshots.add(marker)
+            deduped.append((api, bundle))
+        snapshots = deduped
         snapshot_cache: dict[str, dict[str, Any]] = {}
         for api, bundle in snapshots:
             try:
@@ -2482,6 +2532,127 @@ class WebApiDispatcher:
         await self._emit(BackendEvent(
             type="web_setting_changed", cwd=cwd,
             setting_key="plugin_toggle", setting_value={"name": name, "enabled": enabled},
+        ))
+
+    # === 七大扩展模块启停开关（设置页模块 Tab）===
+
+    async def emit_module_toggle_error(self, message: str, cwd: str | None = None) -> None:
+        """模块启停失败反馈独立于正在运行的会话。"""
+        await self._emit(BackendEvent(type="web_module_toggle_error", message=message, cwd=cwd))
+
+    async def handle_web_module_toggle(self, request: FrontendRequest) -> None:
+        """设置面板七大模块（skill/command/rule/hook/mcp/agent）启停开关。
+
+        与插件开关共用每事件循环的互斥锁（均可能写 settings.json /
+        permissions.json），写入后热刷新钩子注册表并向相关工作区推送
+        资源快照（技能/代理在下次派发时自然读取新存储）。
+        """
+        lock = _plugin_toggle_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+        async with lock:
+            await self._set_module_and_refresh(request)
+
+    async def _set_module_and_refresh(self, request: FrontendRequest) -> None:
+        """持久化模块启停并刷新各活跃宿主的钩子注册表与资源快照。"""
+        from illusion.services.module_toggle import set_module_enabled
+        from illusion.ui.web.ws_host import _cwd_key, iter_active_hosts
+
+        host = self._host
+        module = (request.module or "").strip()
+        name = (request.setting_key or "").strip()
+        enabled = request.setting_value
+        cwd = request.cwd
+        try:
+            target = self._resolve_resource_bundle(request, require_match=True)
+            cwd = target.cwd
+            # settings/permissions 的读改写是同步磁盘 I/O，放线程池执行，
+            # 避免阻塞事件循环导致按钮点击到推送之间出现可感知延迟
+            scope = await asyncio.to_thread(set_module_enabled, request)
+        except (ValueError, OSError, TypeError) as exc:
+            await self.emit_module_toggle_error(str(exc), cwd)
+            return
+
+        target_key = _cwd_key(cwd)
+        # 用户级开关作用于全部工作区（settings.json 全局共享），项目级只影响
+        # 目标目录；刷新与快照推送都按此范围执行，避免"其他目录状态不更新"
+        user_scope = scope == "user"
+        from illusion.hooks.loader import load_hook_registry
+
+        peers = [host, *(p for p in iter_active_hosts() if p is not host and p._bundle is not None and not p._ws_closed)]
+        failed: list[str] = []
+        target_bundles: list[RuntimeBundle] = []
+        prompt_bundles: list[RuntimeBundle] = []
+        for peer in peers:
+            for bundle in peer._workspace_bundles():
+                if not user_scope and _cwd_key(bundle.cwd) != target_key:
+                    continue
+                target_bundles.append(bundle)
+                try:
+                    bundle.hook_executor.update_registry(
+                        load_hook_registry(bundle.current_settings(), bundle.current_plugins(), bundle.cwd)
+                    )
+                except Exception:
+                    failed.append(bundle.cwd)
+                    log.exception("热刷新钩子注册表失败: cwd=%s", bundle.cwd)
+            # 会话引擎持有独立系统提示词（与工作区引擎分开），一并收集
+            for session in peer._sessions.values():
+                if not user_scope and _cwd_key(session.bundle.cwd) != target_key:
+                    continue
+                prompt_bundles.append(session.bundle)
+        prompt_bundles.extend(target_bundles)
+
+        # MCP 启停：就地断开/挂载连接与工具，当前会话立即生效；
+        # 用户级服务器存在于每个工作区运行时，逐工作区对账
+        if module == "mcp":
+            await _sync_mcp_runtime(target_bundles)
+
+        # 系统提示词热刷新：技能/命令/规则/子智能体/插件清单随启停重建，
+        # 否则模型仍被告知已禁用的资源可用（终端每轮重建，此处对齐）
+        _refresh_engine_prompts(prompt_bundles)
+
+        # 快照推送：用户级开关推给所有活跃会话（各自工作区视图），
+        # 项目级开关仅推目标目录及其会话
+        snapshots: list[tuple[Any, RuntimeBundle]] = []
+        for peer in peers:
+            if user_scope:
+                for bundle in peer._workspace_bundles():
+                    snapshots.append((peer._web_api, bundle))
+                for session in peer._sessions.values():
+                    snapshots.append((peer._web_api, session.bundle))
+            else:
+                active = peer._active_bundle()
+                if active is None:
+                    continue
+                if peer is not host and _cwd_key(active.cwd) != target_key:
+                    continue
+                snapshots.append((peer._web_api, active))
+        snapshots.append((self, target))
+        # 同一连接同一目录只推一份（工作区 bundle 与会话 bundle 共享数据）
+        deduped: list[tuple[Any, RuntimeBundle]] = []
+        seen_snapshots: set[tuple[int, str]] = set()
+        for api, bundle in snapshots:
+            marker = (id(api), _cwd_key(bundle.cwd))
+            if marker in seen_snapshots:
+                continue
+            seen_snapshots.add(marker)
+            deduped.append((api, bundle))
+        snapshot_cache: dict[str, dict[str, Any]] = {}
+        for api, bundle in deduped:
+            try:
+                await api._push_resources(bundle, snapshot_cache=snapshot_cache)
+            except Exception:
+                failed.append(bundle.cwd)
+                log.exception("推送模块资源快照失败: cwd=%s", bundle.cwd)
+        if failed:
+            await self.emit_module_toggle_error(
+                f"设置已保存，刷新失败: {', '.join(dict.fromkeys(failed))}", cwd)
+            return
+        # 代理启停同时推送代理目录（AgentsTab 行内开关状态回填）
+        if module == "agent":
+            await self._push_agents(cwd)
+        await self._emit(BackendEvent(
+            type="web_setting_changed", cwd=cwd,
+            setting_key="module_toggle",
+            setting_value={"module": module, "name": name, "enabled": enabled, "scope": scope},
         ))
 
     def _plugin_workspace_groups(self, project_key: str | None) -> dict[str, list[RuntimeBundle]]:
@@ -2543,48 +2714,129 @@ class WebApiDispatcher:
         return None if enabled else previous
 
 
+def _refresh_engine_prompts(bundles: list[RuntimeBundle]) -> None:
+    """按当前配置重建各引擎系统提示词（技能/规则/子智能体/插件清单）。
+
+    系统提示词在会话创建时固化；启停资源后必须重建，否则模型仍被告知
+    被禁用的技能/子智能体可用（终端在每轮重建，Web 由本函数对齐）。
+    """
+    from illusion.hooks.utils import wrap_in_system_reminder
+    from illusion.prompts import build_runtime_system_prompt
+
+    seen_engines: set[int] = set()
+    for bundle in bundles:
+        engine = getattr(bundle, "engine", None)
+        if engine is None or id(engine) in seen_engines:
+            continue
+        seen_engines.add(id(engine))
+        try:
+            latest = ""
+            for message in reversed(engine.messages):
+                if message.role == "user" and message.text.strip():
+                    latest = message.text.strip()
+                    break
+            prompt = build_runtime_system_prompt(
+                bundle.current_settings(),
+                cwd=bundle.cwd,
+                latest_user_prompt=latest or None,
+                channel_hint=getattr(bundle, "channel_hint", None),
+            )
+            for ctx in getattr(bundle, "hook_additional_contexts", None) or []:
+                if ctx:
+                    separator = chr(10) * 2
+                    prompt = prompt + separator + wrap_in_system_reminder(ctx)
+            engine.set_system_prompt(prompt)
+        except Exception:
+            log.exception("刷新系统提示词失败: cwd=%s", bundle.cwd)
+
+
+async def _sync_mcp_runtime(bundles: list[RuntimeBundle]) -> None:
+    """按当前配置对账 MCP 运行时（与终端 /plugin 共用实现）。"""
+    from illusion.mcp.runtime_sync import sync_mcp_runtime
+
+    await sync_mcp_runtime(bundles)
+
+
 def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
-    """收集右侧栏资源快照（skills/agents/plugins/rules/mcp_servers）。
+    """收集右侧栏资源快照（skills/agents/plugins/rules/mcp_servers/hooks）。
 
     直接调用各注册表/管理器的结构化接口，废弃旧的命令文本正则解析
     （_parseSkillsResult / _parsePluginsResult / _parseRulesResult）。
+    各条目携带 enabled 启停回显与来源，供设置页七大模块 Tab 完整展示
+    （含禁用项），右栏按既有字段消费不受影响。
 
     Args:
         bundle: 运行时 bundle
 
     Returns:
-        dict[str, Any]: {skills, agents, plugins, rules, mcp_servers} 结构化快照
+        dict[str, Any]: {skills, agents, plugins, rules, mcp_servers, hooks} 结构化快照
     """
-    # skills：从技能注册表读取结构化数据（kind 区分真技能与插件斜杠命令）
-    # 技能目录可能包含损坏条目（符号链接失效等），加载失败时降级为空
-    # 列表而不是让整个 web_request_resources 请求失败
-    from illusion.skills.loader import load_skill_registry
-    skills: list[dict[str, str]] = []
+    settings = bundle.current_settings()
+    plugins_list = []
+    try:
+        plugins_list = bundle.current_plugins()
+    except Exception:
+        log.exception("收集插件列表失败")
+
+    # skills：全量发现（含禁用项，口径与 load_skill_registry 一致），
+    # 同名按注册表语义去重——技能后者覆盖（项目/插件 > 用户 > 内置），
+    # 命令首次命中（用户 > 项目 > 插件）；kind 区分真技能与插件斜杠命令
+    skills: list[dict[str, Any]] = []
     slash_commands: list[dict[str, Any]] = []
     try:
-        skill_registry = load_skill_registry(bundle.cwd)
-        definitions = (
-            skill_registry.list_entries()
-            if hasattr(skill_registry, "list_entries")
-            else skill_registry.list_skills()
-        )
-        skills = [
-            {
-                "name": s.name,
-                "description": s.description or "",
-                "source": s.source,
-                "kind": s.kind,
+        from illusion.config.enabled import resolve
+        from illusion.skills.loader import get_skill_enabled_preferences, load_all_skill_definitions
+
+        project_prefs, user_prefs = get_skill_enabled_preferences(bundle.cwd)
+        # 插件按安装作用域归位：项目级插件资源写项目文件，用户级插件写用户配置
+        plugin_scopes = {
+            plugin.name: ("project" if plugin.scope == "project" else "user")
+            for plugin in plugins_list
+        }
+
+        def storage_scope(definition: Any) -> str:
+            if definition.source == "project":
+                return "project"
+            if definition.source == "plugin":
+                owner = definition.name.split(":", 1)[0]
+                return plugin_scopes.get(owner, "user")
+            return "user"
+
+        skill_rank: dict[str, dict[str, Any]] = {}
+        command_first: dict[str, dict[str, Any]] = {}
+        for definition in load_all_skill_definitions(bundle.cwd):
+            entry = {
+                "name": definition.name,
+                "description": definition.description or "",
+                "source": definition.source,
+                "scope": storage_scope(definition),
+                "kind": definition.kind,
+                "enabled": resolve(definition.name, project_prefs, user_prefs),
             }
-            for s in definitions
-        ]
-        slash_commands = slash_resource_entries(bundle, skills)
+            if definition.kind == "command":
+                command_first.setdefault(definition.name.casefold(), entry)
+            else:
+                skill_rank[definition.name.casefold()] = entry
+        # 顺序对齐注册表口径（按名称排序，kind 次序稳定）
+        skills = sorted(
+            [*command_first.values(), *skill_rank.values()],
+            key=lambda entry: (entry["name"].casefold(), entry["kind"]),
+        )
+        slash_commands = slash_resource_entries(
+            bundle, [entry for entry in skills if entry["enabled"]],
+        )
     except Exception:
         log.exception("收集技能快照失败")
 
     # agents：内置 + 用户级 + 项目级（随 bundle.cwd）+ 插件的合并视图
     agents = []
     try:
-        from illusion.coordinator.agent_definitions import get_all_agent_definitions
+        from illusion.config.enabled import resolve
+        from illusion.coordinator.agent_definitions import (
+            get_agent_enabled_preferences,
+            get_all_agent_definitions,
+        )
+        project_prefs, user_prefs = get_agent_enabled_preferences(bundle.cwd)
         for agent in get_all_agent_definitions(cwd=bundle.cwd):
             agents.append({
                 "name": agent.name,
@@ -2593,6 +2845,7 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
                 "color": agent.color,
                 "model": agent.model,
                 "background": agent.background,
+                "enabled": resolve(agent.name, project_prefs, user_prefs),
             })
     except Exception:
         log.exception("收集代理快照失败")
@@ -2600,7 +2853,7 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
     # plugins：从当前可见插件读取（复用 bundle.current_plugins）
     plugins = []
     try:
-        for plugin in bundle.current_plugins():
+        for plugin in plugins_list:
             plugins.append({
                 "name": plugin.name,
                 "description": plugin.description,
@@ -2615,24 +2868,21 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
     except Exception:
         log.exception("收集插件快照失败")
 
-    # rules：从项目规则目录读取，过滤被权限禁用的规则
+    # rules：项目规则目录全量读取，enabled 按统一 enabled_rules 映射回显（含禁用项）
     rules = []
     try:
-        from illusion.permissions.loader import (
-            filter_rules_by_permissions,
-            is_rules_disabled,
-            load_project_permissions,
-        )
+        from illusion.config.enabled import resolve
+        from illusion.permissions.loader import load_project_permissions
         from illusion.skills.loader import get_project_rules_dir
         project_permissions = load_project_permissions(bundle.cwd)
-        if not is_rules_disabled(project_permissions):
-            rules_dir = get_project_rules_dir(bundle.cwd)
-            if rules_dir.exists():
-                rule_files = filter_rules_by_permissions(
-                    sorted(rules_dir.glob("*.md")), project_permissions
-                )
-                for path in rule_files:
-                    rules.append({"name": path.stem, "source": "project"})
+        rules_dir = get_project_rules_dir(bundle.cwd)
+        if rules_dir.exists():
+            for path in sorted(rules_dir.glob("*.md")):
+                rules.append({
+                    "name": path.stem,
+                    "source": "project",
+                    "enabled": resolve(path.stem, project_permissions.enabled_rules),
+                })
     except Exception:
         log.exception("收集规则快照失败")
 
@@ -2642,23 +2892,61 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
         "agents": agents,
         "plugins": plugins,
         "rules": rules,
-        "mcp_servers": _collect_mcp_statuses(bundle),
+        "mcp_servers": _collect_mcp_catalog(bundle, settings, plugins_list),
+        "hooks": _collect_hook_catalog(bundle, settings, plugins_list),
     }
 
 
-def _collect_mcp_statuses(bundle: RuntimeBundle) -> list[dict[str, Any]]:
-    """MCP 连接由各自工作区运行时持有，快照按连接采集。"""
-    mcp_servers = []
+def _collect_mcp_catalog(
+    bundle: RuntimeBundle, settings: Any, plugins_list: list[Any],
+) -> list[dict[str, Any]]:
+    """MCP 配置全量清单（含禁用项）并合并运行时连接状态。"""
+    mcp_servers: list[dict[str, Any]] = []
     try:
-        for server in bundle.mcp_manager.list_statuses():
+        from illusion.mcp.config import collect_mcp_catalog
+
+        statuses: dict[str, Any] = {}
+        try:
+            statuses = {
+                server.name: server for server in bundle.mcp_manager.list_statuses()
+            }
+        except Exception:
+            log.exception("收集 MCP 连接状态失败")
+        for entry in collect_mcp_catalog(settings, plugins_list, bundle.cwd):
+            status = statuses.get(entry["name"])
+            enabled = entry["enabled"]
+            # 配置禁用优先于实时连接状态：关闭后运行中的旧连接仍可能报
+            # connected，快照必须按配置回显 disabled（右栏/设置页同步一致）
+            state = "disabled" if not enabled else (status.state if status else "pending")
             mcp_servers.append({
-                "name": server.name,
-                "state": server.state,
-                "tool_count": len(server.tools) if hasattr(server, "tools") else 0,
+                "name": entry["name"],
+                "scope": entry["scope"],
+                "type": entry["type"],
+                "detail": entry["detail"],
+                "enabled": enabled,
+                "state": state,
+                "tool_count": (
+                    len(status.tools)
+                    if enabled and status and hasattr(status, "tools") and status.tools
+                    else 0
+                ),
             })
     except Exception:
-        log.exception("收集 MCP 服务器快照失败")
+        log.exception("收集 MCP 配置清单失败")
     return mcp_servers
+
+
+def _collect_hook_catalog(
+    bundle: RuntimeBundle, settings: Any, plugins_list: list[Any],
+) -> list[dict[str, Any]]:
+    """钩子声明全量清单（含内联/事件级禁用项），供设置页钩子 Tab 展示。"""
+    try:
+        from illusion.hooks.loader import collect_hook_catalog
+
+        return collect_hook_catalog(settings, plugins_list, bundle.cwd)
+    except Exception:
+        log.exception("收集钩子清单失败")
+        return []
 
 
 # ---------------------------------------------------------------------------

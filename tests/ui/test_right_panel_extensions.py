@@ -17,6 +17,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from illusion.config.settings import load_settings, save_settings
+from illusion.services.module_toggle import (
+    set_agent_enabled,
+    set_hook_event_enabled,
+    set_mcp_server_enabled,
+)
 from illusion.ui.web.ws_web_api import (
     _collect_agent_tasks,
     _collect_resources,
@@ -466,3 +472,125 @@ class TestCollectResourcesAgents:
         for agent in resources["agents"]:
             assert agent["source"] in ("builtin", "user", "project", "plugin")
             assert isinstance(agent["description"], str)
+
+
+# ---------------------------------------------------------------------------
+# 资源快照（启停回显 + 钩子清单）
+# ---------------------------------------------------------------------------
+
+
+class TestCollectResourcesEnabledAndHooks:
+    """_collect_resources 的 enabled 回显与 hooks 清单测试"""
+
+    @staticmethod
+    def _bundle(tmp_path: Path, settings, hooks_payload) -> MagicMock:
+        bundle = MagicMock()
+        bundle.cwd = str(tmp_path)
+        bundle.current_plugins = MagicMock(return_value=[])
+        bundle.mcp_manager.list_statuses = MagicMock(return_value=[])
+        bundle.current_settings = MagicMock(return_value=settings)
+        # 钩子注册表收集需要 settings.hooks（MagicMock 迭代行为由真实 settings 承担）
+        bundle.current_settings.return_value.hooks = hooks_payload
+        return bundle
+
+    def test_agents_report_enabled(self, tmp_path: Path):
+        """代理条目携带 enabled 回显（默认全启用）"""
+        settings = load_settings()
+        resources = _collect_resources(self._bundle(tmp_path, settings, {}))
+        agents = {a["name"]: a for a in resources["agents"]}
+        assert agents["explore"]["enabled"] is True
+
+        set_agent_enabled("explore", False)
+        resources = _collect_resources(self._bundle(tmp_path, load_settings(), {}))
+        agents = {a["name"]: a for a in resources["agents"]}
+        assert agents["explore"]["enabled"] is False
+        assert agents["general-purpose"]["enabled"] is True
+        set_agent_enabled("explore", True)
+
+    def test_skills_report_enabled(self, tmp_path: Path):
+        """技能条目携带 enabled 回显：内置默认启用，禁用后回显 False"""
+        settings = load_settings()
+        resources = _collect_resources(self._bundle(tmp_path, settings, {}))
+        skills = {s["name"]: s for s in resources["skills"]}
+        # 内置技能（illusion-usage 等）默认启用
+        builtin_names = [name for name, s in skills.items() if s["source"] == "bundled"]
+        assert builtin_names, "内置技能应存在于快照中"
+        assert all(skills[name]["enabled"] is True for name in builtin_names)
+
+        target = builtin_names[0]
+        save_settings(load_settings().model_copy(update={"enabled_skills": {target: False}}))
+        resources = _collect_resources(self._bundle(tmp_path, load_settings(), {}))
+        skills = {s["name"]: s for s in resources["skills"]}
+        assert skills[target]["enabled"] is False
+
+    def test_hooks_listing(self, tmp_path: Path):
+        """web_resources 携带 hooks 清单：来源/事件/enabled 回显"""
+        settings = load_settings()
+        settings.hooks = {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}],
+        }
+        save_settings(settings)
+        resources = _collect_resources(self._bundle(tmp_path, load_settings(), settings.hooks))
+        hooks = resources.get("hooks", [])
+        assert len(hooks) == 1
+        entry = hooks[0]
+        assert entry["event"] == "PreToolUse"
+        assert entry["matcher"] == "Bash"
+        assert entry["source"] == "user"
+        assert entry["enabled"] is True
+        assert entry["detail"] == "echo hi"
+
+        # 事件级禁用 → enabled False（条目仍可见，供重新启用）
+        set_hook_event_enabled("PreToolUse", False, source="user")
+        resources = _collect_resources(self._bundle(tmp_path, load_settings(), settings.hooks))
+        assert resources["hooks"][0]["enabled"] is False
+        set_hook_event_enabled("PreToolUse", True, source="user")
+
+    def test_mcp_catalog_reports_scope_and_enabled(self, tmp_path: Path):
+        """MCP 清单携带 scope/enabled，禁用的 settings 服务器以 disabled 状态回显"""
+        from illusion.mcp.types import McpStdioServerConfig
+
+        settings = load_settings()
+        settings.mcp_servers = {"weather": McpStdioServerConfig(type="stdio", command="echo", args=[])}
+        save_settings(settings)
+        set_mcp_server_enabled("weather", False, scope="user")
+
+        resources = _collect_resources(self._bundle(tmp_path, load_settings(), {}))
+        servers = {s["name"]: s for s in resources["mcp_servers"]}
+        assert servers["weather"]["scope"] == "user"
+        assert servers["weather"]["enabled"] is False
+        assert servers["weather"]["state"] == "disabled"
+
+
+class TestMcpSnapshotState:
+    """MCP 快照状态：配置禁用优先于实时连接状态。"""
+
+    def test_disabled_wins_over_live_connected_status(self, tmp_path: Path):
+        import json
+        from types import SimpleNamespace
+
+        from illusion.config.settings import load_settings
+        from illusion.permissions.loader import set_project_enabled_entry
+        from illusion.ui.web.ws_web_api import _collect_mcp_catalog
+
+        cwd = tmp_path / "ws"
+        (cwd / ".illusion").mkdir(parents=True)
+        (cwd / ".illusion" / "mcp.json").write_text(json.dumps({
+            "mcpServers": {"weather": {"command": "echo", "args": []}},
+        }), encoding="utf-8")
+        set_project_enabled_entry(cwd, "enabled_mcp_servers", "weather", False)
+
+        bundle = MagicMock()
+        bundle.cwd = str(cwd)
+        bundle.mcp_manager.list_statuses = MagicMock(return_value=[
+            SimpleNamespace(name="weather", state="connected", tools=["t1", "t2"]),
+        ])
+
+        row = next(
+            r for r in _collect_mcp_catalog(bundle, load_settings(), [])
+            if r["name"] == "weather"
+        )
+        # 旧连接仍报 connected，但配置已禁用 → 快照按 disabled 回显且不报工具数
+        assert row["enabled"] is False
+        assert row["state"] == "disabled"
+        assert row["tool_count"] == 0

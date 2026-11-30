@@ -151,6 +151,58 @@ class McpClientManager:
         }
         await self.connect_all()
 
+    def server_names(self) -> set[str]:
+        """返回当前已配置（已挂载或待连接）的服务器名集合。"""
+        return set(self._server_configs)
+
+    async def disconnect_server(self, name: str) -> None:
+        """关闭并卸载单个服务器（热切换禁用）。
+
+        关闭会话与传输栈、移除配置，并把状态标记为 disabled；随后由
+        调用方从工具注册表卸载其工具。
+        """
+        stack = self._stacks.pop(name, None)
+        if stack is not None:
+            try:
+                await stack.aclose()
+            except RuntimeError:
+                # 并行连接时 anyio 的 cancel scope 跨任务退出限制（同 close）
+                pass
+        self._sessions.pop(name, None)
+        config = self._server_configs.pop(name, None)
+        self._statuses[name] = McpConnectionStatus(
+            name=name,
+            state="disabled",
+            transport=getattr(config, "type", "unknown") if config is not None else "unknown",
+        )
+
+    async def connect_server(self, name: str, config: object | None = None) -> None:
+        """连接（或重连）单个服务器（热切换启用）。
+
+        Args:
+            name: 服务器名称
+            config: 新配置；为 None 时复用已保存配置
+        """
+        if config is not None:
+            self._server_configs[name] = config
+        resolved = self._server_configs.get(name)
+        if resolved is None:
+            return
+        self._statuses[name] = McpConnectionStatus(
+            name=name, state="pending", transport=getattr(resolved, "type", "unknown"),
+        )
+        if isinstance(resolved, McpStdioServerConfig):
+            await self._connect_stdio(name, resolved)
+        elif isinstance(resolved, (McpHttpServerConfig, McpSseServerConfig)):
+            await self._connect_remote(name, resolved)
+        else:
+            self._statuses[name] = McpConnectionStatus(
+                name=name,
+                state="failed",
+                transport=getattr(resolved, "type", "unknown"),
+                detail=f"Unsupported MCP transport: {getattr(resolved, 'type', 'unknown')}",
+            )
+
     def update_server_config(self, name: str, config: object) -> None:
         """
         替换内存中的服务器配置

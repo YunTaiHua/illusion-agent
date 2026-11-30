@@ -27,7 +27,7 @@ class TestIsMemoryEnabled:
         """测试没有权限配置时默认启用"""
         assert is_memory_enabled(tmp_path) is True
 
-    def test_denied_memory(self, tmp_path: Path) -> None:
+    def test_disabled_memory(self, tmp_path: Path) -> None:
         """测试禁用记忆功能"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
@@ -35,7 +35,7 @@ class TestIsMemoryEnabled:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_memory": True,
+                "enabled_memory": False,
             }),
             encoding="utf-8",
         )
@@ -65,7 +65,7 @@ class TestListMemoryFiles:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_memory": True,
+                "enabled_memory": False,
             }),
             encoding="utf-8",
         )
@@ -96,7 +96,7 @@ class TestAddMemoryEntry:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_memory": True,
+                "enabled_memory": False,
             }),
             encoding="utf-8",
         )
@@ -127,7 +127,7 @@ class TestRemoveMemoryEntry:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_memory": True,
+                "enabled_memory": False,
             }),
             encoding="utf-8",
         )

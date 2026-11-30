@@ -823,14 +823,55 @@ def get_all_agent_definitions(cwd: str | None = None) -> list[AgentDefinition]:
     return list(agent_map.values())
 
 
+def get_agent_enabled_preferences(
+    cwd: str | None = None,
+) -> tuple[dict[str, bool], dict[str, bool]]:
+    """返回子代理启用映射（项目级, 用户级）。
+
+    统一 ``enabled_agents`` 语义：``{"名称": false}`` 禁用，"*" 为其余
+    默认值；项目级覆盖用户级。供派发过滤与快照回显共用。
+    """
+    from illusion.config.settings import load_settings
+
+    project_prefs: dict[str, bool] = {}
+    if cwd is not None:
+        from illusion.permissions.loader import load_project_permissions
+
+        try:
+            project_prefs = dict(load_project_permissions(cwd).enabled_agents)
+        except ValueError:
+            project_prefs = {}
+    settings = load_settings()
+    return project_prefs, dict(settings.enabled_agents or {})
+
+
+def is_agent_enabled(
+    name: str,
+    cwd: str | None = None,
+    *,
+    preferences: tuple[dict[str, bool], dict[str, bool]] | None = None,
+) -> bool:
+    """判断子代理是否启用（项目级覆盖用户级，精确名优先于 "*"）。"""
+    from illusion.config.enabled import resolve
+
+    project_prefs, user_prefs = preferences if preferences is not None else get_agent_enabled_preferences(cwd)
+    return resolve(name, project_prefs, user_prefs)
+
+
 def get_agent_definition(name: str, cwd: str | None = None) -> AgentDefinition | None:
     """获取指定名称的代理定义。
 
     ``cwd`` 会同时决定项目级代理和项目插件代理的发现根。
+
+    本函数是运行时派发入口（Agent 工具 / goal 校验等）：被统一
+    ``enabled_agents`` 映射禁用的代理在此返回 None。管理视图
+    （列表 / 模型配置 / 快照回显）请使用不过滤的
+    :func:`get_all_agent_definitions`。
     """
+    preferences = get_agent_enabled_preferences(cwd)
     for agent in get_all_agent_definitions(cwd=cwd):
         if agent.name == name:
-            return agent
+            return agent if is_agent_enabled(name, preferences=preferences) else None
     return None
 
 

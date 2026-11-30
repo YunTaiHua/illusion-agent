@@ -31,7 +31,9 @@ import ImagePreview from './components/ImagePreview';
 import FileViewerModal from './components/FileViewerModal';
 import FilePreviewPanel from './components/FilePreviewPanel';
 import { CustomInputModal } from './components/CustomInputModal';
-import { SetupForm } from './components/SetupForm';
+import { SetupForm, prefetchSetupFormCache } from './components/SetupForm';
+import type { SetupTabKey } from './components/SetupForm';
+import type { ModuleToggleKind } from './components/ExtensionModulesTab';
 import { GoalBar } from './components/GoalBar';
 import { ToastMarkdown } from './components/ToastMarkdown';
 import type { GoalStatus, PluginSnapshot } from './types/protocol';
@@ -113,6 +115,20 @@ export default function App() {
       setting_key: plugin.name,
       setting_value: enabled,
       plugin_scope: plugin.scope,
+      cwd: session.resourcesCwd,
+    });
+  }, [session.connected, session.resourcesCwd, session.sendRequest]);
+
+  /** 七大扩展模块启停（设置页模块 Tab）：资源来源 scope 由后端路由存储 */
+  const handleModuleToggle = useCallback((module: ModuleToggleKind, name: string, enabled: boolean, scope?: string) => {
+    // 绑定生成资源行的快照目录，切换会话/目录时由后端校验目标有效性。
+    if (!session.connected || !session.resourcesCwd) return;
+    session.sendRequest({
+      type: 'web_module_toggle',
+      module,
+      setting_key: name,
+      setting_value: enabled,
+      scope,
       cwd: session.resourcesCwd,
     });
   }, [session.connected, session.resourcesCwd, session.sendRequest]);
@@ -811,12 +827,16 @@ export default function App() {
   // 设置配置表单显示状态（首次登录自动弹出，或点击左栏 settings 齿轮手动打开）
   const [showSetupForm, setShowSetupForm] = useState(false);
   // 设置表单初始页（目录按钮"管理目录…"直达目录空间页）
-  const [setupInitialTab, setSetupInitialTab] = useState<'settings' | 'agents' | 'workspaces' | 'channels' | 'cron' | 'sandbox' | 'extensions'>('settings');
+  const [setupInitialTab, setSetupInitialTab] = useState<SetupTabKey>('settings');
   // 欢迎界面可见（无任何会话内容且非忙碌）：输入框目录按钮常显，可直接选目录新建。
   // 忙碌（首条消息生成）时不算欢迎态，输入框回到底部，避免与"思考中"指示器并存
   const welcomeVisible = session.connected && !session.busy
     && !(session.staticItems.length > 0 || !!session.assistantBuffer || !!session.streamingReasoning
       || session.pendingToolCalls.length > 0 || !!session.modal);
+  // 欢迎界面隐藏右栏入口：仅当欢迎态且尚未选定工作区目录时生效——右栏模块列表
+  // 与项目空间绑定刷新，未选定目录前没有归属，显示入口会造成混乱；用户在目录
+  // 选择框选定目录后（新会话已绑定工作区），即可显示并展开右栏
+  const hideRightPanelForWelcome = welcomeVisible && !session.activeWorkspaceCwd;
 
   // 首次登录：后端 ready 且 first_login=true 时自动弹出配置表单（仅触发一次）
   const setupShownRef = useRef(false);
@@ -826,6 +846,14 @@ export default function App() {
       setShowSetupForm(true);
     }
   }, [session.ready, session.firstLogin]);
+
+  // 设置表单打开时确保资源快照就绪：模块管理面板的项目级分组、启停开关
+  // 与子智能体目录都依赖 web_resources 绑定的工作区目录，右栏未展开过时
+  // resourcesCwd 为空。缺省请求回落到活跃会话所在工作区（无会话时为默认
+  // 目录 bundle），保证项目级配置在设置面板中完整可见
+  useEffect(() => {
+    if (showSetupForm) session.requestResources();
+  }, [showSetupForm, session.requestResources]);
 
   /**
    * 处理设置表单中界面语言变更
@@ -854,6 +882,8 @@ export default function App() {
   const [goalEnabled, setGoalEnabled] = useState<boolean | null>(null);
   useEffect(() => {
     settingsApi.get().then((s) => setGoalEnabled(s.goal?.enabled ?? true)).catch(() => undefined);
+    // 预热设置面板数据缓存：首次打开也直接呈现完整内容（无"加载中"闪现）
+    void prefetchSetupFormCache();
   }, []);
   const handleGoalToggle = useCallback((enabled: boolean) => {
     setGoalEnabled(enabled);
@@ -1389,7 +1419,7 @@ export default function App() {
             悬浮于聊天列右侧 40px 常驻预留带内（sm+：4px 外边距 + 8px 滚动条槽
             + 28px 右内边距，与左侧轮次导航条等宽对称）——按钮挂载/卸载自身
             不占布局位，预留带保证聊天内容中轴稳定、且与输入框卡片同轴对齐 */}
-        {rightPanelCollapsed && !welcomeVisible && !session.restoringSessionId && (
+        {rightPanelCollapsed && !hideRightPanelForWelcome && !session.restoringSessionId && (
           <RightPanelControls
             lang={lang} status={session.status} onToggle={toggleRightPanel}
             showPreviewRestore={previewHidden && session.previewTabs.length > 0}
@@ -1417,7 +1447,7 @@ export default function App() {
             onOpenSettings={() => { setSetupInitialTab('settings'); setShowSetupForm(true); }} />
         )}
       </div>
-      {!rightPanelCollapsed && !welcomeVisible && (
+      {!rightPanelCollapsed && !hideRightPanelForWelcome && (
       <div className="relative shrink-0">
         {/* 右侧（聊天区|右栏）拉伸热区：透明、不占布局、无视觉条（置于卡片外避免裁剪） */}
         <div className="absolute inset-y-0 -left-2 w-4 cursor-col-resize z-10"
@@ -1460,7 +1490,8 @@ export default function App() {
       )}
 
       {/* 文件预览停靠列（多标签页）：右栏右侧独立显示（右栏折叠时仍在）；
-          与右栏逻辑一致——欢迎界面时隐藏，回到会话视图自动恢复 */}
+          欢迎界面时保持离屏保活，回到会话视图自动恢复（预览标签随会话切换清空，
+          欢迎态通常无标签页，本列整体不挂载） */}
       {(session.previewTabs.length > 0 || browserPaneOpen) && !previewPopOut && (
         <div
           className="relative shrink-0"
@@ -1667,6 +1698,7 @@ export default function App() {
             requestAgents: session.requestAgents,
             updateAgent: session.updateAgent,
             deleteAgent: session.deleteAgent,
+            toggleAgent: (name, enabled, scope) => handleModuleToggle('agent', name, enabled, scope),
             clearOpResult: session.clearAgentOpResult,
             wizardInit: session.sendAgentWizardInit,
             wizardGenerate: session.sendAgentGenerateRequest,
@@ -1679,6 +1711,13 @@ export default function App() {
           onGoalToggle={handleGoalToggle}
           plugins={session.plugins}
           onPluginToggle={handlePluginToggle}
+          skills={session.skills}
+          rules={session.rules}
+          mcpServers={session.mcpServers}
+          hookEntries={session.hookEntries}
+          resourcesCwd={session.resourcesCwd}
+          onModuleToggle={handleModuleToggle}
+          onRequestResources={handleRefreshResources}
           sendSetting={(key, value) =>
             session.sendRequest({ type: 'web_set_setting', setting_key: key, setting_value: value })}
         />

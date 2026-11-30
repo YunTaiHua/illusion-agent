@@ -6,7 +6,8 @@
  *   不强制完成配置）
  * - 修改配置：点击左栏底部 settings 齿轮图标弹出
  *
- * 七个 Tab：基础配置 / 子智能体 / 目录空间 / 渠道配置 / 定时任务 / 沙箱设置 / 扩展能力
+ * Tab：基础配置 / 子智能体（承载全部扩展模块：内部子标签 插件/技能/命令/子智能体/规则/钩子/服务）/
+ *      目录空间 / 渠道配置 / 定时任务 / 沙箱设置 / 扩展能力
  *
  * 视觉风格：居中简洁卡片、左侧 Tab 导航、GlassDropdown 玻璃拟态下拉、
  * 输入框聚焦散光；样式常量统一取自 settingsUi（tabTitle/label/input）。
@@ -27,10 +28,14 @@ import { useTheme } from '../hooks/useTheme';
 import { GlassDropdown, type DropdownOption } from './GlassDropdown';
 import ToggleSwitch from './ToggleSwitch';
 import { CronTab } from './CronTab';
-import { AgentsTab, type AgentsSessionApi } from './AgentsTab';
+import type { AgentsSessionApi } from './AgentsTab';
 import { BrowserTab } from './BrowserTab';
+import { ExtensionModulesTab, type ModuleToggleKind } from './ExtensionModulesTab';
 import { inputClass, labelClass, cardTitleClass, FieldLabel, TabHeader } from './settingsUi';
-import type { AgentEntry, AgentModelOption, PluginSnapshot, WebWorkspaceItem } from '../types/protocol';
+import type {
+  AgentModelOption, HookEntry, McpServerSnapshot, PluginSnapshot,
+  RuleSnapshot, SkillSnapshot, WebWorkspaceItem,
+} from '../types/protocol';
 import {
   envApi, oauthApi, settingsApi, channelsApi,
   type EnvInfo, type ModelConfig, type SettingsResponse, type CreateEnvPayload,
@@ -65,15 +70,17 @@ const OAUTH_POLL_INTERVAL = 5000;
 /** OAuth 最大轮询次数（约 5 分钟超时） */
 const OAUTH_MAX_POLLS = 60;
 
-/** 设置表单全部 Tab（左侧导航与内容区共用） */
-const SETUP_TAB_KEYS = ['settings', 'agents', 'workspaces', 'channels', 'cron', 'sandbox', 'extensions'] as const;
-type SetupTabKey = typeof SETUP_TAB_KEYS[number];
+/** 设置表单全部 Tab（左侧导航与内容区共用；子智能体 tab 内部再按七大扩展模块细分） */
+const SETUP_TAB_KEYS = [
+  'settings', 'modules', 'workspaces', 'channels', 'cron', 'sandbox', 'extensions',
+] as const;
+export type SetupTabKey = typeof SETUP_TAB_KEYS[number];
 
 /** Tab 对应的标题 i18n key（左侧导航与内容区统一大标题共用） */
 function tabLabelKey(tabKey: SetupTabKey): string {
   switch (tabKey) {
     case 'settings': return 'setupFormSettingsTitle';
-    case 'agents': return 'setupFormAgentsTitle';
+    case 'modules': return 'setupFormModulesTitle';
     case 'workspaces': return 'setupFormWorkspacesTitle';
     case 'channels': return 'setupFormChannelsTitle';
     case 'cron': return 'setupFormCronTitle';
@@ -167,7 +174,7 @@ interface SetupFormProps {
   /** 当前 UI 语言（由 App 通过 WebSocket state 驱动） */
   lang: UiLanguage;
   /** 初始打开的 Tab（目录按钮"管理目录…"直达目录空间页） */
-  initialTab?: 'settings' | 'agents' | 'workspaces' | 'channels' | 'cron' | 'sandbox' | 'extensions';
+  initialTab?: SetupTabKey;
   /** 注册的工作区列表（web_workspaces 驱动） */
   workspaces: WebWorkspaceItem[];
   /** 注册新目录空间（WS web_add_workspace，后端校验） */
@@ -188,15 +195,62 @@ interface SetupFormProps {
   onRequestStatusRefresh: () => void;
   /** 关闭表单回调 */
   onClose: () => void;
-  /** === 插件 Tab（App 透传会话数据）=== */
-  /** 插件快照（web_resources） */
+  /** === 七大扩展模块 Tab（App 透传会话资源快照）=== */
+  /** 插件快照（web_resources.plugins） */
   plugins?: PluginSnapshot[];
   /** 切换插件启用状态（WS web_plugin_toggle） */
   onPluginToggle?: (plugin: PluginSnapshot, enabled: boolean) => void;
+  /** 技能与命令快照（web_resources.skills） */
+  skills?: SkillSnapshot[];
+  /** 项目规则快照（web_resources.rules） */
+  rules?: RuleSnapshot[];
+  /** MCP 服务器快照（web_resources.mcp_servers） */
+  mcpServers?: McpServerSnapshot[];
+  /** 钩子声明清单（web_resources.hooks） */
+  hookEntries?: HookEntry[];
+  /** 资源快照所属工作区目录（null 表示尚未绑定目录） */
+  resourcesCwd?: string | null;
+  /** 模块资源启停（WS web_module_toggle；module=plugin 由本组件路由到 onPluginToggle） */
+  onModuleToggle?: (module: ModuleToggleKind, name: string, enabled: boolean, scope?: string) => void;
+  /** 重拉资源快照（模块 Tab 刷新按钮；缺省为活跃会话工作区） */
+  onRequestResources?: () => void;
   /** 全局设置写入（WS web_set_setting；浏览器配置等） */
   sendSetting?: (key: string, value: string | number | boolean) => void;
   /** Goal 开关切换回调（App 同步其本地 goalEnabled，供 /goal 命令前置判断） */
   onGoalToggle?: (enabled: boolean) => void;
+}
+
+/**
+ * 上次成功加载的表单数据缓存（模块级，跨面板开合复用）
+ *
+ * 重开面板时先以缓存同步水合全部回显字段（首帧即完整内容），
+ * 再由 reload 后台刷新最新值——避免每次打开都闪现"加载中"。
+ */
+let setupFormCache: {
+  settings: SettingsResponse;
+  envs: EnvInfo[];
+  activeEnvKey: string | null;
+  channels: ChannelsCfg;
+} | null = null;
+
+/**
+ * 预热设置面板数据缓存（App 挂载时调用一次）
+ *
+ * 使面板在应用启动后的**首次**打开也有完整内容可用，不出现加载态；
+ * 失败静默——面板打开时仍会走 reload 原路径重试。
+ */
+export async function prefetchSetupFormCache(): Promise<void> {
+  try {
+    const [s, e, c] = await Promise.all([settingsApi.get(), envApi.list(), channelsApi.get()]);
+    setupFormCache = {
+      settings: s,
+      envs: e.envs,
+      activeEnvKey: e.active_env_key,
+      channels: c as unknown as ChannelsCfg,
+    };
+  } catch {
+    // 预热失败静默（面板打开时重试）
+  }
 }
 
 /**
@@ -205,12 +259,12 @@ interface SetupFormProps {
  * @param props - 组件属性
  * @returns 表单 JSX
  */
-export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemoveWorkspace, onRequestWorkspaces, onSetDefaultWorkspace, onSetUiLanguage, agentsApi, defaultWorkspace, onRequestStatusRefresh, onClose, plugins, onPluginToggle, sendSetting, onGoalToggle }: SetupFormProps) {
+export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemoveWorkspace, onRequestWorkspaces, onSetDefaultWorkspace, onSetUiLanguage, agentsApi, defaultWorkspace, onRequestStatusRefresh, onClose, plugins, onPluginToggle, skills, rules, mcpServers, hookEntries, resourcesCwd, onModuleToggle, onRequestResources, sendSetting, onGoalToggle }: SetupFormProps) {
   const browserUse = plugins?.find((plugin) => plugin.is_builtin_browser);
   /** 当前 Tab */
-  const [tab, setTab] = useState<'settings' | 'agents' | 'workspaces' | 'channels' | 'cron' | 'sandbox' | 'extensions'>(initialTab ?? 'settings');
-  /** 加载状态 */
-  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<SetupTabKey>(initialTab ?? 'settings');
+  /** 加载状态（有缓存时首帧即为完整内容，无需加载态） */
+  const [loading, setLoading] = useState(() => !setupFormCache);
   /** 加载错误 */
   const [loadError, setLoadError] = useState<string | null>(null);
   /** 非敏感 settings 字段 */
@@ -277,8 +331,6 @@ export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemo
   const [modelParamsError, setModelParamsError] = useState<string | null>(null);
   /** 操作错误（env 列表即时操作的错误） */
   const [opError, setOpError] = useState<string | null>(null);
-  /** 子智能体内嵌向导模式（null 关闭 / 'create' 创建 / AgentEntry 编辑；受控传给 AgentsTab） */
-  const [agentWizardMode, setAgentWizardMode] = useState<'create' | AgentEntry | null>(null);
 
   // 组件是否仍挂载：reload 异步完成后避免对已卸载组件 setState
   const mountedRef = useRef(true);
@@ -288,52 +340,81 @@ export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemo
   }, []);
 
   /**
-   * 挂载加载 settings / envs / channels 回显
+   * 将一份已加载的 settings / envs / channels 应用到全部回显字段
+   * （reload 与缓存水合共用，保证两条路径的字段口径一致）
+   */
+  const applyLoadedData = useCallback((
+    s: SettingsResponse, envList: EnvInfo[], c: ChannelsCfg, activeKey: string | null,
+  ) => {
+    setSettings(s);
+    setWorkDir(s.working_directory ?? '');
+    setMemEnabled(s.memory?.enabled ?? true);
+    setMemAutoExtract(s.memory?.auto_extract ?? true);
+    setMemExtractModel(s.memory?.extract_model ?? '');
+    setMemDreamModel(s.memory?.dream_model ?? '');
+    setMemDir(s.memory?.directory ?? '');
+    setTitleEnabled(s.title?.enabled ?? false);
+    setTitleModel(s.title?.model ?? '');
+    // Goal 长任务功能开关（旧后端响应缺省时按启用兜底）
+    setGoalEnabled(s.goal?.enabled ?? true);
+    // 通知开关（旧后端响应缺省时按全开兜底）
+    setToastEnabled(s.notifications?.enabled ?? true);
+    setToastSound(s.notifications?.sound ?? true);
+    // 模型参数（默认值与后端 Settings 模型对齐）
+    setContextWindow(String(s.context_window ?? 200000));
+    setMaxTokens(String(s.max_tokens ?? 16384));
+    setMaxTurns(String(s.max_turns ?? 200));
+    // 权限 LLM 自动审核配置（auto 模式高危操作与沙箱拦截由 LLM 审核放行）
+    setReviewAuto(s.permission_review?.auto_review ?? false);
+    setReviewModel(s.permission_review?.review_model ?? '');
+    // 沙箱配置（默认值由后端保证返回）
+    setSandbox(s.sandbox ?? null);
+    // 权限风险分级配置（LOW/MEDIUM/HIGH 三层级）
+    setPermission(s.permission ?? null);
+    // 后端 ui_language 为 en-US / zh-CN / 空串；空串默认 zh-CN
+    setUiLang(s.ui_language === 'en-US' ? 'en-US' : 'zh-CN');
+    // 主题由 useTheme 独立加载并校正，无需在此赋值
+    setEnvs(envList);
+    setActiveEnvKey(activeKey);
+    setChannels(c);
+    setLoadError(null);
+  }, []);
+
+  // 缓存水合：存在上次加载的数据时，在首次渲染期间同步回填全部字段
+  // （render 阶段 setState 属 React 官方"渲染时调整派生状态"模式：提交前
+  // 重渲染，首帧即完整内容，重开面板不再闪现"加载中"）；随后 reload 仍
+  // 在后台拉取最新值覆盖，行为与原逻辑一致
+  const hydratedRef = useRef(false);
+  if (!hydratedRef.current) {
+    hydratedRef.current = true;
+    if (setupFormCache) {
+      applyLoadedData(
+        setupFormCache.settings, setupFormCache.envs, setupFormCache.channels, setupFormCache.activeEnvKey,
+      );
+    }
+  }
+
+  /**
+   * 挂载加载 settings / envs / channels 回显（成功后写入模块级缓存）
+   *
+   * 不再置 loading=true：有缓存时首帧已是完整内容，若在此切回加载态会把
+   * 完整页面打回"加载中"（重开面板闪烁的根因）；loading 仅表示"挂载时
+   * 尚无任何数据"，刷新期间旧值原样保留，请求返回后整体覆盖。
    */
   const reload = useCallback(async () => {
-    setLoading(true);
     try {
       const [s, e, c] = await Promise.all([settingsApi.get(), envApi.list(), channelsApi.get()]);
       if (!mountedRef.current) return;
-      setSettings(s);
-      setWorkDir(s.working_directory ?? '');
-      setMemEnabled(s.memory?.enabled ?? true);
-      setMemAutoExtract(s.memory?.auto_extract ?? true);
-      setMemExtractModel(s.memory?.extract_model ?? '');
-      setMemDreamModel(s.memory?.dream_model ?? '');
-      setMemDir(s.memory?.directory ?? '');
-      setTitleEnabled(s.title?.enabled ?? false);
-      setTitleModel(s.title?.model ?? '');
-      // Goal 长任务功能开关（旧后端响应缺省时按启用兜底）
-      setGoalEnabled(s.goal?.enabled ?? true);
-      // 通知开关（旧后端响应缺省时按全开兜底）
-      setToastEnabled(s.notifications?.enabled ?? true);
-      setToastSound(s.notifications?.sound ?? true);
-      // 模型参数（默认值与后端 Settings 模型对齐）
-      setContextWindow(String(s.context_window ?? 200000));
-      setMaxTokens(String(s.max_tokens ?? 16384));
-      setMaxTurns(String(s.max_turns ?? 200));
-      // 权限 LLM 自动审核配置（auto 模式高危操作与沙箱拦截由 LLM 审核放行）
-      setReviewAuto(s.permission_review?.auto_review ?? false);
-      setReviewModel(s.permission_review?.review_model ?? '');
-      // 沙箱配置（默认值由后端保证返回）
-      setSandbox(s.sandbox ?? null);
-      // 权限风险分级配置（LOW/MEDIUM/HIGH 三层级）
-      setPermission(s.permission ?? null);
-      // 后端 ui_language 为 en-US / zh-CN / 空串；空串默认 zh-CN
-      setUiLang(s.ui_language === 'en-US' ? 'en-US' : 'zh-CN');
-      // 主题由 useTheme 独立加载并校正，无需在此赋值
-      setEnvs(e.envs);
-      setActiveEnvKey(e.active_env_key);
-      setChannels(c as unknown as ChannelsCfg);
-      setLoadError(null);
+      const channelsCfg = c as unknown as ChannelsCfg;
+      applyLoadedData(s, e.envs, channelsCfg, e.active_env_key);
+      setupFormCache = { settings: s, envs: e.envs, activeEnvKey: e.active_env_key, channels: channelsCfg };
     } catch (err) {
       if (!mountedRef.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, []);
+  }, [applyLoadedData]);
 
   // 挂载时并行加载 settings / envs / channels
   useEffect(() => {
@@ -627,13 +708,6 @@ export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemo
     setTheme(val);
   }, [setTheme]);
 
-  /** 打开子智能体创建向导（创建按钮位于 Tab 标题行右侧） */
-  const openAgentCreate = useCallback(() => {
-    agentsApi.clearWizardState();
-    agentsApi.wizardInit();
-    setAgentWizardMode('create');
-  }, [agentsApi]);
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-md animate-fade-in" onClick={onClose}>
       <div
@@ -677,29 +751,45 @@ export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemo
           {/* 内容区：cron/目录空间 Tab 独立加载数据，不依赖 settings/envs/channels 主加载流程 */}
           <div className="flex-1 min-w-0 overflow-y-auto px-6 py-4 [scrollbar-gutter:stable]">
           {/* 统一 Tab 标题：层级为「左侧导航 → 内容区大标题 → 字段标签 → 正文」；
-              子智能体 Tab 的创建按钮与标题同行 */}
+              子智能体 Tab 附刷新按钮（资源随工作区联动；创建按钮内嵌于子智能体子标签底部） */}
           <TabHeader
             title={t(lang, tabLabelKey(tab))}
-            action={tab === 'agents' && !agentWizardMode ? (
-              <button
-                onClick={openAgentCreate}
-                className="px-3 py-1.5 text-sm text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors cursor-pointer shrink-0"
-              >
-                {t(lang, 'agentsTabCreate')}
-              </button>
-            ) : undefined}
+            action={
+              tab === 'modules' ? (
+                <button
+                  onClick={() => onRequestResources?.()}
+                  title={t(lang, 'modulesRefresh')}
+                  className="px-3 py-1.5 rounded-md text-sm border border-border-light text-content-secondary hover:bg-surface-hover transition-colors cursor-pointer shrink-0"
+                >
+                  {t(lang, 'modulesRefresh')}
+                </button>
+              ) : undefined
+            }
           />
           {tab === 'cron' ? (
             <CronTab lang={lang} workspaces={workspaces} />
-          ) : tab === 'agents' ? (
-            <AgentsTab
+          ) : tab === 'modules' ? (
+            <ExtensionModulesTab
               lang={lang}
+              agentsApi={agentsApi}
+              agentModels={agentModelOptions}
               workspaces={workspaces}
               defaultWorkspace={defaultWorkspace}
-              api={agentsApi}
-              models={agentModelOptions}
-              wizardMode={agentWizardMode}
-              onWizardModeChange={setAgentWizardMode}
+              plugins={plugins ?? []}
+              skills={skills ?? []}
+              rules={rules ?? []}
+              mcpServers={mcpServers ?? []}
+              hookEntries={hookEntries ?? []}
+              workspacePath={resourcesCwd ?? null}
+              hasWorkspace={!!resourcesCwd}
+              onToggle={(moduleKind, name, enabled, scope) => {
+                if (moduleKind === 'plugin') {
+                  const plugin = (plugins ?? []).find((p) => p.name === name);
+                  if (plugin) onPluginToggle?.(plugin, enabled);
+                  return;
+                }
+                onModuleToggle?.(moduleKind, name, enabled, scope);
+              }}
             />
           ) : tab === 'workspaces' ? (
             <WorkspacesTab
@@ -1300,6 +1390,8 @@ function SettingsTab(p: SettingsTabProps) {
     </div>
   );
 }
+
+// ===== 配置根目录卡片（基础配置 Tab；展示当前根 + 自动迁移入口） =====
 
 // ===== 扩展能力卡片（变更即存，无统一保存按钮；卡片壳样式与内置浏览器卡片一致） =====
 
@@ -2071,7 +2163,7 @@ function SandboxTab({ lang, sandbox, onSandboxPatch, error, permission }: Sandbo
               level="HIGH"
               titleKey="setupFieldSandboxRiskHigh"
               hintKey="setupFieldSandboxRiskHighHint"
-              badgeClass="text-danger bg-danger/10"
+              badgeClass="text-danger bg-surface-hover border border-[var(--badge-border)]"
             >
               <RiskPatternGroup
                 lang={lang}
@@ -2104,7 +2196,7 @@ function SandboxTab({ lang, sandbox, onSandboxPatch, error, permission }: Sandbo
               level="MEDIUM"
               titleKey="setupFieldSandboxRiskMedium"
               hintKey="setupFieldSandboxRiskMediumHint"
-              badgeClass="text-warning bg-warning/10"
+              badgeClass="text-warning bg-surface-hover border border-[var(--badge-border)]"
             >
               <RiskGrid lang={lang} labelKey="setupFieldSandboxRiskMediumTools" items={permission.medium_risk_tools} />
             </RiskLevelCard>
@@ -2115,7 +2207,7 @@ function SandboxTab({ lang, sandbox, onSandboxPatch, error, permission }: Sandbo
               level="LOW"
               titleKey="setupFieldSandboxRiskLow"
               hintKey="setupFieldSandboxRiskLowHint"
-              badgeClass="text-success bg-success/10"
+              badgeClass="text-success bg-surface-hover border border-[var(--badge-border)]"
             >
               <RiskGrid lang={lang} labelKey="setupFieldSandboxRiskLowCommands" items={permission.read_only_commands} />
             </RiskLevelCard>
@@ -2163,7 +2255,7 @@ function SandboxSection({ lang, titleKey, subtitleKey, defaultOpen = false, chil
  * @param props.level - 等级徽章文本（HIGH / MEDIUM / LOW）
  * @param props.titleKey - 标题 i18n key
  * @param props.hintKey - 说明 i18n key
- * @param props.badgeClass - 徽章配色（text-xx bg-xx/10）
+ * @param props.badgeClass - 徽章配色（文字色 + var(--badge-bg-subtle) 主题底色，与右栏徽标一致）
  * @param props.children - 卡片内容（字段与示例）
  */
 function RiskLevelCard({ lang, level, titleKey, hintKey, badgeClass, children }: {
@@ -2178,7 +2270,7 @@ function RiskLevelCard({ lang, level, titleKey, hintKey, badgeClass, children }:
         className="w-full flex items-center gap-2.5 px-3 py-2 bg-surface-card-alt hover:bg-surface-hover transition-colors cursor-pointer"
       >
         <svg className={`w-3 h-3 shrink-0 text-content-disabled transition-transform ${open ? 'rotate-90' : ''}`} viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M4.5 3L7.5 6L4.5 9" /></svg>
-        <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-bold tracking-wide ${badgeClass}`}>{level}</span>
+        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold tracking-wide ${badgeClass}`}>{level}</span>
         <span className="text-sm font-medium text-content-primary flex-1 text-left">{t(lang, titleKey)}</span>
       </button>
       {open && (

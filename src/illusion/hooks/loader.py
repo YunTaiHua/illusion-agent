@@ -15,6 +15,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from illusion.config.enabled import resolve
 from illusion.config.paths import get_project_hooks_dir, get_user_hooks_dir
 from illusion.hooks.events import HookEvent
 from illusion.hooks.schemas import (
@@ -161,17 +162,31 @@ def _load_local_hook_configs(cwd: str | Path | None) -> list[dict[str, list[Hook
     return configs
 
 
+def get_hook_enabled_preferences(
+    settings: Any, cwd: str | Path | None = None,
+) -> tuple[dict[str, bool], dict[str, bool]]:
+    """返回钩子事件启用映射（项目级, 用户级）。
+
+    统一 ``enabled_hooks`` 语义：键为 HookEvent 事件名，``{"PreToolUse": false}``
+    禁用该事件，"*" 为其余事件默认值；项目级覆盖用户级。
+    """
+    project_prefs: dict[str, bool] = {}
+    if cwd is not None:
+        from illusion.permissions.loader import load_project_permissions
+
+        project_permissions = load_project_permissions(cwd)
+        project_prefs = dict(project_permissions.enabled_hooks)
+    return project_prefs, dict(getattr(settings, "enabled_hooks", None) or {})
+
+
 def load_hook_registry(settings: Any, plugins: Any = None, cwd: str | Path | None = None) -> HookRegistry:
     """从设置、本地 JSON 声明和已启用插件加载钩子注册表。"""
     registry = HookRegistry()
 
-    # 加载项目级权限配置
-    from illusion.permissions.loader import load_project_permissions
-    project_permissions = load_project_permissions(cwd) if cwd else None
+    project_prefs, user_prefs = get_hook_enabled_preferences(settings, cwd)
 
-    # 检查是否禁用所有 hooks
-    if project_permissions and "*" in project_permissions.denied_hooks:
-        return registry
+    def event_allowed(event_value: str) -> bool:
+        return resolve(event_value, project_prefs, user_prefs)
 
     settings_hooks = _normalize_hook_config(getattr(settings, "hooks", {}))
     for raw_event, matchers in settings_hooks.items():
@@ -179,7 +194,7 @@ def load_hook_registry(settings: Any, plugins: Any = None, cwd: str | Path | Non
             event = HookEvent(str(raw_event))
         except ValueError:
             continue
-        if project_permissions and event.value in project_permissions.denied_hooks:
+        if not event_allowed(event.value):
             continue
         for matcher_def in matchers:
             registry.register(event, matcher_def)
@@ -190,7 +205,7 @@ def load_hook_registry(settings: Any, plugins: Any = None, cwd: str | Path | Non
                 event = HookEvent(str(raw_event))
             except ValueError:
                 continue
-            if project_permissions and event.value in project_permissions.denied_hooks:
+            if not event_allowed(event.value):
                 continue
             for matcher_def in matchers:
                 registry.register(event, matcher_def)
@@ -204,12 +219,104 @@ def load_hook_registry(settings: Any, plugins: Any = None, cwd: str | Path | Non
                 event = HookEvent(str(raw_event))
             except ValueError:
                 continue
-
-            # 检查是否禁用特定事件的 hooks
-            if project_permissions and event.value in project_permissions.denied_hooks:
+            if not event_allowed(event.value):
                 continue
-
             for matcher_def in matchers:
                 registry.register(event, matcher_def)
 
     return registry
+
+
+def collect_hook_catalog(settings: Any, plugins: Any = None, cwd: str | Path | None = None) -> list[dict[str, Any]]:
+    """收集全部钩子声明（含禁用项），供设置面板展示与启停状态回显。
+
+    与 :func:`load_hook_registry` 的发现口径一致（settings.hooks → 用户级
+    本地 JSON → 项目级本地 JSON → 已启用插件），但保留来源与内联禁用
+    标记，并按统一 ``enabled_hooks`` 映射（项目级 + 用户级）回显事件级
+    enabled 状态；``enabled`` 为事件级粒度（与会话钩子过滤粒度一致）。
+    """
+    project_prefs, user_prefs = get_hook_enabled_preferences(settings, cwd)
+
+    def event_enabled(event_value: str) -> bool:
+        return resolve(event_value, project_prefs, user_prefs)
+
+    entries: list[dict[str, Any]] = []
+
+    def collect(raw_value: Any, source: str, store_scope: str) -> None:
+        if not isinstance(raw_value, dict) or raw_value.get("enabled", True) is False:
+            return
+        events = raw_value.get("hooks", raw_value)
+        if not isinstance(events, dict):
+            return
+        for raw_event, matchers_value in events.items():
+            if not isinstance(raw_event, str):
+                continue
+            try:
+                HookEvent(raw_event)
+            except ValueError:
+                continue
+            for item in matchers_value if isinstance(matchers_value, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                inline_enabled = item.get("enabled", True) is not False
+                matcher = item.get("matcher") if isinstance(item.get("matcher"), str) else ""
+                item_hooks = item.get("hooks")
+                hooks = item_hooks if isinstance(item_hooks, list) else []
+                for raw_hook in hooks:
+                    if not isinstance(raw_hook, dict) or raw_hook.get("enabled", True) is False:
+                        continue
+                    detail = (
+                        raw_hook.get("command")
+                        or raw_hook.get("prompt")
+                        or raw_hook.get("url")
+                        or ""
+                    )
+                    entries.append({
+                        "event": raw_event,
+                        "matcher": matcher,
+                        "type": str(raw_hook.get("type", "")),
+                        "detail": str(detail),
+                        "source": source,
+                        # 存储作用域：项目级声明/项目级插件写项目文件，其余写用户 settings
+                        "scope": store_scope,
+                        # 事件级开关（用户级/项目级禁用）；内联 enabled:false
+                        # 的条目单独标记，不参与事件级启停
+                        "enabled": event_enabled(raw_event) and inline_enabled,
+                        "inline_disabled": not inline_enabled,
+                    })
+
+    # settings.hooks（用户级）
+    collect(getattr(settings, "hooks", {}), "user", "user")
+
+    # 本地 JSON 声明：用户根 → user，项目根 → project
+    roots: list[tuple[Path, str]] = [(get_user_hooks_dir().parent, "user")]
+    if cwd is not None:
+        roots.append((get_project_hooks_dir(cwd).parent, "project"))
+    seen_paths: set[str] = set()
+    for root, source in roots:
+        for path in _local_hook_config_paths(root):
+            try:
+                key = os.path.normcase(str(path.resolve()))
+            except OSError:
+                key = os.path.normcase(str(path.absolute()))
+            if key in seen_paths or not path.is_file():
+                continue
+            seen_paths.add(key)
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning("Failed to load Hook config %s: %s", path, exc)
+                continue
+            collect(raw, source, "project" if source == "project" else "user")
+
+    # 已启用插件的 hooks 声明
+    for plugin in plugins or []:
+        if not getattr(plugin, "enabled", True):
+            continue
+        collect(
+            getattr(plugin, "hooks", {}),
+            "plugin",
+            "project" if getattr(plugin, "scope", "user") == "project" else "user",
+        )
+
+    return entries

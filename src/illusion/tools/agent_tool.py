@@ -91,11 +91,21 @@ class AgentTool(BaseTool[AgentToolInput]):
 
     name = "agent"
 
+    def __init__(self, cwd: str | None = None) -> None:
+        # 工具注册表按工作区构建，描述需按该工作区解析启用映射
+        # （项目级 enabled_agents 只对所属目录生效）
+        self._cwd = cwd
+
     @property
     def description(self) -> str:  # type: ignore[override]
         """动态生成工具描述，包含当前所有可用 agent 类型。"""
-        from illusion.coordinator.agent_definitions import get_all_agent_definitions
+        from illusion.coordinator.agent_definitions import (
+            get_agent_enabled_preferences,
+            get_all_agent_definitions,
+            is_agent_enabled,
+        )
 
+        preferences = get_agent_enabled_preferences(self._cwd)
         lines = [
             "Launch a new agent to handle complex, multi-step tasks autonomously.",
             "",
@@ -103,7 +113,9 @@ class AgentTool(BaseTool[AgentToolInput]):
             "",
             "Available agent types and the tools they have access to:",
         ]
-        for agent_def in get_all_agent_definitions():
+        for agent_def in get_all_agent_definitions(cwd=self._cwd):
+            if not is_agent_enabled(agent_def.name, preferences=preferences):
+                continue
             tools_field = agent_def.tools
             if tools_field is None or tools_field == ["*"]:
                 tools_desc = "All tools available"
@@ -162,7 +174,9 @@ class AgentTool(BaseTool[AgentToolInput]):
         # 延迟导入以避免循环依赖
         from illusion.coordinator.agent_definitions import (
             get_agent_definition,
+            get_agent_enabled_preferences,
             get_all_agent_definitions,
+            is_agent_enabled,
         )
         from illusion.swarm.agent_executor import (
             AgentSpawnConfig,
@@ -179,7 +193,11 @@ class AgentTool(BaseTool[AgentToolInput]):
         if arguments.subagent_type:
             agent_def = get_agent_definition(arguments.subagent_type, cwd=cwd)
             if agent_def is None:
-                available = [a.name for a in get_all_agent_definitions(cwd=cwd)]
+                preferences = get_agent_enabled_preferences(cwd)
+                available = [
+                    a.name for a in get_all_agent_definitions(cwd=cwd)
+                    if is_agent_enabled(a.name, preferences=preferences)
+                ]
                 return ToolResult(
                     output=f"Agent type '{arguments.subagent_type}' not found. Available agents: {', '.join(available)}",
                     is_error=True,

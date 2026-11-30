@@ -1010,7 +1010,7 @@ class TestScopedPluginToggle:
         _install_web_test_plugin(tmp_path / "shadow/.illusion/plugins/local", hooks=_notes_hook("project hook"))
         policy = tmp_path / "denied/.illusion/permissions.json"
         policy.parent.mkdir(parents=True)
-        policy.write_text('{"denied_plugins":["notes"]}', encoding="utf-8")
+        policy.write_text('{"enabled_plugins":{"notes":false}}', encoding="utf-8")
         plain, shadow, denied = [await _web_test_workspace(host, tmp_path / key)
                                  for key in ("plain", "shadow", "denied")]
         s1 = await host._create_session(plain.cwd)
@@ -1021,7 +1021,8 @@ class TestScopedPluginToggle:
         assert load_settings().enabled_plugins["notes"] is False
         assert "user hook" not in s1.engine._hook_executor._registry.summary()
         assert "project hook" in s2.engine._hook_executor._registry.summary()
-        assert all(p.name != "notes" for p in denied.current_plugins())
+        denied_row = next(p for p in denied.current_plugins() if p.name == "notes")
+        assert denied_row.enabled is False
         assert not (Path(shadow.cwd) / ".illusion/permissions.json").exists()
         snapshots = {e.cwd: e.web_resources for e in events if e.type == "web_resources"}
         for cwd, scope, enabled in [(plain.cwd, "user", False), (shadow.cwd, "project", True)]:
@@ -1032,7 +1033,7 @@ class TestScopedPluginToggle:
         host = plugin_host
         policy = tmp_path / "denied/.illusion/permissions.json"
         policy.parent.mkdir(parents=True)
-        policy.write_text('{"denied_plugins":["*"]}', encoding="utf-8")
+        policy.write_text('{"enabled_plugins":{"browser-use":false}}', encoding="utf-8")
         roots = [await _web_test_workspace(host, tmp_path / key) for key in ("a", "b", "denied")]
         sessions = [await host._create_session(root.cwd) for root in roots]
         sessions[1].busy = True
@@ -1165,7 +1166,7 @@ class TestScopedPluginToggle:
             assert [e.type for e in events] == ["web_plugin_toggle_error"], name
         assert all(not (p / ".illusion/permissions.json").exists() for p in (a, b, outside))
         policy = a / ".illusion/permissions.json"
-        for invalid in ('{"denied_plugins":["browser-use"]}', '{'):
+        for invalid in ('{"enabled_plugins":[]}', '{'):
             policy.write_text(invalid, encoding="utf-8")
             events = await _web_plugin_toggle(host, "browser-use", True, cwd=first.cwd)
             assert [e.type for e in events] == ["web_plugin_toggle_error"]

@@ -47,7 +47,7 @@ Configuration priority: CLI arguments > project-level > global settings.json > b
 | Request | Layer |
 |---------|-------|
 | "Allow npm commands globally" | Global `settings.json` → `permission.allowed_tools` |
-| "Disable a skill for this project" | Project `.illusion/permissions.json` → `denied_skills` |
+| "Disable a skill for this project" | Project `.illusion/permissions.json` → `enabled_skills` (`{"skill-name": false}`) |
 | "Add an MCP server for this project" | Project `.illusion/mcp.json` |
 | "Add a project-specific command" | Project `.illusion/commands/<name>.md` |
 | "Add project-specific instructions" | `<project>/CLAUDE.md` |
@@ -482,7 +482,7 @@ MCP server types: `stdio` (command, args, env, cwd), `http` (url, headers). All 
 
 ### User-installed and built-in plugins
 
-Set `enabled_plugins` in `<user-config>/settings.json` for plugins installed under `<user-config>/plugins/`. For a project installation, set the same key in the project's `permissions.json` instead.
+Set `enabled_plugins` in `<user-config>/settings.json` for plugins installed under `<user-config>/plugins/`. For a project installation, set the same key in the project's `permissions.json` instead. The project-level `enabled_plugins` map is the project policy layer: it applies to installs from any scope and takes precedence over user-level values.
 
 ```json
 {
@@ -501,31 +501,30 @@ Project-level config lives in `<project>/.illusion/`. It overrides or supplement
 
 ### Project Permissions (`.illusion/permissions.json`)
 
-Controls deny-lists for the current project. **Highest priority** — overrides global settings.
+Controls enable/disable switches for the current project. **Highest priority** — overrides global settings. All module switches use the unified `enabled_*` map form: `{"name": false}` disables a resource, `"*"` sets the default for every other resource.
 
 ```json
 {
   "denied_tools": ["bash"],
-  "denied_skills": ["dangerous-skill"],
-  "denied_hooks": ["pre_tool_use"],
-  "enabled_plugins": {"project-reports": true},
-  "denied_plugins": ["unwanted-plugin"],
-  "denied_mcp_servers": ["external-server"],
-  "denied_memory": false,
-  "denied_rules": ["rule-name"]
+  "enabled_skills": {"dangerous-skill": false},
+  "enabled_hooks": {"PreToolUse": false},
+  "enabled_plugins": {"project-reports": true, "unwanted-plugin": false},
+  "enabled_mcp_servers": {"external-server": false},
+  "enabled_memory": true,
+  "enabled_rules": {"rule-name": false}
 }
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `denied_tools` | list | `[]` | Tools always denied |
-| `denied_skills` | list | `[]` | Disabled skill names, `["*"]` = all |
-| `denied_hooks` | list | `[]` | Disabled hook events, `["*"]` = all |
-| `enabled_plugins` | object | `{}` | Enable/disable overrides for plugins installed in this project; absence uses the manifest default |
-| `denied_plugins` | list | `[]` | Plugins blocked in this workspace across all installation scopes; `["*"]` blocks all and takes precedence over enablement |
-| `denied_mcp_servers` | list | `[]` | Disabled MCP server names, `["*"]` = all |
-| `denied_memory` | bool | false | Disable memory function |
-| `denied_rules` | list | `[]` | Disabled rule names, `["*"]` = all |
+| `enabled_skills` | object | `{}` | Skill/command enable map; `false` disables, `"*"` sets the default for the rest |
+| `enabled_hooks` | object | `{}` | Hook event enable map (keys are HookEvent names) |
+| `enabled_plugins` | object | `{}` | Plugin enable map; applies to installs from any scope, exact names win over `"*"` |
+| `enabled_mcp_servers` | object | `{}` | MCP server enable map; an explicit entry overrides the server config's own `enabled` flag |
+| `enabled_agents` | object | `{}` | Subagent enable map; project entries override user-level settings |
+| `enabled_memory` | bool | true | Whether project memory is enabled |
+| `enabled_rules` | object | `{}` | Rule enable map |
 
 **Priority:** Project `permissions.json` > Global `settings.json` > Defaults
 
@@ -687,7 +686,7 @@ Also scanned (sorted by filename, each file is an independent rule):
 ### Disable a skill for this project (project permissions)
 ```json
 {
-  "denied_skills": ["dangerous-skill"]
+  "enabled_skills": {"dangerous-skill": false}
 }
 ```
 Save to `<project>/.illusion/permissions.json`.
@@ -695,7 +694,7 @@ Save to `<project>/.illusion/permissions.json`.
 ### Disable all MCP servers for this project (project permissions)
 ```json
 {
-  "denied_mcp_servers": ["*"]
+  "enabled_mcp_servers": {"*": false}
 }
 ```
 Save to `<project>/.illusion/permissions.json`.

@@ -143,7 +143,7 @@ type: user|feedback|project|reference
 ### 启用/禁用与自定义目录
 
 - `settings.json` → `memory.enabled: false` 可完全禁用记忆功能（不注入提示词、不搜索、不后台提取）
-- 项目级 `permissions.json` → `denied_memory: true` 可在单个项目禁用记忆
+- 项目级 `permissions.json` → `enabled_memory: false` 可在单个项目禁用记忆
 - `settings.json` → `memory.directory: "~/my-memory"` 可自定义记忆目录（web 端设置弹窗中亦可配置）
 - `memory.extract_model` / `memory.dream_model`：分别为提取/整合子代理指定模型（`env_N.model_N` 格式，不指定继承当前模型）
 
@@ -163,18 +163,20 @@ type: user|feedback|project|reference
 
 ## 项目级权限配置 (permissions.json)
 
-项目级 `permissions.json` 文件位于 `<project>/.illusion/permissions.json`，用于控制该项目的权限和禁用开关。
+项目级 `permissions.json` 文件位于 `<project>/.illusion/permissions.json`，用于控制该项目的权限和启用/禁用开关（统一采用 `enabled_*` 映射：`{"名称": false}` 禁用，`"*"` 为其余资源默认值）。
 
 ### 配置示例
 
 ```json
 {
   "denied_tools": ["bash"],
-  "denied_skills": ["dangerous-skill"],
-  "denied_hooks": ["PreToolUse"],
-  "denied_plugins": ["unwanted-plugin"],
-  "denied_mcp_servers": ["external-server"],
-  "denied_memory": false
+  "enabled_skills": {"dangerous-skill": false},
+  "enabled_agents": {"explore": false},
+  "enabled_hooks": {"PreToolUse": false},
+  "enabled_plugins": {"unwanted-plugin": false},
+  "enabled_mcp_servers": {"external-server": false},
+  "enabled_rules": {"rule-name": false},
+  "enabled_memory": false
 }
 ```
 
@@ -183,13 +185,13 @@ type: user|feedback|project|reference
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `denied_tools` | list | `[]` | 始终拒绝的工具列表 |
-| `denied_skills` | list | `[]` | 禁用的 skill 名称列表，`["*"]` 表示全部禁用 |
-| `denied_hooks` | list | `[]` | 禁用的 hook 事件列表，`["*"]` 表示全部禁用 |
-| `enabled_plugins` | object | `{}` | 项目安装的插件开关，按清单名称映射到 `true` 或 `false`，未设置时采用插件默认值 |
-| `denied_plugins` | list | `[]` | 本项目禁止加载的插件名称，适用于所有来源，优先于启用开关；`["*"]` 表示全部禁用 |
-| `denied_mcp_servers` | list | `[]` | 禁用的 MCP 服务器名称列表，`["*"]` 表示全部禁用 |
-| `denied_memory` | bool | `false` | 是否禁用 memory 功能 |
-| `denied_rules` | list | `[]` | 禁用的规则名称列表，`["*"]` 表示全部禁用 |
+| `enabled_skills` | object | `{}` | 技能/命令启用映射，`{"名称": false}` 禁用，`"*"` 为其余默认值 |
+| `enabled_hooks` | object | `{}` | Hook 事件启用映射（键为 HookEvent 事件名） |
+| `enabled_plugins` | object | `{}` | 插件启用映射，对所有安装来源生效（精确名优先于 `"*"`），未声明时采用插件默认值 |
+| `enabled_mcp_servers` | object | `{}` | MCP 服务器启用映射，显式条目覆盖服务器配置自身的 `enabled` 标记 |
+| `enabled_agents` | object | `{}` | 子智能体启用映射，项目级条目覆盖用户级设置 |
+| `enabled_rules` | object | `{}` | 规则启用映射 |
+| `enabled_memory` | bool | `true` | 是否启用项目记忆功能 |
 
 ### 优先级规则
 

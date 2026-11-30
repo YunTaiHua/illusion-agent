@@ -17,9 +17,15 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
+from illusion.config.enabled import resolve, set_entry
 from illusion.config.paths import get_config_dir, get_project_config_dir
 from illusion.mcp.types import McpServerConfig
-from illusion.permissions.loader import load_project_permissions, set_project_plugin_preference
+from illusion.permissions.loader import (
+    ensure_project_permissions_writable,
+    load_project_permissions,
+    remove_project_enabled_entry,
+    set_project_enabled_entry,
+)
 from illusion.plugins.schemas import LegacyPluginManifest, PluginManifest
 from illusion.plugins.types import LoadedPlugin, PluginScope, is_builtin_browser_install
 from illusion.skills.types import SkillDefinition
@@ -258,21 +264,30 @@ def _discover_installs(cwd: str | Path) -> dict[str, _PluginInstall]:
 
 
 def load_plugins(settings: Any, cwd: str | Path) -> list[LoadedPlugin]:
-    """加载当前工作区可见的插件，保留可重新启用的普通禁用项。"""
+    """加载当前工作区可见的插件，保留可重新启用的普通禁用项。
+
+    启用状态按统一 ``enabled_plugins`` 映射解析：项目级映射是覆盖全部
+    安装的策略层（精确名优先于 ``"*"``）；用户级映射只作用于用户级
+    安装（保留项目开关的目录隔离）；缺省回落到清单的
+    ``enabled_by_default``。
+    """
     try:
         permissions = load_project_permissions(cwd, strict=True)
     except ValueError as exc:
         logger.warning("Skipping plugins: %s", exc)
         return []
-    if "*" in permissions.denied_plugins:
-        return []
+
+    project_prefs = dict(permissions.enabled_plugins)
+    user_prefs = dict(getattr(settings, "enabled_plugins", None) or {})
 
     plugins: list[LoadedPlugin] = []
     for name, install in _discover_installs(cwd).items():
-        if permissions.denied_plugins and permissions.is_plugin_denied(name, legacy_name=install.legacy_name):
-            continue
-        preferences = settings.enabled_plugins if install.scope == "user" else permissions.enabled_plugins
-        plugins.append(_load_install(install, preferences))
+        layers = (project_prefs, user_prefs) if install.scope == "user" else (project_prefs,)
+        enabled = resolve(
+            name, *layers,
+            default=install.manifest.enabled_by_default,
+        )
+        plugins.append(_load_install(install, enabled))
     return plugins
 
 
@@ -293,37 +308,84 @@ def set_plugin_enabled(
             f"Plugin '{name}' has scope '{install.scope}', not '{scope}'. Refresh the plugin list."
         )
 
-    if install.scope == "project":
-        set_project_plugin_preference(cwd, name, enabled, legacy_name=install.legacy_name)
-    else:
-        from illusion.config.paths import get_config_file_path
-        from illusion.config.settings import load_settings, save_settings
-        from illusion.utils.atomic_write import config_write_lock
+    from illusion.config.enabled import WILDCARD, needs_override, remove_entry
+    from illusion.config.settings import load_settings, save_settings
 
-        try:
-            with config_write_lock(get_config_file_path()):
-                load_project_permissions(cwd, strict=True).require_plugin_allowed(name, legacy_name=install.legacy_name)
-                settings = load_settings()
-                settings.enabled_plugins[name] = enabled
-                save_settings(settings)
-        except (OSError, ValueError, TypeError) as exc:
-            raise ValueError(f"Cannot update user settings for plugin '{name}': {exc}") from exc
+    try:
+        if install.scope == "project":
+            # 项目级插件：先校验目标文件可安全写入（真实工作区内、非链接），
+            # 即便本次只是清除声明不落盘，也不允许越界工作区的配置参与启停
+            ensure_project_permissions_writable(cwd)
+        # 项目策略不可读时拒绝写入：开关的实际生效值依赖项目级映射，
+        # 在损坏策略上写入等于把用户选择建立在未知覆盖之上
+        project_prefs = dict(load_project_permissions(cwd, strict=True).enabled_plugins)
+        user_prefs = (
+            dict(load_settings().enabled_plugins or {})
+            if install.scope == "user" else {}
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"Cannot update plugin '{name}': {exc}") from exc
+    original_project, original_user = dict(project_prefs), dict(user_prefs)
+
+    def clear_disabling(mapping: dict[str, bool]) -> None:
+        """清除会生效的禁用声明：精确名条目移除，纯通配覆盖写显式 true。"""
+        if not needs_override(mapping, name):
+            return
+        if mapping.get(WILDCARD) is False:
+            set_entry(mapping, name, True)
+        else:
+            remove_entry(mapping, name)
+
+    if enabled:
+        # 启用与其它模块同语义：清除所有会生效的禁用声明（项目策略 → 用户级）；
+        # 默认关闭的插件（清单 enabled_by_default=False）再在所属层写显式 true；
+        # 无禁用声明且默认启用时不产生任何多余条目
+        clear_disabling(project_prefs)
+        if install.scope == "user":
+            clear_disabling(user_prefs)
+        layers = (project_prefs, user_prefs) if install.scope == "user" else (project_prefs,)
+        if not resolve(name, *layers, default=install.manifest.enabled_by_default):
+            set_entry(project_prefs if install.scope == "project" else user_prefs, name, True)
+    else:
+        # 禁用只写资源所属层级（项目安装 → 项目文件，其余 → 用户配置）
+        set_entry(
+            project_prefs if install.scope == "project" else user_prefs, name, False,
+        )
+
+    try:
+        if project_prefs != original_project:
+            target = next(
+                (v for k, v in project_prefs.items() if str(k).casefold() == name.casefold()),
+                None,
+            )
+            if target is None:
+                remove_project_enabled_entry(cwd, "enabled_plugins", name)
+            else:
+                set_project_enabled_entry(cwd, "enabled_plugins", name, bool(target))
+        if user_prefs != original_user:
+            save_settings(load_settings().model_copy(update={"enabled_plugins": user_prefs}))
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"Cannot update plugin '{name}': {exc}") from exc
     return install.scope
 
 
 def load_plugin(path: Path, enabled_plugins: dict[str, bool]) -> LoadedPlugin | None:
-    """独立加载单个插件目录，保留原有调用约定。"""
+    """独立加载单个插件目录，保留原有调用约定（映射按统一语义解析）。"""
     path = Path(path)
     loaded = _load_manifest(path)
     if loaded is None:
         return None
-    return _load_install(_PluginInstall("user", path, *loaded), enabled_plugins)
+    install = _PluginInstall("user", path, *loaded)
+    enabled = resolve(
+        install.manifest.name, enabled_plugins,
+        default=install.manifest.enabled_by_default,
+    )
+    return _load_install(install, enabled)
 
 
-def _load_install(install: _PluginInstall, enabled_plugins: dict[str, bool]) -> LoadedPlugin:
+def _load_install(install: _PluginInstall, enabled: bool) -> LoadedPlugin:
     plugin_root = install.path.resolve()
     manifest = install.manifest
-    enabled = (enabled_plugins or {}).get(manifest.name, manifest.enabled_by_default)
 
     # skills 有显式声明时使用声明的完整入口集合，否则使用 skills_dir 默认入口。
     if manifest.skills is None:

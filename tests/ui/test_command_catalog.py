@@ -103,23 +103,27 @@ def test_resource_dynamic_candidates_follow_workspace_snapshot(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
+    from illusion.config.settings import load_settings
     from illusion.ui.web.ws_web_api import _collect_resources
 
-    def registry_for(cwd: str) -> SkillRegistry:
-        registry = SkillRegistry()
+    def catalog_for(cwd: str) -> list[SkillDefinition]:
+        # 快照层改用全量发现（含禁用项回显），斜杠候选仅取 enabled 条目
         name = "workspace-a:review" if cwd.endswith("a") else "workspace-b:review"
-        registry.register(SkillDefinition(name=name, description="review", content="", source="project", kind="command"))
-        registry.register(SkillDefinition(name="exit", description="shadow", content="", source="project"))
-        return registry
+        return [
+            SkillDefinition(name=name, description="review", content="", source="project", kind="command"),
+            SkillDefinition(name="exit", description="shadow", content="", source="project"),
+        ]
 
-    monkeypatch.setattr("illusion.skills.loader.load_skill_registry", registry_for)
+    monkeypatch.setattr("illusion.skills.loader.load_all_skill_definitions", catalog_for)
     monkeypatch.setattr(
         "illusion.coordinator.agent_definitions.get_all_agent_definitions",
         lambda cwd: [],
     )
+    from illusion.permissions.schemas import ProjectPermissions
+
     monkeypatch.setattr(
         "illusion.permissions.loader.load_project_permissions",
-        lambda cwd: SimpleNamespace(denied_rules=[], denied_skills=[], denied_plugins=[]),
+        lambda cwd, **kwargs: ProjectPermissions(),
     )
 
     def make_bundle(cwd: str) -> SimpleNamespace:
@@ -127,6 +131,7 @@ def test_resource_dynamic_candidates_follow_workspace_snapshot(
             cwd=cwd,
             commands=_bundle("exit", "compact").commands,
             current_plugins=list,
+            current_settings=load_settings,
             mcp_manager=SimpleNamespace(list_statuses=list),
         )
 
@@ -136,3 +141,19 @@ def test_resource_dynamic_candidates_follow_workspace_snapshot(
     assert [entry["name"] for entry in first["slash_commands"]] == ["/workspace-a:review"]
     assert [entry["name"] for entry in second["slash_commands"]] == ["/workspace-b:review"]
     assert all(entry["name"] != "/exit" for entry in first["slash_commands"])
+
+
+def test_disabled_resources_are_excluded_from_suggestions() -> None:
+    """enabled=false 的技能/命令不得出现在斜杠补全目录（输入框建议）。"""
+    bundle = _bundle("exit")
+    entries = [
+        {"name": "report", "kind": "command", "description": "d", "enabled": False},
+        {"name": "keep", "kind": "skill", "description": "k", "enabled": True},
+        {"name": "legacy", "kind": "skill", "description": "l"},
+    ]
+
+    candidates = slash_resource_entries(bundle, entries)
+
+    names = [entry["name"] for entry in candidates]
+    assert "/report" not in names
+    assert "/keep" in names and "/legacy" in names  # 未声明视为启用

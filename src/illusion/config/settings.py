@@ -440,6 +440,11 @@ class Settings(BaseModel):
     browser: BrowserSettings = Field(default_factory=BrowserSettings)
     agent_models: dict[str, str] = Field(default_factory=dict)  # 内置 agent 的默认模型固化（agent 名 → "inherit" | "env_N.model_M"）。
     enabled_plugins: dict[str, bool] = Field(default_factory=dict)
+    # 统一启用映射（与项目级 .illusion/permissions.json 同语义）：
+    # {"名称": false} 禁用，"*" 为其余资源默认值；解析见 config.enabled
+    enabled_skills: dict[str, bool] = Field(default_factory=dict)  # 技能/命令（含内置与插件命名空间名）
+    enabled_agents: dict[str, bool] = Field(default_factory=dict)  # 子智能体（含内置）
+    enabled_hooks: dict[str, bool] = Field(default_factory=dict)  # 钩子事件名（HookEvent 字符串）
     mcp_servers: dict[str, McpServerConfig] = Field(default_factory=dict)
     ui_language: str = ""  # 空字符串表示未设置，由 _ensure_language 引导选择
     show_thinking: bool = True

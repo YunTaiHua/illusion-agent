@@ -24,14 +24,14 @@ class TestLoadSkillRegistryPermissions:
         assert len(skills) > 0
 
     def test_denied_specific_skill(self, tmp_path: Path) -> None:
-        """测试禁用特定 skill"""
+        """测试禁用特定 skill（enabled_skills 映射 false）"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_skills": ["debug"],
+                "enabled_skills": {"debug": False},
             }),
             encoding="utf-8",
         )
@@ -42,14 +42,14 @@ class TestLoadSkillRegistryPermissions:
         assert "debug" not in skill_names
 
     def test_denied_all_skills(self, tmp_path: Path) -> None:
-        """测试禁用所有 skills"""
+        """测试通配键 "*": false 关闭所有 skills"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_skills": ["*"],
+                "enabled_skills": {"*": False},
             }),
             encoding="utf-8",
         )

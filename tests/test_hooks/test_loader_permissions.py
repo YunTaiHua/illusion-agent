@@ -44,14 +44,14 @@ class TestLoadHookRegistryPermissions:
         assert len(hooks) > 0
 
     def test_denied_specific_event(self, tmp_path: Path) -> None:
-        """测试禁用特定事件的 hooks"""
+        """测试禁用特定事件（enabled_hooks 映射 false）"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_hooks": ["PreToolUse"],
+                "enabled_hooks": {"PreToolUse": False},
             }),
             encoding="utf-8",
         )
@@ -62,14 +62,14 @@ class TestLoadHookRegistryPermissions:
         assert len(hooks) == 0
 
     def test_denied_all_hooks(self, tmp_path: Path) -> None:
-        """测试禁用所有 hooks"""
+        """测试通配键 "*": false 关闭所有 hooks"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_hooks": ["*"],
+                "enabled_hooks": {"*": False},
             }),
             encoding="utf-8",
         )

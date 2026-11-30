@@ -694,6 +694,7 @@ async def build_runtime(
         channel_tools=channel_tools,
         goal_enabled=settings.goal.enabled,
         browser_enabled=browser_plugin_enabled,
+        cwd=cwd,
     )
     # 应用 CLI 工具过滤（--allowed-tools / --disallowed-tools）
     if allowed_tools is not None or disallowed_tools is not None:
@@ -1311,6 +1312,14 @@ async def handle_line(
         if command.name == "plugin":
             # 热切换后 bundle 持有当前引擎的管理器，关闭会话时释放正确的实例。
             bundle.browser_manager = bundle.engine._tool_metadata.get("browser_manager")
+            # 插件可能携带 MCP 服务器：与 Web 设置面板共用运行时对账，
+            # 使终端 /plugin enable|disable 同样即时断开/挂载连接与工具
+            try:
+                from illusion.mcp.runtime_sync import sync_mcp_runtime
+
+                await sync_mcp_runtime([bundle])
+            except Exception:
+                logging.getLogger(__name__).exception("终端插件启停后同步 MCP 失败")
         if result.reset_session:
             bundle.session_id = uuid4().hex[:12]
             # 清除共享 session_name：reset 后是全新会话，上一会话的重命名名称

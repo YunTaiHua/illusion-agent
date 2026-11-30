@@ -34,14 +34,14 @@ class TestLoadMcpServerConfigsPermissions:
         assert "server-b" in configs
 
     def test_denied_specific_server(self, tmp_path: Path) -> None:
-        """测试禁用特定 MCP 服务器"""
+        """测试禁用特定 MCP 服务器（enabled_mcp_servers 映射 false）"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_mcp_servers": ["server-a"],
+                "enabled_mcp_servers": {"server-a": False},
             }),
             encoding="utf-8",
         )
@@ -52,14 +52,14 @@ class TestLoadMcpServerConfigsPermissions:
         assert "server-b" in configs
 
     def test_denied_all_servers(self, tmp_path: Path) -> None:
-        """测试禁用所有 MCP 服务器"""
+        """测试通配键 "*": false 关闭所有 MCP 服务器"""
         # 创建权限配置
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_mcp_servers": ["*"],
+                "enabled_mcp_servers": {"*": False},
             }),
             encoding="utf-8",
         )

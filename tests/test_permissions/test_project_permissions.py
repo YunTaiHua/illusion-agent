@@ -14,43 +14,48 @@ class TestProjectPermissions:
     """ProjectPermissions 数据类测试"""
 
     def test_default_values(self) -> None:
-        """测试默认值"""
+        """测试默认值：启用映射为空、记忆默认启用"""
         perms = ProjectPermissions()
-        assert perms.denied_skills == []
-        assert perms.denied_hooks == []
-        assert perms.denied_plugins == []
-        assert perms.denied_mcp_servers == []
-        assert perms.denied_memory is False
-        assert perms.denied_rules == []
+        assert perms.enabled_skills == {}
+        assert perms.enabled_hooks == {}
+        assert perms.enabled_plugins == {}
+        assert perms.enabled_mcp_servers == {}
+        assert perms.enabled_agents == {}
+        assert perms.enabled_rules == {}
+        assert perms.enabled_memory is True
 
     def test_custom_values(self) -> None:
-        """测试自定义值"""
+        """测试自定义值（enabled_* 映射：false 表示禁用）"""
         perms = ProjectPermissions(
-            denied_skills=["skill-a", "skill-b"],
-            denied_hooks=["PreToolUse"],
-            denied_plugins=["plugin-a"],
-            denied_mcp_servers=["server-a"],
-            denied_memory=True,
-            denied_rules=["rule-a", "rule-b"],
+            enabled_skills={"skill-a": False, "skill-b": False},
+            enabled_hooks={"PreToolUse": False},
+            enabled_plugins={"plugin-a": False},
+            enabled_mcp_servers={"server-a": False},
+            enabled_agents={"explore": False},
+            enabled_memory=False,
+            enabled_rules={"rule-a": False, "rule-b": False},
         )
-        assert perms.denied_skills == ["skill-a", "skill-b"]
-        assert perms.denied_hooks == ["PreToolUse"]
-        assert perms.denied_plugins == ["plugin-a"]
-        assert perms.denied_mcp_servers == ["server-a"]
-        assert perms.denied_memory is True
-        assert perms.denied_rules == ["rule-a", "rule-b"]
+        assert perms.enabled_skills == {"skill-a": False, "skill-b": False}
+        assert perms.enabled_hooks == {"PreToolUse": False}
+        assert perms.enabled_plugins == {"plugin-a": False}
+        assert perms.enabled_mcp_servers == {"server-a": False}
+        assert perms.enabled_agents == {"explore": False}
+        assert perms.enabled_memory is False
+        assert perms.enabled_rules == {"rule-a": False, "rule-b": False}
 
     def test_wildcard(self) -> None:
-        """测试通配符"""
+        """测试通配键 "*"：其余资源默认关闭，具体名可单独启用"""
         perms = ProjectPermissions(
-            denied_skills=["*"],
-            denied_hooks=["*"],
-            denied_plugins=["*"],
-            denied_mcp_servers=["*"],
-            denied_rules=["*"],
+            enabled_skills={"*": False, "skill-a": True},
+            enabled_hooks={"*": False},
+            enabled_plugins={"*": False},
+            enabled_mcp_servers={"*": False},
+            enabled_agents={"*": False},
+            enabled_rules={"*": False},
         )
-        assert perms.denied_skills == ["*"]
-        assert perms.denied_hooks == ["*"]
-        assert perms.denied_plugins == ["*"]
-        assert perms.denied_mcp_servers == ["*"]
-        assert perms.denied_rules == ["*"]
+        assert perms.enabled_skills == {"*": False, "skill-a": True}
+        assert perms.enabled_hooks == {"*": False}
+        assert perms.enabled_plugins == {"*": False}
+        assert perms.enabled_mcp_servers == {"*": False}
+        assert perms.enabled_agents == {"*": False}
+        assert perms.enabled_rules == {"*": False}

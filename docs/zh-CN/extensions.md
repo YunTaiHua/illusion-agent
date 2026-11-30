@@ -3,6 +3,7 @@
 ## 目录
 
 - [概述](#概述)
+- [模块启停映射](#模块启停映射)
 - [MCP 服务器配置](#mcp-服务器配置)
 - [规则配置](#规则配置)
 - [插件系统](#插件系统)
@@ -22,6 +23,31 @@ IllusionAgent 会从用户配置根目录、当前项目、内置内容和已启
 不同资源类型使用不同的加载顺序。项目技能会覆盖同名用户技能，命令使用首次发现优先，因此用户命令优先于项目命令和插件命令。插件资源仅从已启用插件加载。
 
 ---
+
+## 模块启停映射
+
+所有模块开关在用户级 `<user-config>/settings.json` 与项目级 `<project>/.illusion/permissions.json` 中使用同一种映射形式：
+
+```json
+{
+  "enabled_skills": {"academic-research-skills": false},
+  "enabled_agents": {"explore": false},
+  "enabled_hooks": {"PreToolUse": false},
+  "enabled_plugins": {"my-plugin": true},
+  "enabled_mcp_servers": {"external-server": false},
+  "enabled_rules": {"rule-name": false},
+  "enabled_memory": true
+}
+```
+
+解析规则：
+
+1. 精确名（先区分大小写、再大小写不敏感）始终优先于 `"*"` 通配；
+2. 两层都声明同名资源时，项目级取值优先；
+3. 未声明的资源默认启用（插件/MCP 服务器保留自身的 `enabled_by_default` / `enabled` 标记）；
+4. `"*": false` 将该作用域内其余资源默认关闭，需要保留的资源以具体名 `true` 列出。
+
+Web 设置「子智能体」页会自动写入这些映射（项目级资源写入项目文件，其余写入用户 `settings.json`）。
 
 ## MCP 服务器配置
 
@@ -252,7 +278,7 @@ Web 插件开关和终端的 `/plugin enable <名称>`、`/plugin disable <名�
 }
 ```
 
-未配置开关时使用清单的 `enabled_by_default`。项目安装只读取所属项目的开关，即使全局已有同名键。项目 `denied_plugins` 命中名称或 `"*"` 时，对所有来源的插件都优先禁用。普通启停操作会保留这条权限规则。
+未配置开关时使用清单的 `enabled_by_default`。项目的 `enabled_plugins` 映射是覆盖全部安装来源的策略层：精确名条目优先于用户级取值，`"*"` 为其余插件设定默认值（用户级的具体名声明仍优先于裸 `"*"`）。
 
 插件提供的命令、技能和钩子可随开关刷新。插件提供的 MCP 服务在下次构建工作区运行时按新配置连接。重启对应的 Web 服务或终端进程即可应用。
 
@@ -507,7 +533,7 @@ hooks:
 
 ## 插件配置
 
-项目插件的普通开关与项目禁用策略都存放在 `<project>/.illusion/permissions.json`。`enabled_plugins` 保存本项目安装的插件的开关，`denied_plugins` 可按名称或 `"*"` 拒绝任意来源的插件。用户级和内置插件的开关位于用户的 `settings.json`。详见[插件启用/禁用](#插件启用禁用)。
+项目级插件开关存放在 `<project>/.illusion/permissions.json` 的 `enabled_plugins` 映射中，对所有安装来源生效；用户级和内置插件的开关同样位于用户 `settings.json` 的 `enabled_plugins`。详见[插件启用/禁用](#插件启用禁用)。
 
 ### 源码参考
 
@@ -527,28 +553,34 @@ hooks:
     "server-name": {
       "command": "python",
       "args": ["server.py"],
-      "enabled": false  // 禁用此服务器
+      "enabled": false
     }
   }
 }
 ```
 
+> `enabled: false` 禁用此服务器。
+
 省略 `type` 字段时默认按 `stdio` 处理。
 
-### 项目级禁用
+### 项目级启停
 
-在 `<project>/.illusion/permissions.json` 的 `denied_mcp_servers` 字段中控制：
+在 `<project>/.illusion/permissions.json` 的 `enabled_mcp_servers` 映射中控制（显式条目覆盖服务器配置自身的 `enabled` 标记）：
 
 ```json
 {
-  "denied_mcp_servers": ["server-name"]  // 禁用特定服务器
-  "denied_mcp_servers": ["*"]            // 禁用所有服务器
+  "enabled_mcp_servers": {
+    "server-name": false,
+    "*": false
+  }
 }
 ```
 
+> `server-name: false` 禁用特定服务器；`"*": false` 令其余服务器默认禁用，可用具体名 `true` 单独放行。
+
 ### 优先级
 
-项目级 `denied_mcp_servers` > 全局 `enabled` 字段 > 默认值
+项目级 `enabled_mcp_servers` 精确名 > 服务器配置 `enabled` 字段 > 项目级 `"*"` > 默认值
 
 ### 源码参考
 
@@ -565,24 +597,28 @@ hooks:
 ```json
 {
   "memory": {
-    "enabled": false  // 禁用记忆功能
+    "enabled": false
   }
 }
 ```
 
-### 项目级禁用
+> `memory.enabled: false` 关闭记忆功能。
 
-在 `<project>/.illusion/permissions.json` 的 `denied_memory` 字段中控制：
+### 项目级启停
+
+在 `<project>/.illusion/permissions.json` 的 `enabled_memory` 字段中控制：
 
 ```json
 {
-  "denied_memory": true  // 禁用记忆功能
+  "enabled_memory": false
 }
 ```
 
+> `enabled_memory: false` 在项目内禁用记忆功能。
+
 ### 优先级
 
-项目级 `denied_memory` > 全局 `memory.enabled` > 默认值
+项目级 `enabled_memory` > 全局 `memory.enabled` > 默认值
 
 ### 源码参考
 
@@ -600,16 +636,20 @@ Skills 可以从以下位置加载：
 - 项目级 skills（`<project>/.illusion/skills/`）
 - 插件 skills（插件的 `skills/` 目录）
 
-### 项目级禁用
+### 项目级启停
 
-在 `<project>/.illusion/permissions.json` 的 `denied_skills` 字段中控制：
+在 `<project>/.illusion/permissions.json` 的 `enabled_skills` 映射中控制（用户级同名映射为 `settings.json` 的 `enabled_skills`，项目级取值优先）：
 
 ```json
 {
-  "denied_skills": ["skill-name"]  // 禁用特定 skill
-  "denied_skills": ["*"]           // 禁用所有 skills
+  "enabled_skills": {
+    "skill-name": false,
+    "*": false
+  }
 }
 ```
+
+> `skill-name: false` 禁用特定技能/命令；`"*": false` 令其余资源默认禁用。
 
 ### 源码参考
 
@@ -629,16 +669,20 @@ Hooks 可以从以下位置加载：
 
 资源发现只读取已有文件，不会创建配置根目录或 hooks 目录。
 
-### 项目级禁用
+### 项目级启停
 
-在 `<project>/.illusion/permissions.json` 的 `denied_hooks` 字段中控制：
+在 `<project>/.illusion/permissions.json` 的 `enabled_hooks` 映射中控制（键为 HookEvent 事件名，用户级同名映射为 `settings.json` 的 `enabled_hooks`）：
 
 ```json
 {
-  "denied_hooks": ["PreToolUse"]  // 禁用特定事件的 hooks
-  "denied_hooks": ["*"]           // 禁用所有 hooks
+  "enabled_hooks": {
+    "PreToolUse": false,
+    "*": false
+  }
 }
 ```
+
+> `PreToolUse: false` 禁用特定事件；`"*": false` 令其余事件默认禁用。
 
 ### 源码参考
 
@@ -659,8 +703,7 @@ IllusionAgent 的斜杠命令分为两类：
 
 ### 插件命令的启用/禁用
 
-- 项目安装的插件在项目 `permissions.json` 的 `enabled_plugins` 中切换，其他安装在用户 `settings.json` 中切换。
-- 项目 `denied_plugins` 对所有安装来源优先生效。
+- 项目安装的插件在项目 `permissions.json` 的 `enabled_plugins` 中切换，其他安装在用户 `settings.json` 中切换；项目级映射对所有安装来源生效。
 - 插件禁用后，其提供的所有命令都会被禁用
 
 ### 源码参考
@@ -677,16 +720,20 @@ Rules 从以下位置加载：
 - `.claude/rules/*.md`
 - `.illusion/rules/*.md`
 
-### 项目级禁用
+### 项目级启停
 
-在 `<project>/.illusion/permissions.json` 的 `denied_rules` 字段中控制：
+在 `<project>/.illusion/permissions.json` 的 `enabled_rules` 映射中控制：
 
 ```json
 {
-  "denied_rules": ["rule-name"]  // 禁用特定 rule
-  "denied_rules": ["*"]          // 禁用所有 rules
+  "enabled_rules": {
+    "rule-name": false,
+    "*": false
+  }
 }
 ```
+
+> `rule-name: false` 禁用特定规则；`"*": false` 令其余规则默认禁用。
 
 ### 源码参考
 

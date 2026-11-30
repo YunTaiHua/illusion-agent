@@ -233,7 +233,7 @@ def test_command_deny_and_argument_text_are_not_reexpanded(tmp_path: Path, monke
         encoding="utf-8",
     )
     permissions = project / ".illusion" / "permissions.json"
-    permissions.write_text('{"denied_skills": ["blocked"]}', encoding="utf-8")
+    permissions.write_text('{"enabled_skills": {"blocked": false}}', encoding="utf-8")
 
     registry = load_skill_registry(project)
     assert registry.get_command("blocked") is None
@@ -290,7 +290,7 @@ def test_only_standalone_registered_resources_in_prose_activate(tmp_path):
     )
     assert [r.name for r in resolve_slash_resources(line, cwd)] == ["cmdplug:greet"]
     permissions = tmp_path / "repo" / ".illusion" / "permissions.json"
-    permissions.write_text('{"denied_skills": ["cmdplug:alpha"]}', encoding="utf-8")
+    permissions.write_text('{"enabled_skills": {"cmdplug:alpha": false}}', encoding="utf-8")
     assert not resolve_slash_resources("用 /cmdplug:alpha 或 /alpha 分析", cwd)
     assert not resolve_slash_resources("unfinished `example /cmdplug:greet", cwd)
     assert not resolve_slash_resources("test @\"unfinished /cmdplug:greet", cwd)

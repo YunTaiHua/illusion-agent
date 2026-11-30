@@ -152,6 +152,9 @@ Uses `env_N` grouped format. Each `env_N` is an independent environment config (
     "ripgrep": null
   },
   "enabled_plugins": {},
+  "enabled_skills": {},
+  "enabled_agents": {},
+  "enabled_hooks": {},
   "mcp_servers": {},
   "working_directory": null,
   "ui_language": "en-US",
@@ -173,6 +176,9 @@ Uses `env_N` grouped format. Each `env_N` is an independent environment config (
 | `notifications.enabled` | bool | true | Master toggle for toast notifications (task completion/termination, questions, permission reminders); when off the backend stops emitting toast events |
 | `notifications.sound` | bool | true | Toast sound-effect toggle (only effective while `notifications.enabled` is on) |
 | `agent_models` | object | {} | Persisted default models for built-in subagents: agent name → `"inherit"` or an `env_N.model_M` ref (see [Subagent Default Models](#subagent-default-models-agent_models)) |
+| `enabled_skills` | object | {} | Skill/command enable map: `{"name": false}` disables, `"*"` sets the default for the rest (built-in and plugin-namespaced names included, case-insensitive). Managed in Web Settings → "Subagents" tab |
+| `enabled_agents` | object | {} | Subagent enable map; disabled agents are excluded from dispatch, project-level entries override this map. Built-in subagents are core features without a toggle. Managed in Web Settings → "Subagents" tab |
+| `enabled_hooks` | object | {} | Hook event enable map (keys are HookEvent names); same map form as project-level `enabled_hooks`. Managed in Web Settings → "Subagents" tab |
 | `working_directory` | string | - | Fixed working directory (optional) |
 
 ---
@@ -208,7 +214,7 @@ Fixed working directory. If set, illusion-agent will automatically switch to thi
 
 `working_directory` serves as the **default workspace** on the Web UI. The Web UI can run concurrently across multiple directory workspaces; each directory keeps its own session history and project-level config (`<dir>/.illusion/` permissions, skills, rules, MCP, plugins, hooks), while models and API environments are shared globally.
 
-The `enabled_plugins` map in user `settings.json` controls user-installed and built-in plugins. Project installations use `enabled_plugins` in `<project>/.illusion/permissions.json`. That file's `denied_plugins` policy takes precedence for plugins from any source. See [Plugin Enable/Disable](extensions.md#plugin-enabledisable).
+The `enabled_plugins` map in user `settings.json` controls user-installed and built-in plugins. Project installations use `enabled_plugins` in `<project>/.illusion/permissions.json`; that project map is the policy layer for installs from any scope and takes precedence over user-level values. See [Plugin Enable/Disable](extensions.md#plugin-enabledisable).
 
 - The registry is stored at `~/.illusion/workspaces.json` (the default workspace is not duplicated into the file; it is injected dynamically)
 - Web Settings → "Workspaces" tab can add / remove / set-default directories; **removing a directory deletes all of its sessions** (removal is blocked while any session in that directory is running)

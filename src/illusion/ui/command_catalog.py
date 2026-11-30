@@ -45,7 +45,7 @@ def web_builtin_names(bundle: Any) -> list[str]:
 
 def slash_resource_entries(
     bundle: Any,
-    entries: Iterable[dict[str, str]] | None = None,
+    entries: Iterable[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """构造可引用的资源，同名时保留实际会被斜杠调用的命令。"""
     builtins = {name.casefold() for name in runtime_builtin_names(bundle)}
@@ -53,6 +53,9 @@ def slash_resource_entries(
     selected: dict[str, dict[str, Any]] = {}
     leaf_counts: Counter[str] = Counter()
     for raw in source:
+        # 统一 enabled_* 语义：显式禁用（false）的资源不再进入补全/高亮目录
+        if raw.get("enabled") is False:
+            continue
         name = raw["name"].strip().removeprefix("/")
         if not name or any(c.isspace() for c in name):
             continue

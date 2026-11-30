@@ -188,7 +188,7 @@ def build_runtime_system_prompt(
         from illusion.permissions.loader import load_project_permissions
 
         project_perms = load_project_permissions(cwd)
-        if not project_perms.denied_memory:
+        if project_perms.enabled_memory:
             memory_section = load_memory_prompt(
                 cwd,
                 max_entrypoint_lines=settings.memory.max_entrypoint_lines,

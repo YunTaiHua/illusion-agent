@@ -18,6 +18,7 @@ from typing import Any
 
 import yaml
 
+from illusion.config.enabled import resolve
 from illusion.config.paths import get_config_dir, get_project_config_dir
 from illusion.config.settings import load_settings
 from illusion.skills.bundled import get_bundled_skills
@@ -150,17 +151,11 @@ def load_skill_registry(cwd: str | Path | None = None) -> SkillRegistry:
     """加载内置、用户、项目和插件资源。"""
     registry = SkillRegistry()
 
-    from illusion.permissions.loader import load_project_permissions
-
-    project_permissions = load_project_permissions(cwd) if cwd else None
-    denied_names = set(project_permissions.denied_skills) if project_permissions else set()
-
-    # ``denied_skills`` 同时控制资源注册，避免被禁用的命令仍能通过斜杠入口激活。
-    if "*" in denied_names:
-        return registry
+    project_prefs, user_prefs = get_skill_enabled_preferences(cwd)
 
     def allowed(definition: SkillDefinition) -> bool:
-        return not _is_denied_name(definition.name, denied_names)
+        # 统一 enabled_skills 语义：具体名优先于 "*"，项目级覆盖用户级
+        return resolve(definition.name, project_prefs, user_prefs)
 
     for skill in get_bundled_skills():
         if allowed(skill):
@@ -199,10 +194,50 @@ def load_skill_registry(cwd: str | Path | None = None) -> SkillRegistry:
     return registry
 
 
-def _is_denied_name(name: str, denied_names: set[str]) -> bool:
-    """按配置中的名称判断资源是否被禁用。"""
-    wanted = name.casefold()
-    return any(pattern == "*" or pattern.casefold() == wanted for pattern in denied_names)
+def get_skill_enabled_preferences(
+    cwd: str | Path | None = None,
+) -> tuple[dict[str, bool], dict[str, bool]]:
+    """返回技能/命令启用映射（项目级, 用户级），供注册表过滤与快照回显共用。
+
+    Args:
+        cwd: 项目工作目录（None 时项目级映射为空）
+
+    Returns:
+        tuple[dict, dict]: (项目级 enabled_skills, 用户级 enabled_skills)
+    """
+    project_prefs: dict[str, bool] = {}
+    if cwd is not None:
+        from illusion.permissions.loader import load_project_permissions
+
+        project_permissions = load_project_permissions(cwd)
+        project_prefs = dict(project_permissions.enabled_skills)
+    settings = load_settings()
+    return project_prefs, dict(settings.enabled_skills or {})
+
+
+def load_all_skill_definitions(cwd: str | Path | None = None) -> list[SkillDefinition]:
+    """加载全部技能与命令定义（不做启用过滤），供设置面板展示与启停回显。
+
+    发现口径与 :func:`load_skill_registry` 完全一致（内置 → 用户 → 项目 →
+    已启用插件），但不按 enabled_skills 过滤，禁用项由调用方结合
+    :func:`get_skill_enabled_preferences` 计算 enabled 回显。
+    """
+    definitions: list[SkillDefinition] = []
+    definitions.extend(get_bundled_skills())
+    definitions.extend(load_user_skills())
+    definitions.extend(load_user_commands())
+    if cwd is not None:
+        definitions.extend(load_project_skills(cwd))
+        definitions.extend(load_project_commands(cwd))
+        from illusion.plugins.loader import load_plugins
+
+        settings = load_settings()
+        for plugin in load_plugins(settings, cwd):
+            if not plugin.enabled:
+                continue
+            definitions.extend(plugin.skills)
+            definitions.extend(plugin.commands)
+    return definitions
 
 
 def load_user_skills() -> list[SkillDefinition]:

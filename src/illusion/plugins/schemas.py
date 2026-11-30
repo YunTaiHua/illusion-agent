@@ -29,7 +29,7 @@ class _ManifestFields(BaseModel):
 
 
 class LegacyPluginManifest(_ManifestFields):
-    """旧版清单的有效性约定，仅用于兼容已有 denied_plugins 策略。"""
+    """旧版清单的有效性约定，仅用于兼容更早版本保存的插件启用策略。"""
 
     enabled_by_default: bool = True
     agents: str | list[Any] | None = None

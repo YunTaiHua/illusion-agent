@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import { GlassDropdown, type DropdownOption } from './GlassDropdown';
+import ToggleSwitch from './ToggleSwitch';
 import { labelClass } from './settingsUi';
 import { AgentWizardForm } from './AgentWizardForm';
 import type {
@@ -49,6 +50,8 @@ export interface AgentsSessionApi {
   updateAgent: (fields: Record<string, unknown>) => void;
   /** 删除代理 */
   deleteAgent: (fields: Record<string, unknown>) => void;
+  /** 切换代理启用状态（WS web_module_toggle；项目级代理写项目 enabled_agents，其余写用户级） */
+  toggleAgent: (name: string, enabled: boolean, scope: string) => void;
   /** 清除操作结果 */
   clearOpResult: () => void;
   /** 向导初始化 */
@@ -84,6 +87,14 @@ function scopeBadgeKey(scope: AgentEntry['scope']): string {
   if (scope === 'user') return 'agentsTabScopeUser';
   if (scope === 'plugin') return 'agentsTabScopePlugin';
   return 'agentsTabScopeProject';
+}
+
+/** scope 徽标的色点（内置无点；用户级主色 / 项目级绿 / 插件橙） */
+function scopeBadgeDot(scope: AgentEntry['scope']): string {
+  if (scope === 'user') return 'bg-primary';
+  if (scope === 'project') return 'bg-success';
+  if (scope === 'plugin') return 'bg-warning';
+  return '';
 }
 
 /**
@@ -158,6 +169,21 @@ function AgentRow({
     api.deleteAgent({ name: entry.name, base_dir: entry.base_dir ?? '' });
   }, [api, confirmDelete, entry.name, entry.base_dir]);
 
+  /** 启停代理（乐观交互：点击立即翻转，快照回推后以服务端状态为准） */
+  const [togglePending, setTogglePending] = useState(false);
+  const [toggleOptimistic, setToggleOptimistic] = useState<boolean | null>(null);
+  useEffect(() => { setToggleOptimistic(null); }, [entry.enabled]);
+  const handleToggle = useCallback((enabled: boolean) => {
+    setToggleOptimistic(enabled);
+    setTogglePending(true);
+    api.toggleAgent(entry.name, enabled, entry.storage_scope ?? entry.scope);
+    setTimeout(() => setTogglePending(false), 300);
+    window.setTimeout(
+      () => setToggleOptimistic((cur) => (cur === enabled ? null : cur)),
+      2000,
+    );
+  }, [api, entry.name, entry.scope, entry.storage_scope]);
+
   return (
     <div
       className="px-3 py-2.5 rounded-lg border border-border-light bg-surface-card-alt/60 hover:bg-surface-hover/50 transition-colors"
@@ -167,13 +193,16 @@ function AgentRow({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium text-content-primary truncate">{entry.name}</span>
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-primary-light text-primary shrink-0">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-content-secondary bg-surface-hover border border-[var(--badge-border)] shrink-0">
+              {scopeBadgeDot(entry.scope) && (
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${scopeBadgeDot(entry.scope)}`} />
+              )}
               {t(lang, scopeBadgeKey(entry.scope))}
             </span>
             {entry.goal_specific && (
               <span
                 title={t(lang, 'agentsTabGoalSpecificTip')}
-                className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-danger/10 text-danger shrink-0 cursor-help"
+                className="px-1.5 py-0.5 rounded text-[10px] font-medium text-danger bg-surface-hover border border-[var(--badge-border)] shrink-0 cursor-help"
               >
                 {t(lang, 'agentsTabGoalSpecific')}
               </span>
@@ -181,13 +210,13 @@ function AgentRow({
             {entry.background && (
               <span
                 title={t(lang, 'agentsTabBackgroundTip')}
-                className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-hover text-content-secondary shrink-0 cursor-help"
+                className="px-1.5 py-0.5 rounded text-[10px] font-medium text-content-secondary bg-surface-hover border border-[var(--badge-border)] shrink-0 cursor-help"
               >
                 {t(lang, 'agentsTabBackground')}
               </span>
             )}
             {entry.supports_images === true && (
-              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-primary-light text-primary shrink-0">
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium text-primary bg-surface-hover border border-[var(--badge-border)] shrink-0">
                 {t(lang, 'agentsTabVisionBadge')}
               </span>
             )}
@@ -197,6 +226,17 @@ function AgentRow({
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* 启停开关：停用的代理不出现在派发列表（用户级全局存储）；
+              内置代理为核心功能，不提供开关（始终可用） */}
+          {entry.scope !== 'builtin' && (
+            <ToggleSwitch
+              checked={toggleOptimistic ?? entry.enabled ?? true}
+              onChange={handleToggle}
+              disabled={togglePending}
+              label={entry.name}
+              title={t(lang, 'agentsTabToggleTip')}
+            />
+          )}
           {fullyEditable && (
             <button
               onClick={() => onEdit(entry)}
@@ -418,7 +458,7 @@ export function AgentsTab({ lang, workspaces, defaultWorkspace, api, models, wiz
               <span>{t(lang, 'agentsTabGroupProject')}</span>
               <span className="font-mono text-content-disabled" title={group.workspace}>{group.name}</span>
               {group.is_default && (
-                <span className="px-1.5 py-0.5 rounded text-[10px] bg-primary-light text-primary">{t(lang, 'agentWizardWorkspaceDefault')}</span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] text-primary bg-surface-hover border border-[var(--badge-border)]">{t(lang, 'agentWizardWorkspaceDefault')}</span>
               )}
             </div>
             <div className="space-y-1.5">

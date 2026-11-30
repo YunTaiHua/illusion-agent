@@ -36,7 +36,7 @@ class TestDiscoverClaudeMdFilesPermissions:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_rules": ["test-rule"],
+                "enabled_rules": {"test-rule": False},
             }),
             encoding="utf-8",
         )
@@ -60,7 +60,7 @@ class TestDiscoverClaudeMdFilesPermissions:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_rules": ["*"],
+                "enabled_rules": {"*": False},
             }),
             encoding="utf-8",
         )

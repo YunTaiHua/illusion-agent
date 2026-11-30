@@ -127,8 +127,9 @@ async def test_plugin_toggle_refreshes_terminal_slash_resource_types(tmp_path, m
             assert {n for n in catalog.commands if n.startswith("/meta:")} == set(expected)
             assert "/exit" in catalog.commands
             preferences = tmp_path / ".illusion" / "permissions.json"
+            # 关闭写入显式 false；开启清除条目（回到默认启用，文件保持干净）
             assert json.loads(preferences.read_text(encoding="utf-8")) == {
-                "enabled_plugins": {"meta": action == "enable"}
+                "enabled_plugins": {} if action == "enable" else {"meta": False}
             }
             assert "meta" not in host._bundle.current_settings().enabled_plugins
             events.clear()
@@ -158,7 +159,8 @@ async def test_terminal_browser_plugin_scope_controls_native_tools(tmp_path, mon
     denied = scenario == "denied"
     policy = workspace / ".illusion" / "permissions.json"
     policy.write_text(json.dumps({
-        "enabled_plugins": {"browser-use": True}, "denied_plugins": ["*"] if denied else [],
+        # 仅 denied 场景用项目映射关闭；其余场景由用户级设置/清单默认决定
+        "enabled_plugins": {"browser-use": False} if denied else {},
     }), encoding="utf-8")
     before = policy.read_bytes()
     save_settings(Settings(enabled_plugins={"browser-use": denied}))
@@ -179,17 +181,24 @@ async def test_terminal_browser_plugin_scope_controls_native_tools(tmp_path, mon
         await start_runtime(bundle)
         assert bundle.browser_manager is None and not has_browser_tools()
         await host._process_line("/plugin enable browser-use")
-        assert has_browser_tools() == (scenario == "seeded")
-        assert (bundle.browser_manager is not None) == (scenario == "seeded")
+        # denied 场景：启用会清除项目级禁用声明（与其它模块一致），浏览器恢复可用；
+        # project-only 场景的工程内安装不具备原生浏览器资格，始终不可用
+        expected_browser = scenario in ("seeded", "denied")
+        assert has_browser_tools() == expected_browser
+        assert (bundle.browser_manager is not None) == expected_browser
         assert bundle.engine._tool_metadata.get("browser_manager") is bundle.browser_manager
         if denied:
-            assert any("denied by project policy" in (e.command_result_data or {}).get("message", "") for e in events)
+            assert "browser-use" not in json.loads(policy.read_text(encoding="utf-8"))["enabled_plugins"]
         await host._process_line("/plugin disable browser-use")
         assert not has_browser_tools()
         assert bundle.browser_manager is None and bundle.engine._tool_metadata.get("browser_manager") is None
-        assert load_settings().enabled_plugins["browser-use"] == denied
+        # 显式启停命令总会写回对应作用域，最终状态为关闭
+        assert load_settings().enabled_plugins["browser-use"] is False
         if scenario == "project-only":
             assert json.loads(policy.read_text(encoding="utf-8"))["enabled_plugins"] == {"browser-use": False}
+        elif scenario == "denied":
+            # 启用清除了项目级禁用声明；随后的禁用写入用户级，项目文件保持已清理状态
+            assert json.loads(policy.read_text(encoding="utf-8"))["enabled_plugins"] == {}
         else:
             assert policy.read_bytes() == before
     finally:

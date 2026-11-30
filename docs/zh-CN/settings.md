@@ -153,6 +153,9 @@
     "ripgrep": null
   },
   "enabled_plugins": {},
+  "enabled_skills": {},
+  "enabled_agents": {},
+  "enabled_hooks": {},
   "mcp_servers": {},
   "working_directory": null,
   "ui_language": "zh-CN",
@@ -174,6 +177,9 @@
 | `notifications.enabled` | bool | true | Toast 通知总开关（任务完成/终止、询问、权限提醒；关闭后后端不再下发 toast 事件） |
 | `notifications.sound` | bool | true | Toast 提示音效开关（仅在 `notifications.enabled` 开启时生效） |
 | `agent_models` | object | {} | 内置子智能体的默认模型固化：代理名 → `"inherit"` 或 `env_N.model_M` 引用（详见[子智能体默认模型](#子智能体默认模型-agent_models)） |
+| `enabled_skills` | object | {} | 技能/命令启用映射：`{"名称": false}` 禁用，`"*"` 为其余资源默认值（含内置与插件命名空间名，大小写不敏感）。可在 Web 设置「子智能体」页管理 |
+| `enabled_agents` | object | {} | 子智能体启用映射；停用的代理不出现在派发列表，项目级条目覆盖本映射。内置子智能体为核心功能，界面不提供开关。可在 Web 设置「子智能体」页管理 |
+| `enabled_hooks` | object | {} | 钩子事件启用映射（键为 HookEvent 事件名），与项目级 `enabled_hooks` 同语义。可在 Web 设置「子智能体」页管理 |
 | `working_directory` | string | - | 固定工作目录（可选） |
 
 ---
@@ -209,7 +215,7 @@
 
 `working_directory` 在 Web 端作为**默认工作区**。Web 端支持在多个目录空间并发运行，每个目录拥有独立的会话历史与项目级配置（`<目录>/.illusion/` 的权限、skills、rules、MCP、插件、hooks），模型与 API 环境全局共享。
 
-用户 `settings.json` 里的 `enabled_plugins` 管理用户级和内置插件。项目内安装的插件使用 `<项目>/.illusion/permissions.json` 里的 `enabled_plugins`。该文件中的 `denied_plugins` 对所有来源的插件优先生效。详见[插件启用/禁用](extensions.md#插件启用禁用)。
+用户 `settings.json` 里的 `enabled_plugins` 管理用户级和内置插件。项目内安装的插件使用 `<项目>/.illusion/permissions.json` 里的 `enabled_plugins`；项目级映射是覆盖全部安装来源的策略层，优先于用户级取值。详见[插件启用/禁用](extensions.md#插件启用禁用)。
 
 - 注册表存储于 `~/.illusion/workspaces.json`（默认工作区不重复入库，动态注入）
 - Web 设置 →「目录空间」页可添加/移除/设默认目录；**移除目录会连带删除该目录的全部会话**（目录存在运行中的会话时禁止移除）

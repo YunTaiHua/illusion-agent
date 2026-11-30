@@ -3,6 +3,7 @@
 ## Table of Contents
 
 - [Overview](#overview)
+- [Module Enable/Disable Maps](#module-enabledisable-maps)
 - [MCP Server Configuration](#mcp-server-configuration)
 - [Rules Configuration](#rules-configuration)
 - [Plugin System](#plugin-system)
@@ -22,6 +23,31 @@ IllusionAgent resolves resources from a user configuration root, the current pro
 The loader order depends on the resource type. Project skills override user skills with the same name, while commands use first discovery so user commands take precedence over project and plugin commands. Plugin resources are loaded only for enabled plugins.
 
 ---
+
+## Module Enable/Disable Maps
+
+Every module switch uses the same map form in both stores — user-level `<user-config>/settings.json` and project-level `<project>/.illusion/permissions.json`:
+
+```json
+{
+  "enabled_skills": {"academic-research-skills": false},
+  "enabled_agents": {"explore": false},
+  "enabled_hooks": {"PreToolUse": false},
+  "enabled_plugins": {"my-plugin": true},
+  "enabled_mcp_servers": {"external-server": false},
+  "enabled_rules": {"rule-name": false},
+  "enabled_memory": true
+}
+```
+
+Resolution rules:
+
+1. An exact name (case-insensitive fallback) always beats the `"*"` wildcard;
+2. When both layers declare the same name, the project-level value wins;
+3. Absent declarations mean enabled, except plugins/MCP servers that keep their own `enabled_by_default` / `enabled` flags;
+4. `"*": false` turns the module off by default for that scope — list the names you want to keep as `true`.
+
+The Web Settings → "Subagents" tab writes these maps automatically (project-scoped resources are written to the project file, the rest to user `settings.json`).
 
 ## MCP Server Configuration
 
@@ -252,7 +278,7 @@ For example, to enable a project installation of `academic-research-skills`, mer
 }
 ```
 
-An absent override uses `manifest.enabled_by_default`. Project installations read only their own project's override, including when a global key already exists. A matching `denied_plugins` entry (or `"*"`) in this project's permissions takes precedence for plugins from every source. An ordinary toggle preserves that policy.
+An absent override uses `manifest.enabled_by_default`. A project's `enabled_plugins` map is the policy layer for plugins from every source: its exact-name entries take precedence over user-level values, and `"*"` sets the default for the remaining plugins (user-specific entries still win over a bare `"*"`).
 
 Plugin commands, skills and hooks refresh when the switch changes. The workspace loads plugin MCP servers when it builds its runtime. Restart the Web server or terminal process to apply a change to those connections.
 

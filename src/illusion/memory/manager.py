@@ -32,8 +32,8 @@ from illusion.utils.atomic_write import atomic_write_text
 def is_memory_enabled(cwd: str | Path) -> bool:
     """检查记忆功能是否启用
 
-    检查项目级权限配置中的 denied_memory 字段。
-    如果 denied_memory 为 True，则禁用记忆功能。
+    项目级权限配置的 enabled_memory 为 False 时禁用记忆功能；否则
+    以全局 settings.memory.enabled 为准。
 
     Args:
         cwd: 当前工作目录
@@ -46,7 +46,7 @@ def is_memory_enabled(cwd: str | Path) -> bool:
     project_permissions = load_project_permissions(cwd)
 
     # 检查项目级权限配置
-    if project_permissions.denied_memory:
+    if not project_permissions.enabled_memory:
         return False
 
     # 检查全局配置

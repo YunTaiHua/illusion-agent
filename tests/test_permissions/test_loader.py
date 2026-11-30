@@ -29,12 +29,13 @@ class TestLoadProjectPermissions:
     def test_no_permissions_file(self, tmp_path: Path) -> None:
         """测试没有 permissions.json 文件时返回默认值"""
         perms = load_project_permissions(tmp_path)
-        assert perms.denied_skills == []
-        assert perms.denied_hooks == []
-        assert perms.denied_plugins == []
-        assert perms.denied_mcp_servers == []
-        assert perms.denied_memory is False
-        assert perms.denied_rules == []
+        assert perms.enabled_skills == {}
+        assert perms.enabled_hooks == {}
+        assert perms.enabled_plugins == {}
+        assert perms.enabled_mcp_servers == {}
+        assert perms.enabled_agents == {}
+        assert perms.enabled_memory is True
+        assert perms.enabled_rules == {}
 
     def test_empty_permissions_file(self, tmp_path: Path) -> None:
         """测试空 permissions.json 文件返回默认值"""
@@ -44,12 +45,13 @@ class TestLoadProjectPermissions:
         permissions_file.write_text("{}", encoding="utf-8")
 
         perms = load_project_permissions(tmp_path)
-        assert perms.denied_skills == []
-        assert perms.denied_hooks == []
-        assert perms.denied_plugins == []
-        assert perms.denied_mcp_servers == []
-        assert perms.denied_memory is False
-        assert perms.denied_rules == []
+        assert perms.enabled_skills == {}
+        assert perms.enabled_hooks == {}
+        assert perms.enabled_plugins == {}
+        assert perms.enabled_mcp_servers == {}
+        assert perms.enabled_agents == {}
+        assert perms.enabled_memory is True
+        assert perms.enabled_rules == {}
 
     def test_full_permissions_file(self, tmp_path: Path) -> None:
         """测试完整的 permissions.json 文件"""
@@ -58,23 +60,25 @@ class TestLoadProjectPermissions:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_skills": ["skill-a", "skill-b"],
-                "denied_hooks": ["PreToolUse"],
-                "denied_plugins": ["plugin-a"],
-                "denied_mcp_servers": ["server-a"],
-                "denied_memory": True,
-                "denied_rules": ["rule-a", "rule-b"],
+                "enabled_skills": {"skill-a": False, "skill-b": False},
+                "enabled_hooks": {"PreToolUse": False},
+                "enabled_plugins": {"plugin-a": False},
+                "enabled_mcp_servers": {"server-a": False},
+                "enabled_agents": {"explore": False},
+                "enabled_memory": False,
+                "enabled_rules": {"rule-a": False, "rule-b": False},
             }),
             encoding="utf-8",
         )
 
         perms = load_project_permissions(tmp_path)
-        assert perms.denied_skills == ["skill-a", "skill-b"]
-        assert perms.denied_hooks == ["PreToolUse"]
-        assert perms.denied_plugins == ["plugin-a"]
-        assert perms.denied_mcp_servers == ["server-a"]
-        assert perms.denied_memory is True
-        assert perms.denied_rules == ["rule-a", "rule-b"]
+        assert perms.enabled_skills == {"skill-a": False, "skill-b": False}
+        assert perms.enabled_hooks == {"PreToolUse": False}
+        assert perms.enabled_plugins == {"plugin-a": False}
+        assert perms.enabled_mcp_servers == {"server-a": False}
+        assert perms.enabled_agents == {"explore": False}
+        assert perms.enabled_memory is False
+        assert perms.enabled_rules == {"rule-a": False, "rule-b": False}
 
     def test_partial_permissions_file(self, tmp_path: Path) -> None:
         """测试部分字段的 permissions.json 文件"""
@@ -83,19 +87,19 @@ class TestLoadProjectPermissions:
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_skills": ["skill-a"],
-                "denied_memory": True,
+                "enabled_skills": {"skill-a": False},
+                "enabled_memory": False,
             }),
             encoding="utf-8",
         )
 
         perms = load_project_permissions(tmp_path)
-        assert perms.denied_skills == ["skill-a"]
-        assert perms.denied_hooks == []
-        assert perms.denied_plugins == []
-        assert perms.denied_mcp_servers == []
-        assert perms.denied_memory is True
-        assert perms.denied_rules == []
+        assert perms.enabled_skills == {"skill-a": False}
+        assert perms.enabled_hooks == {}
+        assert perms.enabled_plugins == {}
+        assert perms.enabled_mcp_servers == {}
+        assert perms.enabled_memory is False
+        assert perms.enabled_rules == {}
 
     def test_invalid_json_file(self, tmp_path: Path) -> None:
         """测试无效 JSON 文件返回默认值"""
@@ -105,27 +109,28 @@ class TestLoadProjectPermissions:
         permissions_file.write_text("invalid json", encoding="utf-8")
 
         perms = load_project_permissions(tmp_path)
-        assert perms.denied_skills == []
-        assert perms.denied_hooks == []
-        assert perms.denied_plugins == []
-        assert perms.denied_mcp_servers == []
-        assert perms.denied_memory is False
-        assert perms.denied_rules == []
+        assert perms.enabled_skills == {}
+        assert perms.enabled_hooks == {}
+        assert perms.enabled_plugins == {}
+        assert perms.enabled_mcp_servers == {}
+        assert perms.enabled_agents == {}
+        assert perms.enabled_memory is True
+        assert perms.enabled_rules == {}
 
-    def test_wildcard_denied_skills(self, tmp_path: Path) -> None:
-        """测试通配符禁用所有 skills"""
+    def test_wildcard_disabled_skills(self, tmp_path: Path) -> None:
+        """测试通配键 "*" 关闭其余 skills，具体名可单独启用"""
         config_dir = tmp_path / ".illusion"
         config_dir.mkdir()
         permissions_file = config_dir / "permissions.json"
         permissions_file.write_text(
             json.dumps({
-                "denied_skills": ["*"],
+                "enabled_skills": {"*": False, "skill-a": True},
             }),
             encoding="utf-8",
         )
 
         perms = load_project_permissions(tmp_path)
-        assert perms.denied_skills == ["*"]
+        assert perms.enabled_skills == {"*": False, "skill-a": True}
 
 
 @pytest.mark.parametrize("content", [b"{", b"[]", b"\xff", b'{"enabled_plugins":[]}', b'{"enabled_plugins":{"demo":"true"}}'])
@@ -154,7 +159,7 @@ def test_project_config_link_to_another_workspace_cannot_write(tmp_path: Path, e
     a.mkdir()
     _link_or_skip(a / ".illusion", b / ".illusion", directory=True)
     other_policy = b / ".illusion" / "permissions.json"
-    original = b'{"denied_rules":["keep"]}'
+    original = b'{"enabled_rules":{"keep":false}}'
     if existing:
         other_policy.write_bytes(original)
     with pytest.raises(ValueError, match="outside workspace"):
@@ -179,12 +184,12 @@ def test_permission_file_link_is_preserved(tmp_path: Path, existing: bool) -> No
     policy = tmp_path / ".illusion" / "permissions.json"
     target = tmp_path / "shared-policy.json"
     if existing:
-        target.write_bytes(b'{"denied_rules":["keep"]}')
+        target.write_bytes(b'{"enabled_rules":{"keep":false}}')
     _link_or_skip(policy, target)
     with pytest.raises(ValueError, match="linked project permissions"):
         set_plugin_enabled("demo", False, tmp_path)
     assert policy.is_symlink()
-    assert target.read_bytes() == b'{"denied_rules":["keep"]}' if existing else not target.exists()
+    assert target.read_bytes() == b'{"enabled_rules":{"keep":false}}' if existing else not target.exists()
     assert not policy.with_name(".permissions.json.lock").exists()
 
 
@@ -208,25 +213,32 @@ def test_external_policy_change_aborts_update(tmp_path: Path, monkeypatch: pytes
     policy = tmp_path / ".illusion" / "permissions.json"
     policy.write_text('{}', encoding="utf-8")
     original_read = loader._permissions_document
-    new_policy = '{"denied_plugins":["*"],"policy_revision":2}'
+    new_policy = '{"enabled_plugins":{"*":false},"policy_revision":2}'
 
-    def external_edit(path):
-        data = original_read(path)
+    def external_edit(path, **kwargs):
+        data = original_read(path, **kwargs)
         policy.write_text(new_policy, encoding="utf-8")
         return data
 
     monkeypatch.setattr(loader, "_permissions_document", external_edit)
+    # 关闭（写路径才会发生读改写；启用已启用插件是纯无操作）
     with pytest.raises(ValueError, match="changed during update"):
-        set_plugin_enabled("demo", True, tmp_path)
+        set_plugin_enabled("demo", False, tmp_path)
     assert policy.read_text(encoding="utf-8") == new_policy
 
 
 def test_invalid_plugin_map_preserves_other_permission_filters(tmp_path: Path) -> None:
     path = tmp_path / ".illusion" / "permissions.json"
     path.parent.mkdir()
-    path.write_text('{"enabled_plugins":null,"denied_plugins":["*"],"denied_memory":true}', encoding="utf-8")
+    path.write_text(
+        '{"enabled_plugins":null,"enabled_rules":{"keep":false},"enabled_memory":false}',
+        encoding="utf-8",
+    )
     permissions = load_project_permissions(tmp_path)
-    assert permissions.denied_plugins == ["*"] and permissions.denied_memory
+    # 单个映射格式错误时剔除该键，其余开关仍按契约生效
+    assert permissions.enabled_plugins == {}
+    assert permissions.enabled_rules == {"keep": False}
+    assert permissions.enabled_memory is False
     with pytest.raises(ValueError):
         load_project_permissions(tmp_path, strict=True)
 
@@ -237,7 +249,7 @@ def test_inaccessible_policy_is_not_replaced(tmp_path: Path, monkeypatch: pytest
     plugin.mkdir(parents=True)
     (plugin / "plugin.json").write_text('{"name":"demo"}', encoding="utf-8")
     path = tmp_path / ".illusion" / "permissions.json"
-    content = b'{"future":{"nested":1},"denied_rules":["restricted"]}'
+    content = b'{"future":{"nested":1},"enabled_rules":{"restricted":false}}'
     path.write_bytes(content)
     if operation == "read":
         original_read = Path.read_text
@@ -255,7 +267,8 @@ def test_inaccessible_policy_is_not_replaced(tmp_path: Path, monkeypatch: pytest
 
         monkeypatch.setattr("illusion.permissions.loader.atomic_write_text", fail_write)
 
+    # 关闭触发读改写路径（启用已启用插件是纯无操作，不涉及读写）
     with pytest.raises(ValueError, match=f"Cannot {operation} project permissions"):
-        set_plugin_enabled("demo", True, tmp_path)
+        set_plugin_enabled("demo", False, tmp_path)
     assert path.read_bytes() == content
     assert not get_config_file_path().exists()

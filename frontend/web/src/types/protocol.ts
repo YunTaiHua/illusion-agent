@@ -154,6 +154,12 @@ export interface McpServerSnapshot {
   tool_count?: number;
   /** 可用资源数量（可选） */
   resource_count?: number;
+  /** 配置作用域（可选：'user' 用户级 / 'project' 项目级 / 'plugin' 插件命名空间） */
+  scope?: string;
+  /** 配置类型（可选：'stdio' / 'http' / 'sse'） */
+  type?: string;
+  /** 是否启用（含禁用项的全量清单回显；缺省视为启用） */
+  enabled?: boolean;
 }
 
 /**
@@ -192,10 +198,39 @@ export interface SkillSnapshot {
   name: string;
   /** 技能描述 */
   description: string;
-  /** 技能来源：'project'（项目级）、'user'（用户级）、'builtin'（内置） */
+  /** 技能来源：'project'（项目级）、'user'（用户级）、'builtin'（内置）、'plugin'（插件） */
   source: string;
   /** 条目类别：'skill'（真技能）| 'command'（插件斜杠命令）；缺省视为技能 */
   kind?: string;
+  /** 启停写入的存储作用域：'user'（settings.json）| 'project'（permissions.json） */
+  scope?: string;
+  /** 是否启用（含禁用项的全量清单回显；缺省视为启用） */
+  enabled?: boolean;
+}
+
+/**
+ * 钩子条目接口
+ *
+ * web_resources 推送的单个钩子声明（settings.hooks / 本地 JSON / 插件
+ * 的合并视图，含禁用项；enabled 为事件级粒度）。
+ */
+export interface HookEntry {
+  /** 钩子事件名（HookEvent 字符串，如 PreToolUse） */
+  event: string;
+  /** 工具名匹配器（空串表示匹配全部） */
+  matcher: string;
+  /** 钩子类型（command/prompt 等） */
+  type: string;
+  /** 钩子详情（命令/提示词/URL） */
+  detail: string;
+  /** 来源：'user'（用户级）、'project'（项目级）、'plugin'（插件） */
+  source: string;
+  /** 启停写入的存储作用域：'user' | 'project'（插件按安装作用域归属） */
+  scope?: string;
+  /** 是否启用（事件级开关 + 内联 enabled 综合） */
+  enabled: boolean;
+  /** 是否被声明内联禁用（enabled:false 写死在声明里，需改配置文件） */
+  inline_disabled?: boolean;
 }
 
 /**
@@ -234,6 +269,8 @@ export interface RuleSnapshot {
   name: string;
   /** 规则来源：'project'（项目级）、'user'（用户级）、'builtin'（内置） */
   source: string;
+  /** 是否启用（含禁用项的全量清单回显；缺省视为启用） */
+  enabled?: boolean;
 }
 
 /**
@@ -254,6 +291,8 @@ export interface AgentSnapshot {
   model?: string | null;
   /** 是否为后台代理 */
   background?: boolean;
+  /** 是否启用（用户级禁用列表回显；缺省视为启用） */
+  enabled?: boolean;
 }
 
 /**
@@ -520,7 +559,11 @@ export type FrontendRequest =
   | { type: 'web_browser_resize'; width: number; height: number }
   | { type: 'web_browser_interact'; browser_action: 'move' | 'click' | 'dblclick' | 'scroll' | 'key' | 'input'; x?: number; y?: number; dx?: number; dy?: number; /** key 交互的键名（Playwright 语法，复用 value 字段） */ value?: string; /** input 交互的追加文本（复用 query 字段） */ query?: string }
   // === 插件启用/禁用开关（右栏插件列表 + 设置页插件 Tab）===
-  | { type: 'web_plugin_toggle'; setting_key: string; setting_value: boolean; plugin_scope?: PluginSnapshot['scope']; cwd?: string; session_id?: string };
+  | { type: 'web_plugin_toggle'; setting_key: string; setting_value: boolean; plugin_scope?: PluginSnapshot['scope']; cwd?: string; session_id?: string }
+  // === 七大扩展模块启停开关（设置页 plugin/skill/command/rule/hook/mcp/agent Tab）===
+  // scope 承载资源来源（skill/command/hook 用 builtin/user/project/plugin；
+  // mcp 用 user/project/plugin；agent 忽略），setting_key 为资源名（钩子为事件名）
+  | { type: 'web_module_toggle'; module: 'skill' | 'command' | 'rule' | 'hook' | 'mcp' | 'agent'; setting_key: string; setting_value: boolean; scope?: string; cwd?: string; session_id?: string };
 
 // ---- 内置浏览器载荷 ----
 
@@ -689,6 +732,8 @@ export interface BackendEvent {
     plugins: PluginSnapshot[];
     rules: RuleSnapshot[];
     mcp_servers: McpServerSnapshot[];
+    /** 钩子声明全量清单（设置页钩子 Tab 数据源；缺省视为空） */
+    hooks?: HookEntry[];
   };
   /** web_file_tree 推送的目录条目（可选；path 为请求的相对目录，空串为根） */
   web_file_tree?: { path: string; entries: FileTreeNode[]; truncated?: boolean };
@@ -906,6 +951,8 @@ export interface AgentEntry {
   color: string | null;
   /** 是否始终后台运行 */
   background: boolean;
+  /** 是否启用（用户级禁用列表回显；缺省视为启用） */
+  enabled?: boolean;
   /** goal 专用标记（仅内置 goal-verifier 为 true，前端展示"Goal 专用"徽标） */
   goal_specific: boolean;
   /** 生效模型引用（env_N.model_M）；null 表示继承当前会话模型 */
@@ -918,6 +965,8 @@ export interface AgentEntry {
   base_dir: string | null;
   /** 定义文件名（不含 .md） */
   filename: string | null;
+  /** 启停写入的存储作用域：项目级资源/项目级插件 → project，其余 → user */
+  storage_scope?: string;
   /** 工具白名单（null 表示全部工具） */
   tools: string[] | null;
   /** 思考强度 */

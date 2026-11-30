@@ -113,7 +113,8 @@ async def test_plugin_command_lifecycle_flow(tmp_path: Path, monkeypatch):
     enable_command, enable_args = registry.lookup("/plugin enable fixture-plugin")
     enable_result = await enable_command.handler(enable_args, context)
     assert "Enabled plugin" in enable_result.message
-    assert load_settings().enabled_plugins["fixture-plugin"] is True
+    # 启用清除用户层禁用条目（回到清单默认），配置保持干净
+    assert "fixture-plugin" not in load_settings().enabled_plugins
 
     uninstall_command, uninstall_args = registry.lookup("/plugin uninstall fixture-plugin")
     uninstall_result = await uninstall_command.handler(uninstall_args, context)
@@ -141,10 +142,11 @@ async def test_plugin_command_uses_manifest_name_and_context_workspace(tmp_path:
     assert "not found" in await run("/plugin enable folder")
     assert not (b / ".illusion" / "permissions.json").exists()
     assert load_settings().enabled_plugins == {}
-    policy = '{"denied_plugins":["Team Review"],"enabled_plugins":{"Team Review":true}}'
+    # 项目映射把插件置为 false，启用命令按项目作用域写回 true
+    policy = '{"enabled_plugins":{"Team Review":false}}'
     path.write_text(policy, encoding="utf-8")
-    assert "denied by project policy" in await run("/plugin enable Team Review")
-    assert path.read_text(encoding="utf-8") == policy
+    assert "Enabled plugin 'Team Review' (project)" in await run("/plugin enable Team Review")
+    assert json.loads(path.read_text(encoding="utf-8")) == {"enabled_plugins": {"Team Review": True}}
 
 
 @pytest.mark.asyncio

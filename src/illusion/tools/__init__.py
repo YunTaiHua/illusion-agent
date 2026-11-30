@@ -58,6 +58,7 @@ def create_default_tool_registry(
     channel_tools: list[BaseTool[Any]] | None = None,
     goal_enabled: bool = False,
     browser_enabled: bool = False,
+    cwd: str | None = None,
 ) -> ToolRegistry:
     """返回默认内置工具注册表
 
@@ -68,6 +69,7 @@ def create_default_tool_registry(
             会话，工具经引擎的 tool_metadata 拿到 GoalManager）
         browser_enabled: 是否注册内置浏览器工具（browser-use 插件启用时；
             工具经引擎的 tool_metadata 拿到 BrowserManager）
+        cwd: 工作区目录（AgentTool 描述按该目录解析项目级启用映射）
 
     Returns:
         ToolRegistry: 工具注册表
@@ -98,7 +100,7 @@ def create_default_tool_registry(
         CronTool(),
         TaskStopTool(),
         TaskOutputTool(),
-        AgentTool(),
+        AgentTool(cwd),
         SendMessageTool(),
         TeamCreateTool(),
         TeamDeleteTool(),

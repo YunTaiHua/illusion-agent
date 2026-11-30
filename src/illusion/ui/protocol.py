@@ -129,6 +129,8 @@ class FrontendRequest(BaseModel):
         "web_browser_interact",
         # === 插件启用/禁用开关（右栏插件列表 + 设置页插件 Tab）===
         "web_plugin_toggle",
+        # === 七大扩展模块启停开关（设置页 plugin/skill/command/rule/hook/mcp/agent Tab）===
+        "web_module_toggle",
     ]
     line: str | None = None
     command: str | None = None
@@ -147,6 +149,9 @@ class FrontendRequest(BaseModel):
     setting_value: Any = None
     # web_plugin_toggle：资源快照中的安装作用域，供后端识别已失效的列表项
     plugin_scope: Literal["user", "project"] | None = None
+    # web_module_toggle：目标模块类型（skill/command/rule/hook/mcp/agent），
+    # setting_key 承载资源名（钩子为事件名），setting_value 承载布尔启用状态
+    module: Literal["skill", "command", "rule", "hook", "mcp", "agent"] | None = None
     limit: int | None = None
     offset: int | None = None
     args: str | None = None
@@ -331,6 +336,7 @@ class BackendEvent(BaseModel):
         "web_resources",
         "web_setting_changed",
         "web_plugin_toggle_error",
+        "web_module_toggle_error",
         "web_models",
         "web_file_tree",
         "web_git_status",
