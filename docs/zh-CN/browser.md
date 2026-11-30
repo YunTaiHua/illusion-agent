@@ -67,12 +67,10 @@ IllusionAgent 内置浏览器让你（和 agent）直接打开、浏览、操作
 
 ## Agent 如何使用浏览器
 
-启用 browser-use 插件后，agent 获得两个技能与一组 `browser_*` 工具：
+启用 browser-use 插件后，agent 获得一个技能与一组 `browser_*` 工具：
 
 - **`browser-use:control-browser`**：浏览/操作/验证网页的主工作流
-  （导航 → ARIA 快照读页 → 按 ref 点击输入 → 截图验证）；
-- **`browser-use:web-gui-tester`**：GUI 黑盒测试方法论（测试计划 →
-  执行 → 双重验证 → 报告）。
+  （导航 → ARIA 快照读页 → 按 ref 点击输入 → 截图验证）。
 
 工具清单：`browser_navigate`、`browser_snapshot`、`browser_screenshot`、
 `browser_click`、`browser_type`、`browser_press_key`、`browser_scroll`、

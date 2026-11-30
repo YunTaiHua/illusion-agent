@@ -73,13 +73,11 @@ the app's light/dark theme.
 
 ## How the agent uses the browser
 
-With the browser-use plugin enabled, the agent gets two skills and a set of
+With the browser-use plugin enabled, the agent gets one skill and a set of
 `browser_*` tools:
 
 - **`browser-use:control-browser`**: the main browse/operate/verify workflow
-  (navigate → ARIA snapshot → click/type by ref → screenshot to verify);
-- **`browser-use:web-gui-tester`**: GUI black-box testing methodology
-  (plan → execute → cross-validate → report).
+  (navigate → ARIA snapshot → click/type by ref → screenshot to verify).
 
 Tools: `browser_navigate`, `browser_snapshot`, `browser_screenshot`,
 `browser_click`, `browser_type`, `browser_press_key`, `browser_scroll`,

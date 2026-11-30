@@ -59,7 +59,6 @@ class TestSeeding:
         assert manifest["name"] == "browser-use"
         assert manifest["enabled_by_default"] is False
         assert (target / "skills" / "control-browser" / "SKILL.md").is_file()
-        assert (target / "skills" / "web-gui-tester" / "SKILL.md").is_file()
         # 文档资产存在且不含 recording（范围外）
         assert (target / "docs" / "overview.md").is_file()
         assert not (target / "docs" / "recording.md").exists()
@@ -101,7 +100,6 @@ class TestPluginDiscoverable:
         # 技能被插件装载（带插件命名空间）
         skill_names = [s.name for s in browser_plugin.skills]
         assert "browser-use:control-browser" in skill_names
-        assert "browser-use:web-gui-tester" in skill_names
 
 
 # ---------------------------------------------------------------------------
