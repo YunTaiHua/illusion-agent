@@ -1,6 +1,8 @@
 """env_routes FastAPI 路由测试。"""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -312,3 +314,61 @@ def test_patch_goal_without_active_hosts_succeeds(client):
     resp = client.patch("/api/settings/goal", json={"enabled": True})
     assert resp.status_code == 200
     assert resp.json()["goal"]["enabled"] is True
+
+
+# ---------------------------------------------------------------------------
+# 配置根目录（GET /api/settings 的 config_root 字段 + POST /api/settings/config-root 迁移）
+# ---------------------------------------------------------------------------
+
+
+def test_get_settings_reports_config_root(client, tmp_path):
+    """GET /api/settings 携带 config_root 信息（env 覆盖时 env_override=True）"""
+    resp = client.get("/api/settings")
+    assert resp.status_code == 200
+    root_info = resp.json()["config_root"]
+    assert root_info["path"] == str(tmp_path / "config")
+    assert root_info["env_override"] is True
+    assert root_info["default_path"].replace("\\", "/").endswith(".illusion")
+
+
+def test_config_root_switch_rejects_env_override(client, tmp_path):
+    """env 覆盖时切换配置根返回 400（界面不得覆盖显式环境变量；app fixture 已设置 env）"""
+    resp = client.post("/api/settings/config-root", json={"path": str(tmp_path / "target")})
+    assert resp.status_code == 400
+    assert "ILLUSION_CONFIG_DIR" in resp.json()["detail"]
+
+
+def test_config_root_switch_rejects_relative_path(client, tmp_path, monkeypatch):
+    """相对路径目标返回 400"""
+    monkeypatch.delenv("ILLUSION_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    resp = client.post("/api/settings/config-root", json={"path": "relative/dir"})
+    assert resp.status_code == 400
+    assert "绝对路径" in resp.json()["detail"]
+
+
+def test_config_root_switch_migrates_and_reports(client, tmp_path, monkeypatch):
+    """成功迁移返回 moved 明细与重启提示；指针生效（GET 回读新根）"""
+    import json as _json
+
+    monkeypatch.delenv("ILLUSION_CONFIG_DIR", raising=False)
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    current = home / ".illusion"
+    current.mkdir(parents=True)
+    (current / "settings.json").write_text(_json.dumps({"theme": "dark"}), encoding="utf-8")
+
+    resp = client.post("/api/settings/config-root", json={"path": str(tmp_path / "new-root")})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["success"] is True
+    assert data["restart_required"] is True
+    assert data["root"] == str(tmp_path / "new-root")
+    assert set(data["moved"]) == {"settings.json"}
+    assert (tmp_path / "new-root" / "settings.json").is_file()
+
+    # 指针切换后 GET /api/settings 回读新根（env 未设置）
+    resp = client.get("/api/settings")
+    assert resp.json()["config_root"]["path"] == str(tmp_path / "new-root")
+    assert resp.json()["config_root"]["is_default"] is False

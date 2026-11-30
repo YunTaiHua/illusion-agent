@@ -37,8 +37,8 @@ import type {
   RuleSnapshot, SkillSnapshot, WebWorkspaceItem,
 } from '../types/protocol';
 import {
-  envApi, oauthApi, settingsApi, channelsApi,
-  type EnvInfo, type ModelConfig, type SettingsResponse, type CreateEnvPayload,
+  envApi, oauthApi, settingsApi, channelsApi, configRootApi,
+  type ConfigRootInfo, type EnvInfo, type ModelConfig, type SettingsResponse, type CreateEnvPayload,
   type SandboxSettings, type PermissionRiskSettings, type UpdateSandboxPayload,
   type ChannelRuntimeStatusEntry, type ChannelsRuntimeStatus,
 } from '../api';
@@ -898,6 +898,8 @@ export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemo
               creating={creating}
               createError={createError}
               opError={opError}
+              configRoot={settings?.config_root ?? null}
+              onConfigRootMigrated={() => { void reload(); }}
             />
           ) : tab === 'sandbox' ? (
             <SandboxTab
@@ -1125,6 +1127,10 @@ interface SettingsTabProps {
   /** 新增环境错误 */
   createError: string | null;
   opError: string | null;
+  /** 配置根目录信息（GET /api/settings 的 config_root 字段；null 表示后端版本较旧） */
+  configRoot: ConfigRootInfo | null;
+  /** 配置根目录迁移成功后回读设置（刷新展示） */
+  onConfigRootMigrated: () => void;
 }
 
 /** 目录空间 Tab：注册目录列表（默认标记/设为默认/移除）+ 新增入口 */
@@ -1351,6 +1357,9 @@ function SettingsTab(p: SettingsTabProps) {
         </div>
       </div>
 
+      {/* 配置根目录（展示 + 自动迁移入口；env 覆盖时只读） */}
+      <ConfigRootCard lang={lang} configRoot={p.configRoot} onMigrated={p.onConfigRootMigrated} />
+
       {/* 模型参数（context_window / max_tokens / max_turns；失焦或回车即时提交） */}
       <div className="space-y-3">
         <div>
@@ -1392,6 +1401,120 @@ function SettingsTab(p: SettingsTabProps) {
 }
 
 // ===== 配置根目录卡片（基础配置 Tab；展示当前根 + 自动迁移入口） =====
+
+/**
+ * 配置根目录卡片
+ *
+ * 展示当前生效的配置根目录与状态徽标（默认/自定义/环境变量指定）；
+ * 输入新目录一键迁移（POST /api/settings/config-root）：后端整体搬运
+ * 配置根内容到目标目录（目标必须为空）并切换指针文件，迁移成功后
+ * 提示重启应用。ILLUSION_CONFIG_DIR 环境变量覆盖时入口只读。
+ */
+function ConfigRootCard({ lang, configRoot, onMigrated }: {
+  lang: UiLanguage;
+  configRoot: ConfigRootInfo | null;
+  /** 迁移成功后回读设置刷新展示 */
+  onMigrated: () => void;
+}) {
+  const [target, setTarget] = useState('');
+  const [migrating, setMigrating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ root: string; failed: { name: string; error: string }[] } | null>(null);
+
+  if (!configRoot) return null;
+
+  const envOverride = configRoot.env_override;
+  const badge = envOverride
+    ? { key: 'configRootBadgeEnv', className: 'text-warning' }
+    : configRoot.is_default
+      ? { key: 'configRootBadgeDefault', className: 'text-content-secondary' }
+      : { key: 'configRootBadgeCustom', className: 'text-primary' };
+
+  /** 提交迁移：目标必须非空；成功后清空输入并回读设置 */
+  const submitMigrate = async () => {
+    const path = target.trim();
+    if (!path || migrating) return;
+    setMigrating(true);
+    setError(null);
+    setResult(null);
+    try {
+      const res = await configRootApi.switchRoot(path);
+      setResult({ root: res.root, failed: res.failed ?? [] });
+      setTarget('');
+      onMigrated();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setMigrating(false);
+    }
+  };
+
+  return (
+    <div className={capCardClass + ' space-y-3'}>
+      <div className={cardTitleClass}>{t(lang, 'setupFieldConfigRoot')}</div>
+      {/* 当前目录 + 状态徽标 */}
+      <div>
+        <div className={labelClass}>{t(lang, 'configRootCurrentLabel')}</div>
+        <div className="flex items-center gap-2 px-3 py-2 rounded-md bg-surface-card-alt border border-border-light min-w-0">
+          <span className={`text-sm font-mono truncate ${envOverride ? 'text-content-primary' : 'text-content-primary'}`}>
+            {configRoot.path}
+          </span>
+          <span
+            title={envOverride ? t(lang, 'configRootEnvHint') : undefined}
+            className={`ml-auto shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-hover border border-[var(--badge-border)] ${badge.className} ${envOverride ? 'cursor-help' : ''}`}
+          >
+            {t(lang, badge.key)}
+          </span>
+        </div>
+      </div>
+      {/* 迁移入口（env 覆盖时隐藏，只保留展示） */}
+      {!envOverride && (
+        <div className="space-y-2">
+          <FieldLabel label={t(lang, 'configRootTargetLabel')} hint={t(lang, 'configRootTargetHint')} />
+          <div className="flex gap-2">
+            <input
+              value={target}
+              onChange={(e) => setTarget(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void submitMigrate(); }}
+              placeholder={configRoot.default_path}
+              disabled={migrating}
+              className={inputClass}
+            />
+            <button
+              onClick={() => void submitMigrate()}
+              disabled={migrating || !target.trim()}
+              className="shrink-0 px-4 py-2 text-sm text-white bg-primary hover:bg-primary-hover rounded-md transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {migrating ? t(lang, 'configRootMigrating') : t(lang, 'configRootMigrate')}
+            </button>
+          </div>
+          {migrating && (
+            <div className="flex items-center text-xs text-content-secondary">
+              <svg className="w-3.5 h-3.5 animate-spin mr-1.5" viewBox="0 0 16 16" fill="none">
+                <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="2" strokeOpacity="0.4" />
+                <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+              </svg>
+              {t(lang, 'configRootMigrating')}
+            </div>
+          )}
+        </div>
+      )}
+      {error && <div className="text-xs text-danger">{error}</div>}
+      {result && (
+        <div className="space-y-1">
+          <div className="text-xs text-success">
+            {t(lang, 'configRootMigrated').replace('{root}', result.root)}
+          </div>
+          {result.failed.length > 0 && (
+            <div className="text-xs text-warning">
+              {t(lang, 'configRootFailedItems').replace('{names}', result.failed.map((f) => f.name).join(', '))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ===== 扩展能力卡片（变更即存，无统一保存按钮；卡片壳样式与内置浏览器卡片一致） =====
 

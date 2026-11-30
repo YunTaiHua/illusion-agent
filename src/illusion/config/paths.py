@@ -20,6 +20,9 @@ IllusionAgent 配置和数据目录路径解析模块
     - get_cron_dir: 获取 cron 数据目录
     - get_cron_registry_path: 获取 cron 注册表文件路径
     - get_mcp_log_path: 获取 MCP 服务器日志文件路径
+    - get_default_config_dir: 获取默认配置根目录（指针文件常驻地）
+    - read_config_root_pointer / write_config_root_pointer / clear_config_root_pointer:
+      配置根目录指针文件读写（界面迁移配置根时由 config.migration 调用）
 
 使用示例：
     >>> from illusion.config.paths import get_config_dir, get_data_dir
@@ -35,6 +38,9 @@ from pathlib import Path, PurePath  # 导入 Path 类用于路径处理
 # 常量定义
 _DEFAULT_BASE_DIR = ".illusion"  # 默认基础目录名称
 _CONFIG_FILE_NAME = "settings.json"  # 配置文件名称
+# 配置根目录指针文件：常驻默认根目录，记录界面切换后的自定义配置根
+# （解析顺序：ILLUSION_CONFIG_DIR 环境变量 → 指针文件 → 默认根目录）
+_CONFIG_ROOT_POINTER_NAME = ".config-root.json"
 
 
 def _sanitize_path_component(value: str) -> str:
@@ -98,12 +104,82 @@ def get_config_dir_override() -> Path | None:
     return Path(value) if value else None
 
 
+def get_default_config_dir() -> Path:
+    """返回默认配置根目录（``~/.illusion/``），不创建目录。
+
+    配置根目录指针文件常驻于此目录（指针记录界面切换后的自定义根），
+    因此无论当前配置根迁移到何处，该路径始终可解析。
+    """
+    return Path.home() / _DEFAULT_BASE_DIR
+
+
+def get_config_root_pointer_path() -> Path:
+    """返回配置根目录指针文件路径（默认根下的 ``.config-root.json``）。"""
+    return get_default_config_dir() / _CONFIG_ROOT_POINTER_NAME
+
+
+def read_config_root_pointer() -> Path | None:
+    """读取配置根目录指针文件，返回记录的自定义配置根目录。
+
+    文件缺失、损坏或记录值非法（空/相对路径）时返回 None，静默回退
+    默认根目录；显式的 ``ILLUSION_CONFIG_DIR`` 环境变量优先级更高。
+    """
+    pointer = get_config_root_pointer_path()
+    try:
+        if not pointer.is_file():
+            return None
+        import json
+
+        data = json.loads(pointer.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = data.get("config_root") if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    path = Path(value.strip()).expanduser()
+    if not path.is_absolute():
+        return None
+    return path
+
+
+def write_config_root_pointer(target: Path) -> None:
+    """把自定义配置根目录写入指针文件（由配置根迁移流程调用）。
+
+    指针文件位于默认根目录，写入时按需创建默认根目录——这是显式
+    写入操作，不受"getter 不创建目录"约定的约束。
+    """
+    import json
+
+    from illusion.utils.atomic_write import atomic_write_text
+
+    pointer = get_config_root_pointer_path()
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        pointer,
+        json.dumps({"config_root": str(target)}, ensure_ascii=False) + "\n",
+    )
+
+
+def clear_config_root_pointer() -> None:
+    """删除配置根目录指针文件（恢复默认根时调用）；文件不存在时静默返回。"""
+    pointer = get_config_root_pointer_path()
+    try:
+        pointer.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        import logging
+
+        logging.getLogger(__name__).warning("删除配置根目录指针文件失败: %s", exc)
+
+
 def get_config_dir() -> Path:
     """返回用户配置根目录。
 
     解析顺序：
     1. ``ILLUSION_CONFIG_DIR`` 环境变量（优先）
-    2. ``~/.illusion/``（默认）
+    2. 配置根目录指针文件（``~/.illusion/.config-root.json``，界面迁移写入）
+    3. ``~/.illusion/``（默认）
 
     该函数只计算路径，不创建目录。读取配置或扫描资源时可以安全调用，
     需要写入配置前由具体写入操作显式创建父目录。
@@ -111,7 +187,10 @@ def get_config_dir() -> Path:
     Returns:
         Path: 用户配置根目录路径，目录可能尚不存在
     """
-    return get_config_dir_override() or Path.home() / _DEFAULT_BASE_DIR
+    override = get_config_dir_override()
+    if override:
+        return override
+    return read_config_root_pointer() or get_default_config_dir()
 
 
 def get_config_file_path() -> Path:

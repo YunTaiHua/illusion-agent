@@ -108,6 +108,37 @@ export interface SettingsResponse {
   permission: PermissionRiskSettings;
   /** 权限 LLM 自动审核配置（auto 模式下高危操作与沙箱拦截由 LLM 审核放行） */
   permission_review: PermissionReviewSettings;
+  /** 配置根目录信息（基础配置 Tab 展示与迁移入口） */
+  config_root?: ConfigRootInfo;
+}
+
+/** 配置根目录信息（GET /api/settings 的 config_root 字段） */
+export interface ConfigRootInfo {
+  /** 当前生效的配置根目录 */
+  path: string;
+  /** 默认配置根目录（~/.illusion） */
+  default_path: string;
+  /** 是否被 ILLUSION_CONFIG_DIR 环境变量覆盖（覆盖时界面不可修改） */
+  env_override: boolean;
+  /** 当前是否即默认根目录 */
+  is_default: boolean;
+}
+
+/** POST /api/settings/config-root 响应（迁移明细 + 重启提示） */
+export interface ConfigRootSwitchResult {
+  success: boolean;
+  /** 迁移后是否需要重启应用（其余进程解析到新根） */
+  restart_required: boolean;
+  /** 新配置根目录 */
+  root: string;
+  /** 迁移前的配置根目录 */
+  previous_root: string;
+  /** 成功搬运的条目名 */
+  moved: string[];
+  /** 搬运失败条目（进程占用等；已如实上报，不影响指针切换） */
+  failed: { name: string; error: string }[];
+  /** 是否恢复为默认根目录 */
+  restored_default: boolean;
 }
 
 /** 权限 LLM 自动审核配置 */
@@ -576,6 +607,16 @@ export const settingsApi = {
     request<{ success: boolean; sandbox: SandboxSettings }>('/api/settings/sandbox', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+};
+
+/** 配置根目录 API（基础配置 Tab 的展示与迁移） */
+export const configRootApi = {
+  /** 切换配置根目录并自动迁移现有配置（目标目录必须为空；失败抛出后端 400 详情） */
+  switchRoot: (path: string) =>
+    request<ConfigRootSwitchResult>('/api/settings/config-root', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
     }),
 };
 

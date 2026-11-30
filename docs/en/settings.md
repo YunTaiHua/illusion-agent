@@ -30,6 +30,12 @@
 
 `ILLUSION_CONFIG_DIR` replaces the default user configuration root. `ILLUSION_DATA_DIR` replaces the data directory, defaulting to `<user-config>/data/`, and `ILLUSION_LOGS_DIR` replaces the logs directory, defaulting to `<user-config>/logs/`.
 
+The user configuration root resolves in this order:
+
+1. `ILLUSION_CONFIG_DIR` environment variable (explicit, wins over everything);
+2. the pointer file `~/.illusion/.config-root.json` — written when you switch the config root from **Web Settings → General → Config root** (the switch migrates the entire current root to the target, which must be empty). Every entry point shares this resolution — terminal CLI, Web, desktop shell and channel daemons — so new processes resolve to the new root immediately, and a running CLI picks it up on its next config read;
+3. the default `~/.illusion/`.
+
 ### Configuration Priority
 
 1. **CLI Arguments** — highest priority

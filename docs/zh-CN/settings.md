@@ -30,6 +30,12 @@
 
 `ILLUSION_DATA_DIR` 覆盖数据目录（默认 `<user-config>/data/`），`ILLUSION_LOGS_DIR` 覆盖日志目录（默认 `<user-config>/logs/`）。
 
+用户配置根目录按以下顺序解析：
+
+1. `ILLUSION_CONFIG_DIR` 环境变量（显式指定，优先级最高）；
+2. 指针文件 `~/.illusion/.config-root.json` —— 在 **Web 设置 → 基础配置 → 配置根目录** 中切换配置根时写入（切换会把当前配置根整体迁移到目标目录，目标必须为空）；所有入口共用这一解析逻辑——终端 CLI、Web、桌面壳与渠道守护——新进程立即解析到新根，运行中的 CLI 在下次读取配置时生效；
+3. 默认的 `~/.illusion/`。
+
 ### 配置优先级
 
 1. **CLI 参数** — 最高优先级

@@ -94,6 +94,16 @@ class UpdateWorkingDirectoryRequest(BaseModel):
     working_directory: str = ""
 
 
+class SwitchConfigRootRequest(BaseModel):
+    """切换配置根目录请求体。
+
+    迁移语义见 illusion.config.migration：把当前配置根整体搬运到目标
+    目录（目标必须为空）并更新指针文件，返回搬迁明细与重启提示。
+    """
+
+    path: str = Field(..., min_length=1, description="目标配置根目录（绝对路径，支持 ~/ 前缀）")
+
+
 class UpdateModelParamsRequest(BaseModel):
     """修改模型参数（context_window / max_tokens / max_turns，均为可选）。"""
 
@@ -462,8 +472,22 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         credentials.json，由 /api/envs 单独管理 has_credential 标志）。
         """
         settings = load_settings()
+        from illusion.config.paths import (
+            get_config_dir,
+            get_config_dir_override,
+            get_default_config_dir,
+        )
+
+        current_root = get_config_dir()
+        env_override = get_config_dir_override()
 
         return {
+            "config_root": {
+                "path": str(current_root),
+                "default_path": str(get_default_config_dir()),
+                "env_override": env_override is not None,
+                "is_default": env_override is None and current_root == get_default_config_dir(),
+            },
             "ui_language": settings.ui_language,
             "working_directory": settings.working_directory,
             "context_window": settings.context_window,
@@ -751,6 +775,34 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         new_settings = settings.model_copy(update={"working_directory": str(resolved)})
         save_settings(new_settings)
         return {"success": True, "working_directory": str(resolved)}
+
+    @app.post("/api/settings/config-root")
+    async def switch_config_root(req: SwitchConfigRootRequest) -> dict[str, Any]:
+        """切换配置根目录并自动迁移现有配置。
+
+        迁移在后台线程执行（整体搬运 data/logs 等可能耗时）：校验失败
+        返回 400；成功后指针文件即时生效，本进程后续配置读写落在新根，
+        其余进程（CLI/桌面壳/渠道守护）需重启后解析到新根。
+        """
+        import asyncio
+
+        from illusion.config.migration import ConfigRootError, migrate_config_root
+
+        try:
+            result = await asyncio.to_thread(migrate_config_root, req.path)
+        except ConfigRootError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # 迁移后的新根可能来自空目录（理论上搬迁必带 plugins/，此处兜底
+        # 确保 browser-use 插件可用；版本一致时 seed 幂等跳过）
+        try:
+            from illusion.browser.seeding import seed_builtin_browser_plugin
+
+            seed_builtin_browser_plugin()
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception("迁移后内置浏览器插件 seed 失败")
+        return {"success": True, "restart_required": True, **result}
 
     @app.patch("/api/settings/model-params")
     async def update_model_params(req: UpdateModelParamsRequest) -> dict[str, Any]:

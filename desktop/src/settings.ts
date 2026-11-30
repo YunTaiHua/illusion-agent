@@ -7,7 +7,8 @@
  *
  * 配置目录解析顺序（与后端 illusion.config.paths.get_config_dir 保持一致）：
  *   1. ILLUSION_CONFIG_DIR 环境变量
- *   2. ~/.illusion/（默认）
+ *   2. ~/.illusion/.config-root.json 指针文件（界面迁移配置根后写入）
+ *   3. ~/.illusion/（默认）
  *
  * 注意：本模块仅读取，不创建目录、不写回。后端首次启动会自行创建。
  */
@@ -25,13 +26,30 @@ export interface Settings {
 }
 
 /**
+ * 读取配置根目录指针文件，返回记录的自定义配置根；缺失/损坏/非法返回 null。
+ * 对应后端 illusion.config.paths.read_config_root_pointer。
+ */
+function readConfigRootPointer(): string | null {
+  try {
+    const pointerPath = path.join(os.homedir(), '.illusion', '.config-root.json');
+    const raw = fs.readFileSync(pointerPath, 'utf8');
+    const data = JSON.parse(raw) as { config_root?: unknown };
+    const value = typeof data.config_root === 'string' ? data.config_root.trim() : '';
+    if (!value) return null;
+    return path.isAbsolute(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 返回配置目录路径（不创建）。
  * 对应后端 illusion.config.paths.get_config_dir。
  */
 export function getConfigDir(): string {
   const envDir = process.env.ILLUSION_CONFIG_DIR;
   if (envDir) return envDir;
-  return path.join(os.homedir(), '.illusion');
+  return readConfigRootPointer() ?? path.join(os.homedir(), '.illusion');
 }
 
 /** 返回 settings.json 完整路径 */
