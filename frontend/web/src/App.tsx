@@ -24,6 +24,7 @@ import PromptInput, { type PromptInputHandle } from './components/PromptInput';
 import { buildSlashCatalog, builtinForLine } from './utils/slashTokens';
 import { SlashCatalogContext } from './utils/mention';
 import Toolbar from './components/Toolbar';
+import type { WorkspacePickerData } from './components/WorkspacePicker';
 import RightPanel, { RightPanelControls } from './components/RightPanel';
 import TitleBar from './components/TitleBar';
 import ConnectingOverlay, { type IconPhase } from './components/ConnectingOverlay';
@@ -1002,9 +1003,31 @@ export default function App() {
   const handleRequestSessionFiles = useCallback(() => {
     session.requestSessionFiles();
   }, [session.requestSessionFiles]);
+  /** 右栏资源行点击：在预览列打开资源定义文件（技能/插件/规则/MCP 配置）。
+   *  预览列被用户收起（最小化）时先恢复显示，避免点击后静默无响应 */
+  const handleOpenResourceFile = useCallback((path: string) => {
+    setPreviewHidden(false);
+    session.openFilePreview(path);
+  }, [session.openFilePreview]);
+  /** 右栏目录树点击：打开内容预览（预览列收起时先恢复） */
+  const handleOpenFile = useCallback((path: string) => {
+    setPreviewHidden(false);
+    session.openFilePreview(path);
+  }, [session.openFilePreview]);
+  /** 右栏 Git 变更点击：打开 diff 预览（预览列收起时先恢复） */
+  const handleOpenFileDiff = useCallback((path: string) => {
+    setPreviewHidden(false);
+    session.openFileDiff(path);
+  }, [session.openFileDiff]);
+  /** 右栏会话文件点击：打开内容预览（预览列收起时先恢复） */
+  const handleOpenSessionFileContent = useCallback((path: string) => {
+    setPreviewHidden(false);
+    session.openSessionFile(path);
+  }, [session.openSessionFile]);
   // 单轮变更条点击文件：稳定包装（内联箭头函数会让 memo(TurnView) 全量失效）。
   // Git 内文件开 diff 变更视图；deleted/工作区外/非 Git 降级内容预览
   const handleOpenSessionFile = useCallback((path: string, kind: 'content' | 'diff') => {
+    setPreviewHidden(false);
     if (kind === 'diff') session.openFileDiff(path);
     else session.openSessionFile(path);
   }, [session.openFileDiff, session.openSessionFile]);
@@ -1317,6 +1340,16 @@ export default function App() {
     return name ? `${name}/` : null;
   }, [session.activeWorkspaceCwd, session.resourcesCwd]);
 
+  /** 工具行目录选择数据（欢迎态显示：宽屏独立按钮 / 窄态并入合并浮层） */
+  const toolbarWorkspace = useMemo<WorkspacePickerData>(() => ({
+    connected: session.connected,
+    activeCwd: session.activeWorkspaceCwd,
+    workspaces: session.workspaces,
+    onPick: (cwd) => handleNewSession(cwd),
+    onAdd: (path) => session.addWorkspace(path),
+    onManage: () => { setSetupInitialTab('workspaces'); setShowSetupForm(true); },
+  }), [session.connected, session.activeWorkspaceCwd, session.workspaces, session.addWorkspace, handleNewSession]);
+
   /** 输入框 + 工具栏合并为单卡片（欢迎态注入标题下方，非欢迎态置于底部） */
   const composer = (
     <div className="glass-surface rounded-3xl focus-within:shadow-glow">
@@ -1328,11 +1361,8 @@ export default function App() {
         )}
         onSubmit={handleSubmit} onStop={handleStop} stopping={session.stopping}
         inlineOptions={session.inlineOptions} onInlineSelect={handleInlineSelect} onInlineClose={handleInlineClose}
-        workspaces={session.workspaces} activeCwd={session.activeWorkspaceCwd}
+        activeCwd={session.activeWorkspaceCwd}
         welcomeVisible={welcomeVisible}
-        onPickWorkspace={(cwd) => handleNewSession(cwd)}
-        onAddWorkspace={(path) => session.addWorkspace(path)}
-        onManageWorkspaces={() => { setSetupInitialTab('workspaces'); setShowSetupForm(true); }}
         initialDraft={rewindDraft ?? undefined}
         onConsumeInitialDraft={() => setRewindDraft(null)}
         subscribeFileMentions={session.subscribeFileMentions}
@@ -1349,6 +1379,8 @@ export default function App() {
           }}
           onRequestModels={() => session.sendRequest({ type: 'web_request_models' })}
           modelSwitching={session.modelSwitching}
+          workspace={toolbarWorkspace}
+          showWorkspace={welcomeVisible}
           activeMenu={activeMenu} onMenuOpen={setActiveMenu} />
       </PromptInput>
     </div>
@@ -1426,8 +1458,9 @@ export default function App() {
             onRestorePreview={() => setPreviewHidden(false)}
           />
         )}
-        {/* 预览列恢复（右栏展开、控件组不渲染时的独立入口；位于聊天列内不压右栏） */}
-        {previewHidden && !rightPanelCollapsed && session.previewTabs.length > 0 && !welcomeVisible && !session.restoringSessionId && (
+        {/* 预览列恢复（右栏展开、控件组不渲染时的独立入口；位于聊天列内不压右栏）。
+            欢迎态同样需要：右栏可用时可点资源行打开预览，收起后须能恢复 */}
+        {previewHidden && !rightPanelCollapsed && session.previewTabs.length > 0 && !session.restoringSessionId && (
           <button
             onClick={() => setPreviewHidden(false)}
             title={t(lang, 'preview_restore')}
@@ -1464,11 +1497,12 @@ export default function App() {
           sessionFiles={session.sessionFiles}
           sessionFilesLoading={session.sessionFilesLoading}
           onRequestSessionFiles={handleRequestSessionFiles}
-          onOpenSessionFile={(path) => session.openSessionFile(path)}
+          onOpenSessionFile={handleOpenSessionFileContent}
           onRequestFileTree={handleRequestFileTree}
           onRequestGitStatus={handleRequestGitStatus}
-          onOpenFile={(path) => session.openFilePreview(path)}
-          onOpenFileDiff={(path) => session.openFileDiff(path)}
+          onOpenFile={handleOpenFile}
+          onOpenFileDiff={handleOpenFileDiff}
+          onOpenResourceFile={handleOpenResourceFile}
           skills={session.skills} plugins={session.plugins}
           rules={session.rules} mcpServers={session.mcpServers}
           width={rightPanelWidth}
@@ -1490,16 +1524,18 @@ export default function App() {
       )}
 
       {/* 文件预览停靠列（多标签页）：右栏右侧独立显示（右栏折叠时仍在）；
-          欢迎界面时保持离屏保活，回到会话视图自动恢复（预览标签随会话切换清空，
-          欢迎态通常无标签页，本列整体不挂载） */}
+          标签页随会话切换清空，因此仅在有标签页时挂载本列 */}
       {(session.previewTabs.length > 0 || browserPaneOpen) && !previewPopOut && (
         <div
           className="relative shrink-0"
-          style={previewHidden || welcomeVisible || session.previewTabs.length === 0
+          style={previewHidden || session.previewTabs.length === 0
             // 收起 = 整列移出屏幕保活（同宽、0.001 透明度保留合成层）：
             // 布局空间立即释放（不留空白），guest 与 tab 全部存活。
-            // 判据只有用户动作（收起/欢迎页）与"确无标签页"：绝不依赖激活键，
-            // 激活键的中间态为空会让整列离屏 = "展开又瞬间折叠"的成因
+            // 判据只有用户动作（收起）与"确无标签页"：绝不依赖激活键，
+            // 激活键的中间态为空会让整列离屏 = "展开又瞬间折叠"的成因。
+            // 欢迎态不参与判据——欢迎屏下右栏可用，点击技能/规则等资源行
+            // 同样要看到预览卡片；纳入 welcomeVisible 会导致首次点击
+            // "折叠右栏却看不到卡片"，再次点击仅激活已存在标签页、无反应
             ? {
                 position: 'fixed', left: -20000, top: 0,
                 width: previewPanelWidth, opacity: 0.001, pointerEvents: 'none',

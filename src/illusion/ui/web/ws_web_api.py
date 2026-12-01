@@ -2763,7 +2763,8 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
     直接调用各注册表/管理器的结构化接口，废弃旧的命令文本正则解析
     （_parseSkillsResult / _parsePluginsResult / _parseRulesResult）。
     各条目携带 enabled 启停回显与来源，供设置页七大模块 Tab 完整展示
-    （含禁用项），右栏按既有字段消费不受影响。
+    （含禁用项），右栏按既有字段消费不受影响。技能/插件/规则与 MCP 条目
+    另携带 ``path``（定义该条目的文件绝对路径），供右栏点击打开预览。
 
     Args:
         bundle: 运行时 bundle
@@ -2812,6 +2813,11 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
                 "scope": storage_scope(definition),
                 "kind": definition.kind,
                 "enabled": resolve(definition.name, project_prefs, user_prefs),
+                # 定义文件绝对路径（SKILL.md / 命令 md），供前端点击打开预览
+                "path": (
+                    str(definition.path).replace("\\", "/")
+                    if definition.path else None
+                ),
             }
             if definition.kind == "command":
                 command_first.setdefault(definition.name.casefold(), entry)
@@ -2864,6 +2870,11 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
                 "command_count": len(plugin.commands),
                 "agent_count": len(plugin.agents),
                 "mcp_count": len(plugin.mcp_servers),
+                # 插件清单绝对路径（plugin.json），供前端点击打开预览
+                "path": (
+                    str(plugin.manifest_path).replace("\\", "/")
+                    if getattr(plugin, "manifest_path", None) else None
+                ),
             })
     except Exception:
         log.exception("收集插件快照失败")
@@ -2882,6 +2893,8 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
                     "name": path.stem,
                     "source": "project",
                     "enabled": resolve(path.stem, project_permissions.enabled_rules),
+                    # 规则文件绝对路径，供前端点击打开预览
+                    "path": str(path).replace("\\", "/"),
                 })
     except Exception:
         log.exception("收集规则快照失败")
@@ -2900,7 +2913,11 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
 def _collect_mcp_catalog(
     bundle: RuntimeBundle, settings: Any, plugins_list: list[Any],
 ) -> list[dict[str, Any]]:
-    """MCP 配置全量清单（含禁用项）并合并运行时连接状态。"""
+    """MCP 配置全量清单（含禁用项）并合并运行时连接状态。
+
+    每项保留声明配置的来源文件 ``path``（settings.json / mcp.json / 插件
+    清单），供前端点击在预览面板打开对应文件。
+    """
     mcp_servers: list[dict[str, Any]] = []
     try:
         from illusion.mcp.config import collect_mcp_catalog
@@ -2925,6 +2942,11 @@ def _collect_mcp_catalog(
                 "detail": entry["detail"],
                 "enabled": enabled,
                 "state": state,
+                # 声明该服务器的配置文件绝对路径（统一 / 分隔）
+                "path": (
+                    str(entry.get("path")).replace("\\", "/")
+                    if entry.get("path") else None
+                ),
                 "tool_count": (
                     len(status.tools)
                     if enabled and status and hasattr(status, "tools") and status.tools

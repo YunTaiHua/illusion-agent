@@ -386,6 +386,12 @@ def load_plugin(path: Path, enabled_plugins: dict[str, bool]) -> LoadedPlugin | 
 def _load_install(install: _PluginInstall, enabled: bool) -> LoadedPlugin:
     plugin_root = install.path.resolve()
     manifest = install.manifest
+    # 清单路径对外（UI 打开来源文件）必须是绝对路径：独立 load_plugin 调用
+    # 可能传入相对目录，resolve 失败时退回 absolute 保证同语义
+    try:
+        manifest_path = install.manifest_path.resolve()
+    except OSError:
+        manifest_path = install.manifest_path.absolute()
 
     # skills 有显式声明时使用声明的完整入口集合，否则使用 skills_dir 默认入口。
     if manifest.skills is None:
@@ -463,6 +469,7 @@ def _load_install(install: _PluginInstall, enabled: bool) -> LoadedPlugin:
         mcp_servers=mcp,
         commands=commands,
         agents=agents,
+        manifest_path=manifest_path,
     )
 
 

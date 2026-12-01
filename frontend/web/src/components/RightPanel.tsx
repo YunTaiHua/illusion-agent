@@ -85,6 +85,8 @@ interface RightPanelProps {
   onOpenFile: (path: string) => void;
   /** 打开文件 diff 预览（Git 变更点击） */
   onOpenFileDiff: (path: string) => void;
+  /** 在预览列打开资源定义文件（技能 SKILL.md / 插件清单 / 规则 md / MCP 配置） */
+  onOpenResourceFile: (path: string) => void;
   /** 技能列表 */
   skills: SkillSnapshot[];
   /** 插件列表 */
@@ -126,7 +128,7 @@ export default function RightPanel({
   fileTree, fileTreeLoadingPaths, gitStatus, gitLoading,
   sessionFiles, sessionFilesLoading, onRequestSessionFiles, onOpenSessionFile,
   onRequestFileTree, onRequestGitStatus, onOpenFile, onOpenFileDiff,
-  skills, plugins, rules, mcpServers, width = 260, onRefreshResources,
+  skills, plugins, rules, mcpServers, width = 260, onRefreshResources, onOpenResourceFile,
   browserState, browserOpActive, onOpenBrowserPreview, onCloseBrowser,
   onOpenAndNavigate, onPluginToggle,
 }: RightPanelProps) {
@@ -277,7 +279,13 @@ export default function RightPanel({
         {skills.filter((s) => s.kind !== 'command').length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_skills')}</div>
         ) : skills.filter((s) => s.kind !== 'command').map((s) => (
-          <ItemRow key={s.name} lang={lang} name={s.name} description={s.description} tag={s.source === 'project' ? 'P' : undefined} disabled={s.enabled === false} />
+          <ItemRow
+            key={s.name} lang={lang} name={s.name} description={s.description}
+            tag={s.source === 'project' ? 'P' : undefined}
+            disabled={s.enabled === false}
+            path={s.path ?? undefined}
+            onOpenFile={onOpenResourceFile}
+          />
         ))}
       </CollapsibleSection>
 
@@ -296,7 +304,13 @@ export default function RightPanel({
         {mcpServers.length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_mcp')}</div>
         ) : mcpServers.map((s) => (
-          <ItemRow key={s.name} lang={lang} name={s.name} description={s.state} tag={s.tool_count != null ? `${s.tool_count}t` : undefined} disabled={s.enabled === false} />
+          <ItemRow
+            key={s.name} lang={lang} name={s.name} description={s.state}
+            tag={s.tool_count != null ? `${s.tool_count}t` : undefined}
+            disabled={s.enabled === false}
+            path={s.path ?? undefined}
+            onOpenFile={onOpenResourceFile}
+          />
         ))}
       </CollapsibleSection>
 
@@ -315,7 +329,7 @@ export default function RightPanel({
         {plugins.length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_plugins')}</div>
         ) : plugins.map((p) => (
-          <PluginRow key={p.name} plugin={p} lang={lang} onToggle={onPluginToggle} />
+          <PluginRow key={p.name} plugin={p} lang={lang} onToggle={onPluginToggle} onOpenFile={onOpenResourceFile} />
         ))}
       </CollapsibleSection>
 
@@ -334,7 +348,13 @@ export default function RightPanel({
         {rules.length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_rules')}</div>
         ) : rules.map((r) => (
-          <ItemRow key={`${r.source}-${r.name}`} lang={lang} name={r.name} description="" tag={r.source === 'project' ? 'P' : undefined} disabled={r.enabled === false} />
+          <ItemRow
+            key={`${r.source}-${r.name}`} lang={lang} name={r.name} description=""
+            tag={r.source === 'project' ? 'P' : undefined}
+            disabled={r.enabled === false}
+            path={r.path ?? undefined}
+            onOpenFile={onOpenResourceFile}
+          />
         ))}
       </CollapsibleSection>
       </>
@@ -539,51 +559,67 @@ export function CollapsibleSection({
 
 // ---- 单行项目 ----
 
-function ItemRow({ lang, name, description, tag, disabled }: { lang: UiLanguage; name: string; description: string; tag?: string; disabled?: boolean }) {
-  const [expanded, setExpanded] = useState(false);
-  const hasDesc = !!description?.trim();
+/**
+ * 单行项目（技能 / MCP / 规则区块共用）
+ *
+ * 点击行在预览列打开该资源的定义文件（技能 SKILL.md、MCP 配置文件、
+ * 规则 md）；无路径数据时保持不可交互。描述不再内联展开——改由悬浮
+ * 提示展示（描述与文件路径分行），点击行为统一为"打开文件"。
+ *
+ * @param props - 组件属性
+ * @returns 返回单行项目的 JSX 元素
+ */
+function ItemRow({ lang, name, description, tag, disabled, path, onOpenFile }: {
+  lang: UiLanguage; name: string; description: string; tag?: string;
+  disabled?: boolean; path?: string; onOpenFile?: (path: string) => void;
+}) {
+  const clickable = !!path && !!onOpenFile;
+  // 悬浮提示：描述（若有）+ 定义文件路径（若有）分行展示，长描述不丢失
+  const title = [description?.trim(), path].filter(Boolean).join('\n') || name;
+
+  const handleClick = () => {
+    if (path && onOpenFile) onOpenFile(path);
+  };
 
   return (
-    <div>
-      <button
-        onClick={() => hasDesc && setExpanded((e) => !e)}
-        /* 行高亮左右内收 12px（-mx-2 而非 -mx-5 全出血）：滚动容器会在内容盒
-           边界裁剪溢出，全出血行的悬浮底色左右两端被切平；文字缩进不变 */
-        className={`as-host w-[calc(100%_+_1rem)] flex items-center gap-2 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors ${hasDesc ? 'glass-option-hover cursor-pointer' : 'cursor-default'}`}
-        title={hasDesc ? description : name}
-      >
-        <AutoScrollText trigger="parent" className={`font-medium flex-1 min-w-0 text-left ${disabled ? 'text-content-disabled' : 'text-content-primary'}`}>
-          {name}
-        </AutoScrollText>
-        {disabled && (
-          <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
-        )}
-        {tag && (
-          <span className="text-[10px] text-primary/80 bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{tag}</span>
-        )}
-      </button>
-      {expanded && hasDesc && (
-        <div className="px-7 pb-1.5 text-xs text-content-secondary leading-relaxed whitespace-pre-wrap">{description}</div>
+    <button
+      onClick={handleClick}
+      /* 行高亮左右内收 12px（-mx-2 而非 -mx-5 全出血）：滚动容器会在内容盒
+         边界裁剪溢出，全出血行的悬浮底色左右两端被切平；文字缩进不变 */
+      className={`as-host w-[calc(100%_+_1rem)] flex items-center gap-2 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors ${clickable ? 'glass-option-hover cursor-pointer' : 'cursor-default'}`}
+      title={title}
+    >
+      <AutoScrollText trigger="parent" className={`font-medium flex-1 min-w-0 text-left ${disabled ? 'text-content-disabled' : 'text-content-primary'}`}>
+        {name}
+      </AutoScrollText>
+      {disabled && (
+        <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
       )}
-    </div>
+      {tag && (
+        <span className="text-[10px] text-primary/80 bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{tag}</span>
+      )}
+    </button>
   );
 }
 
 /**
  * 插件行（带启用/禁用 Switch）：
- * 名称 + 状态徽标 + ToggleSwitch，点击名称展开描述
+ * 名称 + 状态徽标 + ToggleSwitch；点击名称在预览列打开插件清单文件
  */
-function PluginRow({ plugin, lang, onToggle }: {
+function PluginRow({ plugin, lang, onToggle, onOpenFile }: {
   plugin: PluginSnapshot;
   lang: UiLanguage;
   onToggle?: (plugin: PluginSnapshot, enabled: boolean) => void;
+  onOpenFile?: (path: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const [pending, setPending] = useState(false);
   /** 乐观值：点击立即翻转，资源快照回推后以服务端状态为准 */
   const [optimistic, setOptimistic] = useState<boolean | null>(null);
   useEffect(() => { setOptimistic(null); }, [plugin.enabled]);
-  const hasDesc = !!plugin.description?.trim();
+  const path = plugin.path ?? undefined;
+  const clickable = !!path && !!onOpenFile;
+  // 悬浮提示：描述 + 插件清单路径分行展示，长描述不丢失
+  const title = [plugin.description?.trim(), path].filter(Boolean).join('\n') || plugin.name;
 
   const handleToggle = (v: boolean) => {
     if (!onToggle) return;
@@ -595,36 +631,31 @@ function PluginRow({ plugin, lang, onToggle }: {
   };
 
   return (
-    <div>
-      <div
-        className={`as-host w-[calc(100%_+_1rem)] flex items-center gap-2 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors glass-option-hover`}
-        title={hasDesc ? plugin.description : plugin.name}
+    <div
+      className={`as-host w-[calc(100%_+_1rem)] flex items-center gap-2 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors glass-option-hover`}
+      title={title}
+    >
+      <button
+        onClick={() => { if (path && onOpenFile) onOpenFile(path); }}
+        className={`flex-1 min-w-0 text-left ${clickable ? 'cursor-pointer' : 'cursor-default'}`}
       >
-        <button
-          onClick={() => hasDesc && setExpanded((e) => !e)}
-          className={`flex-1 min-w-0 text-left ${hasDesc ? 'cursor-pointer' : 'cursor-default'}`}
-        >
-          <AutoScrollText trigger="parent" className="text-content-primary font-medium">
-            {plugin.name}
-          </AutoScrollText>
-        </button>
-        {!plugin.enabled && (
-          <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
-        )}
-        <ToggleSwitch
-          checked={optimistic ?? plugin.enabled}
-          onChange={handleToggle}
-          disabled={!onToggle || pending}
-          label={plugin.name}
-          title={[
-            plugin.enabled ? t(lang, 'plugin_disable_hint') : t(lang, 'plugin_enable_hint'),
-            plugin.scope && (plugin.scope === 'project' ? '.illusion/permissions.json' : 'settings.json'),
-          ].filter(Boolean).join(' · ')}
-        />
-      </div>
-      {expanded && hasDesc && (
-        <div className="px-7 pb-1.5 text-xs text-content-secondary leading-relaxed whitespace-pre-wrap">{plugin.description}</div>
+        <AutoScrollText trigger="parent" className="text-content-primary font-medium">
+          {plugin.name}
+        </AutoScrollText>
+      </button>
+      {!plugin.enabled && (
+        <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
       )}
+      <ToggleSwitch
+        checked={optimistic ?? plugin.enabled}
+        onChange={handleToggle}
+        disabled={!onToggle || pending}
+        label={plugin.name}
+        title={[
+          plugin.enabled ? t(lang, 'plugin_disable_hint') : t(lang, 'plugin_enable_hint'),
+          plugin.scope && (plugin.scope === 'project' ? '.illusion/permissions.json' : 'settings.json'),
+        ].filter(Boolean).join(' · ')}
+      />
     </div>
   );
 }

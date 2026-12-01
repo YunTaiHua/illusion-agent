@@ -562,6 +562,86 @@ class TestCollectResourcesEnabledAndHooks:
         assert servers["weather"]["state"] == "disabled"
 
 
+class TestResourceDefinitionPaths:
+    """资源快照携带来源文件路径（前端点击在预览面板打开对应文件）"""
+
+    @staticmethod
+    def _bundle(tmp_path: Path, settings, plugins=None) -> MagicMock:
+        bundle = MagicMock()
+        bundle.cwd = str(tmp_path)
+        bundle.current_plugins = MagicMock(return_value=plugins or [])
+        bundle.mcp_manager.list_statuses = MagicMock(return_value=[])
+        bundle.current_settings = MagicMock(return_value=settings)
+        bundle.current_settings.return_value.hooks = {}
+        return bundle
+
+    def test_skill_path_points_to_definition_file(self, tmp_path: Path):
+        """技能 path 指向 SKILL.md（统一 / 分隔）"""
+        skill_dir = tmp_path / ".illusion" / "skills" / "demo"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: demo\ndescription: demo skill\n---\n\nBody\n",
+            encoding="utf-8",
+        )
+        resources = _collect_resources(self._bundle(tmp_path, load_settings()))
+        entry = next(s for s in resources["skills"] if s["name"] == "demo")
+        assert entry["path"] == str(skill_dir / "SKILL.md").replace("\\", "/")
+
+    def test_rule_path_points_to_markdown_file(self, tmp_path: Path):
+        """规则 path 指向 .illusion/rules 下的 md 文件"""
+        rules_dir = tmp_path / ".illusion" / "rules"
+        rules_dir.mkdir(parents=True)
+        rule = rules_dir / "alpha.md"
+        rule.write_text("# Alpha\n", encoding="utf-8")
+        resources = _collect_resources(self._bundle(tmp_path, load_settings()))
+        entry = next(r for r in resources["rules"] if r["name"] == "alpha")
+        assert entry["path"] == str(rule).replace("\\", "/")
+
+    def test_plugin_path_points_to_manifest(self, tmp_path: Path):
+        """插件 path 指向实际读取的清单文件"""
+        import json
+
+        from illusion.plugins.loader import load_plugins
+
+        plugin_dir = tmp_path / ".illusion" / "plugins" / "demo"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(
+            json.dumps({"name": "demo", "description": "d"}), encoding="utf-8",
+        )
+        settings = load_settings()
+        plugins = load_plugins(settings, str(tmp_path))
+        resources = _collect_resources(self._bundle(tmp_path, settings, plugins))
+        entry = next(p for p in resources["plugins"] if p["name"] == "demo")
+        assert entry["path"] == str(plugin_dir / "plugin.json").replace("\\", "/")
+
+    def test_mcp_project_path_points_to_config_file(self, tmp_path: Path):
+        """项目级 MCP 条目 path 指向 .illusion/mcp.json"""
+        import json
+
+        project_mcp = tmp_path / ".illusion" / "mcp.json"
+        project_mcp.parent.mkdir(parents=True)
+        project_mcp.write_text(
+            json.dumps({"mcpServers": {"weather": {"command": "echo", "args": []}}}),
+            encoding="utf-8",
+        )
+        resources = _collect_resources(self._bundle(tmp_path, load_settings()))
+        entry = next(s for s in resources["mcp_servers"] if s["name"] == "weather")
+        assert entry["path"] == str(project_mcp).replace("\\", "/")
+
+    def test_mcp_settings_path_points_to_settings_file(self, tmp_path: Path):
+        """settings.mcp_servers 条目 path 指向 settings.json"""
+        from illusion.config.paths import get_config_file_path
+        from illusion.mcp.types import McpStdioServerConfig
+
+        settings = load_settings()
+        settings.mcp_servers = {
+            "inline": McpStdioServerConfig(type="stdio", command="echo", args=[]),
+        }
+        resources = _collect_resources(self._bundle(tmp_path, settings))
+        entry = next(s for s in resources["mcp_servers"] if s["name"] == "inline")
+        assert entry["path"] == str(get_config_file_path()).replace("\\", "/")
+
+
 class TestMcpSnapshotState:
     """MCP 快照状态：配置禁用优先于实时连接状态。"""
 

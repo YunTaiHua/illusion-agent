@@ -63,6 +63,11 @@ const ZH: Record<string, string> = {
   effort_xhigh: '超高',
   effort_max: '最大',
   effort_default: '默认',
+  // 输入框工具行窄态合并浮层：四个控件统一显示功能名（不显示当前值）
+  tools_directory: '目录',
+  tools_mode: '模式',
+  tools_model: '模型',
+  tools_effort: '思考强度',
   sidebar_title: 'illusion agent',
   management_title: 'management',
   panel_tab_sections: '区块',
@@ -717,6 +722,11 @@ const EN: Record<string, string> = {
   effort_xhigh: 'XHigh',
   effort_max: 'Max',
   effort_default: 'Default',
+  // 输入框工具行窄态合并浮层：四个控件统一显示功能名（不显示当前值）
+  tools_directory: 'directory',
+  tools_mode: 'mode',
+  tools_model: 'model',
+  tools_effort: 'effort',
   sidebar_title: 'illusion agent',
   management_title: 'management',
   panel_tab_sections: 'Blocks',

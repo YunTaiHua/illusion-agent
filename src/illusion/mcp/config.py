@@ -30,6 +30,7 @@ from pydantic import TypeAdapter
 
 from illusion.config.enabled import lookup, resolve
 from illusion.config.paths import (
+    get_config_file_path,
     get_mcp_config_file_path,
     get_project_dot_mcp_config_file_path,
     get_project_mcp_config_file_path,
@@ -348,6 +349,9 @@ def collect_mcp_catalog(
     用户 mcp.json → 项目 mcp.json → 已启用插件命名空间），但保留禁用
     条目并回显每项的 scope 与 enabled（配置 enabled 标记 + 项目级
     enabled_mcp_servers 映射综合结果）。
+
+    每项附带 ``path``：声明该服务器配置的文件绝对路径（settings.json /
+    mcp.json / 插件清单），供前端"点击在预览面板打开对应文件"使用。
     """
     from illusion.permissions.loader import load_project_permissions
 
@@ -357,7 +361,10 @@ def collect_mcp_catalog(
     catalog: list[dict[str, Any]] = []
     index_by_name: dict[str, int] = {}
 
-    def add_entry(name: str, cfg: dict[str, Any], scope: str, *, namespaced: bool = False) -> None:
+    def add_entry(
+        name: str, cfg: dict[str, Any], scope: str, path: Path | None, *,
+        namespaced: bool = False,
+    ) -> None:
         normalized = _normalize_server_config_type(cfg)
         config_enabled = cfg.get("enabled", True) is not False
         # 项目级映射显式声明时覆盖配置自身的 enabled 标记（可整组关闭/单独启用）
@@ -369,6 +376,7 @@ def collect_mcp_catalog(
             "detail": str(normalized.get("command") or normalized.get("url") or ""),
             "enabled": config_enabled if declared is None else declared,
             "namespaced": namespaced,
+            "path": str(path) if path is not None else None,
         }
         if name in index_by_name:
             # 同名后续来源（项目文件/插件）覆盖前序条目，与生效配置的合并优先级一致
@@ -378,12 +386,19 @@ def collect_mcp_catalog(
         catalog.append(entry)
 
     # 1. settings.mcp_servers（用户级，已解析为配置对象）
+    settings_path = get_config_file_path()
     for name, cfg in getattr(settings, "mcp_servers", {}).items():
-        add_entry(str(name), cfg.model_dump() if hasattr(cfg, "model_dump") else dict(cfg), "user")
+        add_entry(
+            str(name),
+            cfg.model_dump() if hasattr(cfg, "model_dump") else dict(cfg),
+            "user",
+            settings_path,
+        )
 
     # 2. 用户级 mcp.json
-    for name, cfg in _read_mcp_config_entries(get_mcp_config_file_path()):
-        add_entry(name, cfg, "user")
+    user_mcp_path = get_mcp_config_file_path()
+    for name, cfg in _read_mcp_config_entries(user_mcp_path):
+        add_entry(name, cfg, "user", user_mcp_path)
 
     if cwd is not None:
         # 3. 项目级 mcp.json（.mcp.json 为缺省回退入口）
@@ -391,15 +406,19 @@ def collect_mcp_catalog(
         if not project_path.is_file():
             project_path = get_project_dot_mcp_config_file_path(cwd)
         for name, cfg in _read_mcp_config_entries(project_path):
-            add_entry(name, cfg, "project")
+            add_entry(name, cfg, "project", project_path)
 
         # 4. 已启用插件的命名空间服务器
         for plugin in plugins or []:
             if not getattr(plugin, "enabled", True):
                 continue
+            manifest_path = getattr(plugin, "manifest_path", None)
             for name, config in getattr(plugin, "mcp_servers", {}).items():
                 cfg = config.model_dump() if hasattr(config, "model_dump") else dict(config)
-                add_entry(f"{plugin.manifest.name}:{name}", cfg, "plugin", namespaced=True)
+                add_entry(
+                    f"{plugin.manifest.name}:{name}", cfg, "plugin", manifest_path,
+                    namespaced=True,
+                )
 
     return catalog
 

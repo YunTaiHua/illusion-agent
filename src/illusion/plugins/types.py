@@ -60,6 +60,7 @@ class LoadedPlugin:
         mcp_servers: MCP 服务器配置字典
         commands: 命令技能列表
         agents: 代理定义列表
+        manifest_path: 实际读取的插件清单文件路径
     """
 
     manifest: PluginManifest  # 插件清单
@@ -71,6 +72,8 @@ class LoadedPlugin:
     commands: list[SkillDefinition] = field(default_factory=list)  # 命令列表
     agents: list[AgentDefinition] = field(default_factory=list)  # 代理定义列表
     scope: PluginScope = "user"  # 安装来源（内置插件 seed 到用户目录）
+    # 实际读取的清单文件（候选顺序中首个存在者）；供 UI 打开插件来源文件
+    manifest_path: Path | None = None
 
     @property
     def name(self) -> str:

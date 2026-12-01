@@ -26,7 +26,8 @@ import {
   useState,
 } from "react";
 import { t, type UiLanguage } from "../i18n";
-import type { FileMentionCandidate, WebWorkspaceItem } from "../types/protocol";
+import type { FileMentionCandidate } from "../types/protocol";
+import { CompactToolsContext } from "../hooks/useCompactTools";
 import { highlightMentions, SlashCatalogContext } from "../utils/mention";
 import {
   builtinForLine, filterSlashChoices, insertSlashChoice, scanPromptTokens,
@@ -35,9 +36,7 @@ import {
 import type { WebElementContextComposerAttachment } from "../lib/webElementContext";
 import WebElementContextAttachmentChip from "./WebElementContextAttachmentChip";
 import {
-  CheckIcon,
   FolderClosedIcon,
-  GearIcon,
   ListChecksIcon,
   McpIcon,
   PlusIcon,
@@ -50,6 +49,12 @@ const PICKER_ICON_CLASS = "w-3.5 h-3.5 shrink-0 text-content-secondary";
 
 /** 输入框最大高度（px）：内容超过后输入框内部滚动，不再继续撑大 */
 const MAX_TEXTAREA_HEIGHT = 240;
+
+/** 工具行完整布局所需宽度（px）：低于该值把目录/Mode/Model/Effort 合并为单个按钮 */
+const TOOLBAR_COMPACT_WIDTH = 520;
+
+/** 欢迎态目录按钮占位宽度（px）：叠加到合并阈值上 */
+const WORKSPACE_PICKER_WIDTH = 132;
 
 /** @ 提及补全防抖间隔（ms）：连续输入时减少补全请求 */
 const MENTION_DEBOUNCE_MS = 120;
@@ -185,18 +190,10 @@ interface PromptInputProps {
   onInlineSelect?: (command: string, value: string) => void;
   /** 内联选项关闭回调（可选） */
   onInlineClose?: () => void;
-  /** 注册的工作区列表（目录按钮弹层数据源） */
-  workspaces?: WebWorkspaceItem[];
   /** 当前活跃会话所属工作区目录（null 表示未知） */
   activeCwd?: string | null;
   /** 欢迎界面可见（无任何会话内容）：目录按钮常显，可直接选目录新建 */
   welcomeVisible?: boolean;
-  /** 选择目录：立即在该目录新建会话并切换（选目录即新建） */
-  onPickWorkspace?: (cwd: string) => void;
-  /** 添加目录（弹层内联输入，后端校验并注册） */
-  onAddWorkspace?: (path: string) => void;
-  /** 打开设置弹窗的目录空间管理页 */
-  onManageWorkspaces?: () => void;
   /** 底部工具行注入内容（Mode/Model/Effort 下拉，右对齐由发送按钮区隔离） */
   children?: React.ReactNode;
   /** 挂载时的初始草稿（rewind 回退到欢迎界面时输入框重挂载，用此回填被回退的 user 消息） */
@@ -257,12 +254,8 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       inlineOptions,
       onInlineSelect,
       onInlineClose,
-      workspaces,
       activeCwd,
       welcomeVisible,
-      onPickWorkspace,
-      onAddWorkspace,
-      onManageWorkspaces,
       children,
       initialDraft,
       onConsumeInitialDraft,
@@ -287,13 +280,9 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       if (initialDraft) onConsumeInitialDraft?.(initialDraft);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
-    // + 号与目录弹层开关：由父组件 activeMenu 统一管理（与 Toolbar 下拉互斥展开）
+    // + 号菜单展开状态：由父组件 activeMenu 统一管理（与 Toolbar 下拉互斥展开）。
+    // 目录选择器已移至工具行（Toolbar / WorkspacePicker），其展开状态由后者自管
     const plusOpen = activeMenu === "plus";
-    const wsOpen = activeMenu === "ws";
-    // 目录选择弹层（选目录即新建会话）状态
-    const [wsAddMode, setWsAddMode] = useState(false);
-    const [wsAddValue, setWsAddValue] = useState("");
-    const wsInputRef = useRef<HTMLInputElement>(null);
 
     useImperativeHandle(
       ref,
@@ -359,6 +348,23 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
     // 此时禁用发送，避免在未指定工作区时发空会话消息（handleKeyDown/发送按钮共用）
     const noWorkspaceOnWelcome = welcomeVisible === true && !activeCwd;
 
+    // 工具行宽度测量：空间不足时把目录/Mode/Model/Effort 合并为单个按钮
+    // （经 CompactToolsContext 通知 Toolbar）。测量对象是工具行容器本身——
+    // 其宽度由输入卡片决定、不随子控件形态变化，避免"合并后变窄→又展开"
+    // 的抖动；阈值叠加欢迎态目录按钮占位宽度
+    const toolbarRef = useRef<HTMLDivElement>(null);
+    const [compactTools, setCompactTools] = useState(false);
+    useEffect(() => {
+      const el = toolbarRef.current;
+      if (!el) return;
+      const threshold = TOOLBAR_COMPACT_WIDTH + (welcomeVisible ? WORKSPACE_PICKER_WIDTH : 0);
+      const update = () => setCompactTools(el.clientWidth < threshold);
+      update();
+      const observer = new ResizeObserver(update);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, [welcomeVisible]);
+
     /**
      * 镜像层按行渲染：用 <br> 显式画出换行，空行用 NBSP 撑高。
      *
@@ -411,25 +417,24 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       return () => document.removeEventListener("mousedown", handler);
     }, [inlineOptions, onInlineClose]);
 
-    // 点击外部关闭命令补全（含 + 号菜单与目录弹层）；点击输入框同样收起
-    // plus/目录非输入型下拉（与 Toolbar 下拉一致），保持体验统一
+    // 点击外部关闭命令补全与 + 号菜单；点击输入框同样收起
+    // （+ 号菜单为非输入型下拉，与 Toolbar 下拉一致，保持体验统一；
+    //  目录选择器的外部点击由 WorkspacePicker 自身处理）
     useEffect(() => {
-      if (!showCommands && !plusOpen && !wsOpen) return;
+      if (!showCommands && !plusOpen) return;
       const handler = (e: MouseEvent) => {
         const target = e.target as Node;
         if (containerRef.current && !containerRef.current.contains(target)) {
           setSlashDismissed(true);
           onMenuOpen(null);
-          setWsAddMode(false);
         } else if (textareaRef.current && target === textareaRef.current) {
-          // 点击输入框（对焦）即收起 + 号与目录弹层
+          // 点击输入框（对焦）即收起 + 号菜单
           onMenuOpen(null);
-          setWsAddMode(false);
         }
       };
       document.addEventListener("mousedown", handler);
       return () => document.removeEventListener("mousedown", handler);
-    }, [showCommands, plusOpen, wsOpen, onMenuOpen]);
+    }, [showCommands, plusOpen, onMenuOpen]);
 
     useEffect(() => {
       setInlineIndex(0);
@@ -1047,7 +1052,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         </div>
 
         {/* 底部工具行：+ 号 + 目录选择 + Mode/Model/Effort（左），发送按钮（右）；pt-8 与输入区留出更高视觉空白行 */}
-        <div className="flex items-center justify-between gap-2 px-1 pt-8 pb-2">
+        <div ref={toolbarRef} className="flex items-center justify-between gap-2 px-1 pt-8 pb-2">
           <div className="flex items-center gap-2 min-w-0">
             {/* + 号：打开快捷指令菜单（与斜杠同一弹窗） */}
             <button
@@ -1055,12 +1060,11 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
                 if (!plusOpen) textareaRef.current?.focus({ preventScroll: true });
                 onMenuOpen(plusOpen ? null : "plus");
                 setSlashDismissed(true);
-                setWsAddMode(false);
               }}
               title="Commands"
               aria-label="Commands"
               aria-expanded={plusOpen && showMenu}
-              className={`pill-badge w-8 h-8 flex items-center justify-center rounded-full transition-colors cursor-pointer select-none ${
+              className={`pill-badge w-8 h-8 flex items-center justify-center rounded-full transition-colors cursor-pointer select-none shrink-0 ${
                 plusOpen
                   ? "text-primary"
                   : "text-content-secondary hover:text-content-primary"
@@ -1069,149 +1073,9 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
             >
               <PlusIcon className="w-4 h-4" />
             </button>
-            {/* 目录选择：欢迎界面可见（点选目录即在该目录新建会话）；无三角指示器。
-              弹层标题与 ToolBar 下拉（Mode/Model/Effort）同风格：英文、uppercase */}
-            {welcomeVisible && (
-              <div className="relative shrink-0">
-                <button
-                  onClick={() => {
-                    onMenuOpen(wsOpen ? null : "ws");
-                    setSlashDismissed(true);
-                    setWsAddMode(false);
-                  }}
-                  disabled={!connected || !onPickWorkspace}
-                  title={
-                    activeCwd
-                      ? `${t(lang, "workspace_new_in")}\n${activeCwd}`
-                      : t(lang, "workspace_select")
-                  }
-                  className={`pill-badge flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-full transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed select-none ${
-                    wsOpen
-                      ? "text-primary"
-                      : "text-content-secondary hover:text-content-primary"
-                  }`}
-                  style={{ borderColor: "var(--border-medium)" }}
-                >
-                  <FolderClosedIcon className="w-3.5 h-3.5 shrink-0" />
-                  <span
-                    className={`max-w-[110px] truncate ${activeCwd ? "" : "text-content-disabled"}`}
-                  >
-                    {activeCwd
-                      ? workspaces?.find((w) => w.path === activeCwd)?.name ||
-                        activeCwd.split(/[\\/]/).filter(Boolean).pop() ||
-                        activeCwd
-                      : t(lang, "workspace_label")}
-                  </span>
-                </button>
-                {wsOpen && (
-                  <div className="absolute bottom-full left-0 mb-1 bg-surface-card-alt border border-border-medium rounded-2xl z-20 min-w-[260px] max-w-[380px] p-1 max-h-[40vh] overflow-y-auto dropdown-scroll dropdown-panel">
-                    {/* 标题与 ToolBar 下拉一致：英文、10px、uppercase、居中，无截断 */}
-                    <div className="px-3 py-1.5 text-[10px] text-content-disabled font-semibold uppercase tracking-widest text-center border-b border-border-light mb-1">
-                      New session in
-                    </div>
-                    {(workspaces ?? []).map((ws) => {
-                      const isActive = ws.path === activeCwd;
-                      return (
-                        <button
-                          key={ws.path}
-                          onClick={() => {
-                            onMenuOpen(null);
-                            onPickWorkspace?.(ws.path);
-                          }}
-                          title={ws.path}
-                          className={`w-full flex items-center gap-2 px-3 py-2 border border-transparent hover:border-border-light text-sm transition-colors cursor-pointer animate-fade ${
-                            isActive
-                              ? "text-primary font-medium glass-option-hover"
-                              : "text-content-secondary glass-option-hover"
-                          } ${!ws.available ? "opacity-50" : ""}`}
-                        >
-                          <FolderClosedIcon className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate flex-1 text-left">
-                            {ws.name}
-                          </span>
-                          {ws.is_default && (
-                            <span className="text-[10px] text-content-disabled shrink-0">
-                              {t(lang, "workspace_default_badge")}
-                            </span>
-                          )}
-                          {isActive && (
-                            <CheckIcon className="w-4 h-4 shrink-0" />
-                          )}
-                        </button>
-                      );
-                    })}
-                    {wsAddMode ? (
-                      <div className="px-2.5 py-2">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            ref={wsInputRef}
-                            type="text"
-                            value={wsAddValue}
-                            onChange={(e) => setWsAddValue(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                const v = wsAddValue.trim();
-                                if (v) {
-                                  onAddWorkspace?.(v);
-                                  setWsAddValue("");
-                                  setWsAddMode(false);
-                                }
-                              } else if (e.key === "Escape") {
-                                setWsAddMode(false);
-                                setWsAddValue("");
-                              }
-                            }}
-                            autoFocus
-                            placeholder={t(lang, "workspace_add_placeholder")}
-                            className="flex-1 min-w-0 bg-transparent text-sm text-content-primary placeholder-content-disabled outline-none border border-border-light rounded-md px-2 py-1.5 focus:border-primary/40"
-                          />
-                          <button
-                            onClick={() => {
-                              const v = wsAddValue.trim();
-                              if (v) {
-                                onAddWorkspace?.(v);
-                                setWsAddValue("");
-                                setWsAddMode(false);
-                              }
-                            }}
-                            disabled={!wsAddValue.trim()}
-                            className="shrink-0 px-2.5 py-1.5 text-xs font-medium text-white bg-primary hover:bg-primary-hover rounded-md transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                          >
-                            {t(lang, "workspace_add_confirm")}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => {
-                          setWsAddMode(true);
-                          requestAnimationFrame(() =>
-                            wsInputRef.current?.focus(),
-                          );
-                        }}
-                        className="w-full flex items-center gap-2 px-3 py-2 border border-transparent hover:border-border-light text-sm text-content-secondary glass-option-hover transition-colors cursor-pointer"
-                      >
-                        <PlusIcon className="w-3.5 h-3.5 shrink-0" />
-                        <span>{t(lang, "workspace_add")}</span>
-                      </button>
-                    )}
-                    {onManageWorkspaces && (
-                      <button
-                        onClick={() => {
-                          onMenuOpen(null);
-                          onManageWorkspaces();
-                        }}
-                        className="w-full flex items-center gap-2 px-3 py-2 border border-transparent hover:border-border-light text-sm text-content-secondary glass-option-hover transition-colors cursor-pointer"
-                      >
-                        <GearIcon className="w-3.5 h-3.5 shrink-0" />
-                        <span>{t(lang, "workspace_manage")}</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-            {children}
+            <CompactToolsContext.Provider value={compactTools}>
+              {children}
+            </CompactToolsContext.Provider>
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <button

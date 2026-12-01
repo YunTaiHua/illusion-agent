@@ -160,6 +160,8 @@ export interface McpServerSnapshot {
   type?: string;
   /** 是否启用（含禁用项的全量清单回显；缺省视为启用） */
   enabled?: boolean;
+  /** 声明该服务器的配置文件绝对路径（settings.json / mcp.json / 插件清单） */
+  path?: string | null;
 }
 
 /**
@@ -206,6 +208,8 @@ export interface SkillSnapshot {
   scope?: string;
   /** 是否启用（含禁用项的全量清单回显；缺省视为启用） */
   enabled?: boolean;
+  /** 定义文件绝对路径（SKILL.md / 命令 md），点击在预览面板打开 */
+  path?: string | null;
 }
 
 /**
@@ -257,6 +261,8 @@ export interface PluginSnapshot {
   command_count: number;
   /** 代理定义数量 */
   agent_count?: number;
+  /** 插件清单绝对路径（plugin.json），点击在预览面板打开 */
+  path?: string | null;
 }
 
 /**
@@ -271,6 +277,8 @@ export interface RuleSnapshot {
   source: string;
   /** 是否启用（含禁用项的全量清单回显；缺省视为启用） */
   enabled?: boolean;
+  /** 规则文件绝对路径（.illusion/rules/*.md），点击在预览面板打开 */
+  path?: string | null;
 }
 
 /**
