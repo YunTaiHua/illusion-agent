@@ -615,7 +615,10 @@ function PluginRow({ plugin, lang, onToggle, onOpenFile }: {
   const [pending, setPending] = useState(false);
   /** 乐观值：点击立即翻转，资源快照回推后以服务端状态为准 */
   const [optimistic, setOptimistic] = useState<boolean | null>(null);
-  useEffect(() => { setOptimistic(null); }, [plugin.enabled]);
+  // 仅当服务端值确认了乐观目标时才清除（过期快照不回弹），失败由 10s 兜底
+  useEffect(() => {
+    setOptimistic((cur) => (cur !== null && plugin.enabled === cur ? null : cur));
+  }, [plugin.enabled]);
   const path = plugin.path ?? undefined;
   const clickable = !!path && !!onOpenFile;
   // 悬浮提示：描述 + 插件清单路径分行展示，长描述不丢失
@@ -627,7 +630,9 @@ function PluginRow({ plugin, lang, onToggle, onOpenFile }: {
     setPending(true);
     onToggle(plugin, v);
     setTimeout(() => setPending(false), 300);
-    window.setTimeout(() => setOptimistic((cur) => (cur === v ? null : cur)), 2000);
+    // 兜底：推送丢失时才回落到服务端值。插件启停同样要等写盘与资源
+    // 刷新完成后才推快照，超时过短会让开关先回弹旧值再被新快照改回
+    window.setTimeout(() => setOptimistic((cur) => (cur === v ? null : cur)), 10000);
   };
 
   return (

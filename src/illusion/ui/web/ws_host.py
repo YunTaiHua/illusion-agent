@@ -603,10 +603,32 @@ class WebBackendHost:
                 pass
             except Exception:
                 log.exception("读取任务关闭异常")
-            await self._shutdown()
-            # 关闭所有工作区 bundle（含默认 bundle，去重后逐个 close_runtime）
-            await self._close_workspace_bundles()
+            await self._finalize()
         return 0
+
+    async def _finalize(self) -> None:
+        """连接结束时的收尾清理（_shutdown + 关闭所有工作区 bundle）。
+
+        终端连按两次 Ctrl+C 时 uvicorn 进入 force_exit，会取消本任务：
+        取消若落在清理的 await 上，CancelledError（BaseException）会穿透
+        ``_close_bundle_quietly`` 的 ``except Exception`` 与 gather，上报到
+        ASGI 层被记录成 "Exception in ASGI application"。
+
+        这里捕获该取消并**放弃剩余清理**后返回：force_exit 的语义本就是
+        立即退出，若把清理挪到后台任务继续，它会在事件循环关闭时卡在
+        MCP/浏览器等不可中断的关闭 await 上，导致进程无法退出（Ctrl+C
+        多次也无效）。
+        """
+        try:
+            await self._shutdown_and_close()
+        except asyncio.CancelledError:
+            log.warning("收尾清理被强制退出取消，剩余资源未释放（force_exit）")
+
+    async def _shutdown_and_close(self) -> None:
+        """收尾清理主体：先 _shutdown，再关闭所有工作区 bundle。"""
+        await self._shutdown()
+        # 关闭所有工作区 bundle（含默认 bundle，去重后逐个 close_runtime）
+        await self._close_workspace_bundles()
 
     async def _dispatch_request(self, request: FrontendRequest) -> bool:
         """处理单个前端请求。
