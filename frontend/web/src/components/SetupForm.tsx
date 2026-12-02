@@ -1763,39 +1763,76 @@ function EnvEditor({ lang, draft, onDraftChange, onFormatChange, onUpdateModel, 
   useEffect(() => { draftRef.current = draft; }, [draft]);
 
   // OAuth 轮询：status=pending 时按节奏单次非阻塞查询（/status 立即返回）。
-  // 浏览器流程查 state、设备码流程查 device_code；轮询次数有上限兜底
+  // 浏览器流程查 state、设备码流程查 device_code；轮询次数有上限兜底。
+  // 用链式 setTimeout 而非 setInterval：上一次查询返回后才排下一次，避免
+  // 慢请求（设备码换取凭据）在间隔内叠加并发——并发轮询会二次消费一次性
+  // device code 得到错误码，提前覆盖即将到达的成功结果
   useEffect(() => {
     if (oauth.status !== 'pending') return;
     pollCountRef.current = 0;
+    // 连续查询异常计数：网络抖动容忍数拍，持续异常则明确失败退出
+    let consecutiveErrors = 0;
     const provider = draft.api_format as 'copilot' | 'codex';
     const isBrowserFlow = oauth.method === 'browser';
-    const timer = setInterval(async () => {
+    // 清理句柄：组件卸载/状态变更时同时清理定时器与在途请求结果
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const finish = (patch: Partial<OauthState>) => {
+      if (disposed) return;
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+      setOauth((s) => ({ ...s, ...patch }));
+    };
+    const schedule = () => {
+      if (disposed) return;
+      timer = setTimeout(poll, OAUTH_POLL_INTERVAL);
+    };
+    const poll = async () => {
+      if (disposed) return;
       pollCountRef.current += 1;
       if (pollCountRef.current > OAUTH_MAX_POLLS) {
-        clearInterval(timer);
-        setOauth((s) => ({ ...s, status: 'failed', error: t(lang, 'setupOauthTimeout') }));
+        finish({ status: 'failed', error: t(lang, 'setupOauthTimeout') });
         return;
       }
       try {
+        // 设备码流程必须回传 user_code：OpenAI deviceauth 端点对空
+        // user_code 直接返回 400（授权查询失败），导致流程误报失败
         const res = await oauthApi.status(provider, isBrowserFlow
           ? { state: oauth.state }
-          : { device_code: oauth.device_code, domain: oauth.domain || undefined });
+          : { device_code: oauth.device_code, user_code: oauth.user_code, domain: oauth.domain || undefined });
+        if (disposed) return;
+        consecutiveErrors = 0;
         if (res.status === 'success') {
-          clearInterval(timer);
-          setOauth((s) => ({ ...s, status: 'success' }));
+          // 先写回 oauth_authorized（finish 会置 disposed 并清理定时器）
           onDraftChange({ ...draftRef.current, oauth_authorized: true });
+          finish({ status: 'success' });
         } else if (res.status === 'failed') {
-          clearInterval(timer);
-          setOauth((s) => ({ ...s, status: 'failed', error: res.error ?? 'failed' }));
+          finish({ status: 'failed', error: res.error ?? 'failed' });
+        } else {
+          schedule();
         }
-        // pending：继续等待
       } catch (err) {
-        // 单次查询网络抖动不终止流程（后端 poll_once 对瞬时错误也返回 pending）
-        pollCountRef.current = Math.max(pollCountRef.current - 1, 0);
+        if (disposed) return;
+        consecutiveErrors += 1;
         console.debug('oauth status poll failed', err);
+        if (consecutiveErrors >= 6) {
+          // 连续 ~30 秒查询异常（后端 5xx/网络异常）：明确失败，
+          // 避免界面无限停留在"正在等待授权完成"
+          finish({
+            status: 'failed',
+            error: t(lang, 'setupOauthStatusUnavailable'),
+          });
+          return;
+        }
+        pollCountRef.current = Math.max(pollCountRef.current - 1, 0);
+        schedule();
       }
-    }, OAUTH_POLL_INTERVAL);
-    return () => clearInterval(timer);
+    };
+    schedule();
+    return () => {
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   }, [oauth.status, oauth.method, oauth.device_code, oauth.state, oauth.domain, draft.api_format, lang, onDraftChange]);
 
   /**

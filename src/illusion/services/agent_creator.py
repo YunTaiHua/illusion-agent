@@ -553,7 +553,7 @@ async def generate_agent_from_description(
     )
 
     chunks: list[str] = []
-    async for event in api_client.stream_message(request):  # type: ignore[attr-defined]
+    async for event in api_client.stream_message(request):
         text = getattr(event, "text", None)
         if text:
             chunks.append(text)

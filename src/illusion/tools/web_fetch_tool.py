@@ -233,7 +233,7 @@ async def _process_with_model(content: str, prompt: str) -> str:
         max_tokens=4096,
     )
     summary = ""
-    async for event in client.stream_message(request):  # type: ignore[attr-defined]
+    async for event in client.stream_message(request):
         if isinstance(event, ApiMessageCompleteEvent):
             summary = event.message.text
     if not summary.strip():

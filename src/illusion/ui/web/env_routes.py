@@ -448,7 +448,10 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
             from illusion.auth.copilot import CopilotAuth
 
             copilot = CopilotAuth()
-            return await asyncio.to_thread(copilot.start_device_flow, body.enterprise_url)
+            try:
+                return await asyncio.to_thread(copilot.start_device_flow, body.enterprise_url)
+            except RuntimeError as e:
+                return {"method": "device", "status": "failed", "error": str(e)}
         elif provider == "codex":
             from illusion.auth.codex_oauth import CodexOAuth
 
@@ -458,7 +461,12 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
                     return await asyncio.to_thread(codex.start_browser_flow)
                 except RuntimeError as e:
                     return {"method": "browser", "status": "failed", "error": str(e)}
-            return await asyncio.to_thread(codex.start_device_flow)
+            # 设备码申请失败（网络/TLS 异常等）同样结构化返回，前端按
+            # status=failed 展示原因，避免 500 堆栈直出
+            try:
+                return await asyncio.to_thread(codex.start_device_flow)
+            except RuntimeError as e:
+                return {"method": "device", "status": "failed", "error": str(e)}
         else:
             raise HTTPException(
                 status_code=400, detail=_t("unknown_oauth_provider", provider=provider)

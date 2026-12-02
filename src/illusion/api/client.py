@@ -185,8 +185,9 @@ class SupportsStreamingMessages(Protocol):
     查询引擎在测试和生产中使用的协议。
     """
 
-    async def stream_message(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:  # pyright: ignore[reportReturnType]
-        """为请求产生流式事件"""
+    def stream_message(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+        """为请求产生流式事件（实现为 async 生成器，用 ``async for`` 消费）"""
+        ...
 
 
 def repair_thinking_passback(messages: list[ConversationMessage]) -> list[ConversationMessage]:
@@ -324,10 +325,12 @@ class AnthropicApiClient:
         *,
         base_url: str | None = None,
         auth_token: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self._api_key = api_key
         self._base_url = base_url
         self._auth_token = auth_token
+        self._extra_headers = extra_headers
         self._force_passback_repair = False
         self._client = self._create_client()
 
@@ -345,6 +348,8 @@ class AnthropicApiClient:
             kwargs["api_key"] = self._api_key
         if self._base_url:
             kwargs["base_url"] = self._base_url
+        if self._extra_headers:
+            kwargs["default_headers"] = self._extra_headers
         # SDK 自建 http 栈默认用 certifi 验证 TLS——系统代理（Steam++ 等
         # 工具的 MITM）下会 CERTIFICATE_VERIFY_FAILED。注入系统证书库，
         # 与 utils.http.create_async_client 的工厂约定对齐；传输模块按 SD
@@ -354,13 +359,16 @@ class AnthropicApiClient:
         kwargs["http_client"] = create_sdk_transport_client()
         return AsyncAnthropic(**kwargs)
 
-    async def stream_message(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+    async def stream_message(
+        self, request: ApiMessageRequest, *, extra_headers: dict[str, str] | None = None
+    ) -> AsyncIterator[ApiStreamEvent]:
         """流式生成文本增量并在 transient 错误时自动重试
 
         当消息中包含图片但模型不支持时，自动降级为文本描述并重试。
 
         Args:
             request: API 消息请求
+            extra_headers: 每请求附加头（如 Copilot auto 的会话 token）
 
         Yields:
             ApiStreamEvent: 流式事件（文本增量或完整消息）
@@ -384,7 +392,7 @@ class AnthropicApiClient:
 
         for attempt in range(MAX_RETRIES + 1):
             try:
-                async for event in self._stream_once(request):
+                async for event in self._stream_once(request, extra_headers=extra_headers):
                     yield event
                 return  # 成功
             except IllusionAgentApiError as exc:
@@ -499,12 +507,15 @@ class AnthropicApiClient:
                 raise _translate_api_error(last_error) from last_error
             raise RequestFailure(str(last_error)) from last_error
 
-    async def _stream_once(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+    async def _stream_once(
+        self, request: ApiMessageRequest, *, extra_headers: dict[str, str] | None = None
+    ) -> AsyncIterator[ApiStreamEvent]:
         """单次尝试流式消息
-        
+
         Args:
             request: API 消息请求
-        
+            extra_headers: 每请求附加头（如 Copilot auto 的会话 token）
+
         Yields:
             ApiStreamEvent: 流式事件
         """
@@ -538,7 +549,9 @@ class AnthropicApiClient:
             params["output_config"] = {"effort": effort_val}
 
         try:
-            async with self._client.messages.stream(**params) as stream:
+            async with self._client.messages.stream(
+                **params, extra_headers=extra_headers
+            ) as stream:
                 async for event in stream:
                     event_type = getattr(event, "type", None)
                     # 处理工具调用开始事件：模型开始生成工具调用时立即通知

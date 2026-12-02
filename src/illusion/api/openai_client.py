@@ -27,7 +27,7 @@ import asyncio
 import json
 import logging
 import re as _re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
@@ -703,7 +703,9 @@ class OpenAICompatibleClient:
             兜底误判风险；若需恢复请重建客户端（切换 env / 重启）
     """
 
-    def __init__(self, api_key: str, *, base_url: str | None = None, extra_headers: dict[str, str] | None = None) -> None:
+    def __init__(self, api_key: str, *, base_url: str | None = None, extra_headers: dict[str, str] | None = None,
+                 model_resolver: Callable[[Any], Awaitable[tuple[str, dict[str, str]] | None]] | None = None,
+                 gpt_models_use_responses: bool = False) -> None:
         kwargs: dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
@@ -718,14 +720,33 @@ class OpenAICompatibleClient:
         self._client = AsyncOpenAI(**kwargs)
         self._force_reasoning_field = False
         self._disable_thinking = False
+        # 「auto」等供应商路由模型的解析回调：请求模型名为 auto 时换取
+        # 实际模型与每请求会话头（如 Copilot 的 Copilot-Session-Token）
+        self._model_resolver = model_resolver
+        # reactive 记忆：不支持 chat/completions 的模型（仅开放 Responses
+        # API），首次探测到后直接走 Responses 路径，避免每次请求先吃 400
+        self._responses_only_models: set[str] = set()
+        # 按名字前馈：供应商（如 Copilot）的 gpt 系列模型统一走 Responses
+        # API 时由构建方开启——避免逐模型试错，且不影响其他 OpenAI 兼容
+        # 端点（它们默认的 gpt 模型在 chat/completions 上工作正常）
+        self._gpt_models_use_responses = gpt_models_use_responses
 
-    async def stream_message(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+    async def stream_message(
+        self,
+        request: ApiMessageRequest,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        force_responses: bool = False,
+    ) -> AsyncIterator[ApiStreamEvent]:
         """流式生成文本增量和最终消息，匹配 Anthropic 客户端接口
 
         当消息中包含图片但模型不支持时，自动降级为文本描述并重试。
 
         Args:
             request: API 消息请求
+            extra_headers: 每请求附加头（如 Copilot auto 的会话 token）
+            force_responses: 显式强制 Responses API（多协议路由客户端按
+                模型端点能力分流时传入；与按名字前馈互补）
 
         Yields:
             ApiStreamEvent: 流式事件
@@ -734,6 +755,27 @@ class OpenAICompatibleClient:
         # 避免模型不支持时先失败一次再重试（切换模型后的历史媒体同理）；
         # 模型有图片能力时也会过滤线格式不支持的媒体类型（如 SVG），
         # 避免网关 422 拒绝后毒化该会话的后续所有请求
+        # 「auto」模型解析：供应商路由模型（如 Copilot auto）在发送前
+        # 换取实际模型与每请求会话头；解析失败给出明确错误，而不是把
+        # "auto" 原样发给上游（必然 400）
+        session_headers: dict[str, str] | None = (
+            dict(extra_headers) if extra_headers else None
+        )
+        if request.model.strip().lower() == "auto" and self._model_resolver is not None:
+            try:
+                resolved = await self._model_resolver(request)
+            except Exception as exc:
+                # 解析器携带路由失败的具体原因（HTTP 状态/响应体摘要）
+                raise RequestFailure(f"auto 模型解析失败：{exc}") from exc
+            if resolved is None:
+                raise RequestFailure(
+                    "auto 模型解析失败：无法从供应商路由到具体模型，请检查网络后重试，或改用具体模型名"
+                )
+            effective_model, resolved_headers = resolved
+            session_headers = {**(session_headers or {}), **(resolved_headers or {})}
+            log.info("auto 模型已路由到实际模型: %s", effective_model)
+            request = replace(request, model=effective_model)
+
         stripped = strip_media_if_unsupported(request.messages, request.capabilities)
         if stripped is not None:
             log.info(
@@ -748,7 +790,9 @@ class OpenAICompatibleClient:
 
         for attempt in range(MAX_RETRIES + 1):
             try:
-                async for event in self._stream_once(request):
+                async for event in self._stream_once(
+                    request, extra_headers=session_headers, force_responses=force_responses
+                ):
                     yield event
                 return
             except IllusionAgentApiError as exc:
@@ -844,12 +888,28 @@ class OpenAICompatibleClient:
         if last_error is not None:
             raise self._translate_error(last_error) from last_error
 
-    async def _stream_once(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+    def _responses_only(self) -> set[str]:
+        """返回"仅开放 Responses API"的模型记忆集（惰性初始化兼容测试构造）"""
+        models = getattr(self, "_responses_only_models", None)
+        if models is None:
+            models = set()
+            self._responses_only_models = models
+        return models
+
+    async def _stream_once(
+        self,
+        request: ApiMessageRequest,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        force_responses: bool = False,
+    ) -> AsyncIterator[ApiStreamEvent]:
         """单次尝试：流式 OpenAI 聊天完成
-        
+
         Args:
             request: API 消息请求
-        
+            extra_headers: 每请求附加头（如 Copilot auto 的会话 token）
+            force_responses: 显式强制 Responses API（多协议路由分流）
+
         Yields:
             ApiStreamEvent: 流式事件
         """
@@ -878,11 +938,18 @@ class OpenAICompatibleClient:
         )
         openai_tools = _convert_tools_to_openai(request.tools) if request.tools else None
 
-        # 检测是否为 Codex 模型（使用 chatgpt.com/backend-api 或模型名包含 codex）
-        # 如果是 Codex 模型，直接走 responses API，避免先尝试 chat/completions 再回退
-        if self._should_use_responses_api(request.model):
-            log.info("Detected Codex model %s, using responses API directly", request.model)
-            async for event in self._stream_via_responses_api(request, openai_messages, openai_tools):
+        # 按名字前馈（供应商开关启用的 gpt/codex 系列）或已探测为
+        # "仅开放 Responses API"的模型：直接走 responses，避免先尝试
+        # chat/completions 再回退
+        if (
+            force_responses
+            or self._should_use_responses_api(request.model)
+            or request.model in self._responses_only()
+        ):
+            log.info("Model %s routed to Responses API by name dispatch", request.model)
+            async for event in self._stream_via_responses_api(
+                request, openai_messages, openai_tools, extra_headers=extra_headers
+            ):
                 yield event
             return
 
@@ -960,7 +1027,9 @@ class OpenAICompatibleClient:
         usage_data: dict[str, int] = {}
 
         try:
-            stream = await self._client.chat.completions.create(**params)
+            stream = await self._client.chat.completions.create(
+                **params, extra_headers=extra_headers
+            )
         except Exception as exc:
             # 检查是否为 effort 不支持错误
             if self._is_effort_unsupported_error(exc) and request.effort is not None:
@@ -968,6 +1037,20 @@ class OpenAICompatibleClient:
                 raise RequestFailure(
                     f"当前模型不支持推理强度 '{request.effort.value}'，请尝试使用其他推理强度级别（如 low/medium/high）"
                 ) from exc
+            # 模型不支持 chat/completions（仅开放 Responses API，如 Copilot
+            # 新版模型）：自动回退 Responses 路径（含 auto 路由选中的模型）
+            if self._is_api_unsupported_for_model_error(exc):
+                self._responses_only().add(request.model)
+                log.info(
+                    "Model %s is not accessible via chat/completions; "
+                    "falling back to Responses API.",
+                    request.model,
+                )
+                async for event in self._stream_via_responses_api(
+                    request, openai_messages, openai_tools, extra_headers=extra_headers
+                ):
+                    yield event
+                return
             raise
         async for chunk in stream:
             if not chunk.choices:
@@ -1104,7 +1187,11 @@ class OpenAICompatibleClient:
     def _should_use_responses_api(self, model: str) -> bool:
         """判断是否应使用 Responses API 而非 chat/completions
 
-        Codex 认证使用专用 CodexApiClient，此处仅按模型名判断。
+        按模型名前馈（仅供应商开关启用时，如 Copilot）：gpt 系列（含
+        gpt-*-codex 命名）直接走 Responses，避免"先试 chat 再回退"的
+        固定延迟。codex 认证本身由专用 CodexApiClient 承担，本客户端
+        不再按 codex 名字特判——普通 OpenAI 兼容端点按名字无可靠依据
+        区分端点能力，交给失败回退兜底。
 
         Args:
             model: 模型名称
@@ -1112,7 +1199,10 @@ class OpenAICompatibleClient:
         Returns:
             bool: 是否使用 Responses API
         """
-        return "codex" in model.lower()
+        if not getattr(self, "_gpt_models_use_responses", False):
+            return False
+        model_lower = model.lower()
+        return "gpt" in model_lower or "codex" in model_lower
 
     @staticmethod
     def _detect_thinking_config(model: str) -> dict[str, Any] | None:
@@ -1194,6 +1284,20 @@ class OpenAICompatibleClient:
         # 400/404/422 错误且包含图片/内容相关关键词
         return status in {400, 404, 422} and any(
             kw in error_msg for kw in ("image", "media", "content", "param", "unsupported")
+        )
+
+    @staticmethod
+    def _is_api_unsupported_for_model_error(exc: Exception) -> bool:
+        """检测是否为"模型不支持 chat/completions 端点"错误
+
+        部分新模型（如 Copilot 新版模型）仅在 Responses API 开放；以
+        chat/completions 调用时返回 400 与错误码 ``unsupported_api_for_model``
+        （文案 "model ... is not accessible via the /chat/completions endpoint"）。
+        """
+        error_msg = str(exc).lower()
+        return (
+            "unsupported_api_for_model" in error_msg
+            or "not accessible via the /chat/completions" in error_msg
         )
 
     @staticmethod
@@ -1300,6 +1404,8 @@ class OpenAICompatibleClient:
         request: ApiMessageRequest,
         openai_messages: list[dict[str, Any]],
         openai_tools: list[dict[str, Any]] | None,
+        *,
+        extra_headers: dict[str, str] | None = None,
     ) -> AsyncIterator[ApiStreamEvent]:
         """通过 OpenAI Responses API 流式生成（chat/completions 不可用时的回退方案）"""
         from openai.types.responses import (
@@ -1332,7 +1438,7 @@ class OpenAICompatibleClient:
         collected_tool_calls: dict[int, dict[str, Any]] = {}
         usage_data: dict[str, int] = {}
 
-        async with self._client.responses.stream(**params) as stream:
+        async with self._client.responses.stream(**params, extra_headers=extra_headers) as stream:
             async for event in stream:
                 if isinstance(event, ResponseTextDeltaEvent):
                     collected_content += event.delta

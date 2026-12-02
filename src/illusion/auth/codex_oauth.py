@@ -54,6 +54,7 @@ import json
 import logging
 import platform
 import secrets
+import ssl
 import threading
 import time
 import urllib.error
@@ -105,6 +106,24 @@ _OAUTH_SCOPE = "openid profile email offline_access"
 _STATE_LOCK = threading.RLock()
 
 
+# 模块级 SSL 上下文缓存：优先系统证书库（兼容代理/工具注入的中间人证书），
+# 证书加载只做一次
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """返回（并缓存）复用同一套证书兼容逻辑的 SSL 上下文"""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        try:
+            from illusion.utils.http import create_trusted_ssl_context
+
+            _SSL_CONTEXT = create_trusted_ssl_context()
+        except (ImportError, OSError):
+            _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
 def _request_json(
     url: str,
     *,
@@ -113,8 +132,13 @@ def _request_json(
     json_data: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: int = 30,
+    retries: int = 2,
 ) -> dict[str, Any]:
     """发送 HTTP 请求并返回 JSON 响应
+
+    瞬态 TLS/网络错误（如 ``SSL: UNEXPECTED_EOF_WHILE_READING``、连接重置）
+    常见于网络抖动与代理/工具拦截，自动重试（0.5s/1s 退避）即可恢复；
+    HTTP 状态错误（4xx/5xx）不重试，交由调用方按状态码分流。
 
     Args:
         url: 请求 URL
@@ -123,6 +147,7 @@ def _request_json(
         json_data: JSON 数据
         headers: 请求头
         timeout: 超时时间（秒）
+        retries: 瞬态错误重试次数
 
     Returns:
         dict[str, Any]: JSON 响应
@@ -142,10 +167,26 @@ def _request_json(
         body = urllib.parse.urlencode(data).encode("utf-8")
         req_headers["Content-Type"] = "application/x-www-form-urlencoded"
 
-    request = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        result: dict[str, Any] = json.loads(response.read().decode("utf-8"))
-        return result
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            request = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+            with urllib.request.urlopen(
+                request, timeout=timeout, context=_ssl_context()
+            ) as response:
+                result: dict[str, Any] = json.loads(response.read().decode("utf-8"))
+                return result
+        except urllib.error.HTTPError:
+            # 状态码错误不重试（HTTPError 是 URLError 子类，须先捕获）
+            raise
+        except OSError as exc:
+            # URLError / SSLError / TimeoutError 均属 OSError：按瞬态错误退避重试
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise
+    raise last_exc or RuntimeError("请求失败")
 
 
 def _generate_pkce() -> tuple[str, str]:
@@ -724,7 +765,19 @@ class CodexOAuth:
                 # 服务端瞬时故障：按继续等待处理（前端有轮询次数上限兜底）
                 log.warning("轮询请求服务端错误: %s", exc)
                 return {"status": "pending"}
-            return {"status": "failed", "error": f"授权查询失败: {exc}"}
+            # 4xx 文本错误（含 400）：读取响应体辅助诊断；个别网关以
+            # 400 + pending 语义表示"授权尚未完成"，按继续等待处理
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")[:300]
+            except OSError:
+                pass
+            if "authorization_pending" in body or '"pending"' in body:
+                return {"status": "pending"}
+            detail = f"HTTP {exc.code}"
+            if body:
+                detail += f": {body}"
+            return {"status": "failed", "error": f"授权查询失败（{detail}）"}
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("轮询请求失败: %s", exc)
             return {"status": "pending"}

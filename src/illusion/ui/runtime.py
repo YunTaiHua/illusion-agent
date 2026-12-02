@@ -579,25 +579,24 @@ async def build_runtime(
         if api_client:
             resolved_api_client = api_client
         elif settings.api_format == "copilot":
-            from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth, copilot_extra_headers
+            from illusion.api.copilot_client import CopilotApiClient
+            from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth
             _copilot = CopilotAuth()
-            _copilot_token = _copilot.get_valid_token()
             # 企业部署（copilot-api.{domain}）与权威 endpoints.api 由认证数据推导；
             # 用户显式改过的 base_url（≠ 默认值）仍优先，保持自定义端点能力
-            _copilot_base = (
-                _copilot.get_api_base_url()
-                if (settings.base_url or "") in ("", COPILOT_API_BASE)
-                else settings.base_url
-            )
-            resolved_api_client = OpenAICompatibleClient(  # type: ignore[assignment]
-                api_key=_copilot_token,
+            _copilot_base = _copilot.get_api_base_url()
+            if settings.base_url and settings.base_url != COPILOT_API_BASE:
+                _copilot_base = settings.base_url
+            # 按模型能力分流三协议端点（Claude → Messages，gpt-5+ → Responses，
+            # 其余 → chat）；auto 模型在客户端内先路由再分流
+            resolved_api_client = CopilotApiClient(
+                auth=_copilot,
                 base_url=_copilot_base,
-                extra_headers=copilot_extra_headers(),
             )
         elif settings.api_format == "codex":
             from illusion.api.codex_client import CodexApiClient
             from illusion.auth.codex_oauth import CodexOAuth
-            resolved_api_client = CodexApiClient(  # type: ignore[assignment]
+            resolved_api_client = CodexApiClient(
                 auth_token_resolver=CodexOAuth().get_valid_token,
                 base_url=settings.base_url,
             )
@@ -605,20 +604,20 @@ async def build_runtime(
             from illusion.api.responses_client import ResponsesApiClient
 
             auth = settings.resolve_auth()
-            resolved_api_client = ResponsesApiClient(  # type: ignore[assignment]
+            resolved_api_client = ResponsesApiClient(
                 api_key=auth.value if auth.auth_kind == "api_key" else None,
                 base_url=settings.base_url,
                 auth_token=auth.value if auth.auth_kind == "auth_token" else None,
             )
         elif settings.api_format == "anthropic":
             auth = settings.resolve_auth()
-            resolved_api_client = AnthropicApiClient(  # type: ignore[assignment]
+            resolved_api_client = AnthropicApiClient(
                 api_key=auth.value if auth.auth_kind == "api_key" else None,
                 base_url=settings.base_url,
                 auth_token=auth.value if auth.auth_kind == "auth_token" else None,
             )
         else:  # "openai" 及其他 OpenAI 兼容格式
-            resolved_api_client = OpenAICompatibleClient(  # type: ignore[assignment]
+            resolved_api_client = OpenAICompatibleClient(
                 api_key=settings.resolve_api_key(),
                 base_url=settings.base_url,
             )
@@ -639,7 +638,7 @@ async def build_runtime(
             # api_key 用非空占位值而非空串：openai>=3 的 AsyncOpenAI 在构造时
             # 即校验 api_key 存在性，空串会抛 Missing credentials——Web 首次
             # 登录（未配置认证走降级路径）会在此崩溃，界面卡在连接遮罩层。
-            resolved_api_client = OpenAICompatibleClient(  # type: ignore[assignment]
+            resolved_api_client = OpenAICompatibleClient(
                 api_key="sk-degraded-placeholder",
                 base_url=settings.base_url,
             )
@@ -1099,28 +1098,28 @@ def _rebuild_api_client(bundle: RuntimeBundle, settings: Settings) -> None:
         bundle: 运行时数据 bundle
         settings: 当前设置
     """
+    new_client: SupportsStreamingMessages
     try:
         _api_format = settings.api_format
         if _api_format == "copilot":
-            from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth, copilot_extra_headers
+            from illusion.api.copilot_client import CopilotApiClient
+            from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth
             _copilot = CopilotAuth()
-            _copilot_token = _copilot.get_valid_token()
             # 企业部署（copilot-api.{domain}）与权威 endpoints.api 由认证数据推导；
             # 用户显式改过的 base_url（≠ 默认值）仍优先，保持自定义端点能力
-            _copilot_base = (
-                _copilot.get_api_base_url()
-                if (settings.base_url or "") in ("", COPILOT_API_BASE)
-                else settings.base_url
-            )
-            new_client = OpenAICompatibleClient(
-                api_key=_copilot_token,
+            _copilot_base = _copilot.get_api_base_url()
+            if settings.base_url and settings.base_url != COPILOT_API_BASE:
+                _copilot_base = settings.base_url
+            # 按模型能力分流三协议端点（Claude → Messages，gpt-5+ → Responses，
+            # 其余 → chat）；auto 模型在客户端内先路由再分流
+            new_client = CopilotApiClient(
+                auth=_copilot,
                 base_url=_copilot_base,
-                extra_headers=copilot_extra_headers(),
             )
         elif _api_format == "codex":
             from illusion.api.codex_client import CodexApiClient
             from illusion.auth.codex_oauth import CodexOAuth
-            new_client = CodexApiClient(  # type: ignore[assignment]
+            new_client = CodexApiClient(
                 auth_token_resolver=CodexOAuth().get_valid_token,
                 base_url=settings.base_url,
             )
@@ -1128,14 +1127,14 @@ def _rebuild_api_client(bundle: RuntimeBundle, settings: Settings) -> None:
             from illusion.api.responses_client import ResponsesApiClient
 
             auth = settings.resolve_auth()
-            new_client = ResponsesApiClient(  # type: ignore[assignment]
+            new_client = ResponsesApiClient(
                 api_key=auth.value if auth.auth_kind == "api_key" else None,
                 base_url=settings.base_url,
                 auth_token=auth.value if auth.auth_kind == "auth_token" else None,
             )
         elif _api_format == "anthropic":
             auth = settings.resolve_auth()
-            new_client = AnthropicApiClient(  # type: ignore[assignment]
+            new_client = AnthropicApiClient(
                 api_key=auth.value if auth.auth_kind == "api_key" else None,
                 base_url=settings.base_url,
                 auth_token=auth.value if auth.auth_kind == "auth_token" else None,
@@ -1155,9 +1154,9 @@ def _rebuild_api_client(bundle: RuntimeBundle, settings: Settings) -> None:
             logging.getLogger(__name__).debug("设置 auth_status=missing 失败: %s", exc)
         return
 
-    bundle.api_client = new_client  # type: ignore[assignment]
-    bundle.engine.set_api_client(new_client)  # type: ignore[arg-type]
-    bundle.hook_executor._context.api_client = new_client  # type: ignore[assignment]
+    bundle.api_client = new_client
+    bundle.engine.set_api_client(new_client)
+    bundle.hook_executor._context.api_client = new_client
 
 
 def _update_session_meta(bundle: RuntimeBundle) -> None:

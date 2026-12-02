@@ -27,6 +27,7 @@ import httpx
 from illusion.api.client import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
+    ApiTextDeltaEvent,
     SupportsStreamingMessages,
 )
 from illusion.engine.messages import ConversationMessage
@@ -415,10 +416,10 @@ class HookExecutor:
 
         text_chunks: list[str] = []
         final_event: ApiMessageCompleteEvent | None = None
-        async for event_item in self._context.api_client.stream_message(request):  # type: ignore[attr-defined]
+        async for event_item in self._context.api_client.stream_message(request):
             if isinstance(event_item, ApiMessageCompleteEvent):
                 final_event = event_item
-            elif hasattr(event_item, "text"):
+            elif isinstance(event_item, ApiTextDeltaEvent):
                 text_chunks.append(event_item.text)
 
         text = "".join(text_chunks)

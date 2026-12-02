@@ -29,6 +29,16 @@ from illusion.auth.copilot import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_copilot_poll_state():
+    """隔离 copilot 模块级设备码轮询状态（_POLL_STATE 为进程级幂等缓存）"""
+    from illusion.auth import copilot as copilot_mod
+
+    copilot_mod._POLL_STATE.clear()
+    yield
+    copilot_mod._POLL_STATE.clear()
+
+
 class TestCodexPkce:
     """Codex PKCE 生成测试"""
 
@@ -429,3 +439,88 @@ class TestReadFilePayloadClassification:
         payload = _read_file_payload(pdf, "big.pdf")
         assert payload["error"] == "preview_too_large"
         assert "data_b64" not in payload
+
+
+class TestCodexPollOnceBadRequest:
+    """poll_once 对 400 响应的分流测试
+
+    回归背景：前端轮询曾漏传 user_code，OpenAI 端点返回 400 并直接
+    中断登录流程；现 400 响应体会被读取用于诊断，且带 pending 语义
+    的 400（个别网关）按继续等待处理。
+    """
+
+    def _make_auth(self, tmp_path) -> CodexOAuth:
+        auth = CodexOAuth()
+        auth._storage_path = tmp_path / "codex_oauth_auth.json"
+        auth._data = auth._load()
+        return auth
+
+    def _http_error(self, code: int, body: bytes) -> urllib.error.HTTPError:
+        import io
+
+        return urllib.error.HTTPError("url", code, "err", None, io.BytesIO(body))  # type: ignore[arg-type]
+
+    def test_400_with_pending_body_stays_pending(self, tmp_path):
+        """400 + pending 语义按继续等待处理"""
+        auth = self._make_auth(tmp_path)
+        exc = self._http_error(400, b'{"error": "authorization_pending"}')
+        with patch("illusion.auth.codex_oauth._request_json", side_effect=exc):
+            result = auth.poll_once("dev-1", "ABCD")
+        assert result["status"] == "pending"
+
+    def test_400_with_detail_reports_body(self, tmp_path):
+        """400 普通错误：失败信息携带响应体摘要，便于诊断"""
+        auth = self._make_auth(tmp_path)
+        exc = self._http_error(400, b'{"error": "invalid_user_code"}')
+        with patch("illusion.auth.codex_oauth._request_json", side_effect=exc):
+            result = auth.poll_once("dev-1", "ABCD")
+        assert result["status"] == "failed"
+        assert "400" in result["error"]
+        assert "invalid_user_code" in result["error"]
+
+
+class TestRequestJsonRetry:
+    """_request_json 瞬态网络错误重试测试"""
+
+    def test_ssl_eof_retried_and_recovers(self, monkeypatch):
+        """SSL EOF（URLError）自动重试后成功"""
+        import ssl
+        from unittest.mock import MagicMock
+
+        from illusion.auth.codex_oauth import _request_json
+
+        monkeypatch.setattr("time.sleep", lambda _s: None)
+        ok_response = MagicMock()
+        ok_response.read.return_value = b'{"ok": true}'
+        ok_response.__enter__ = lambda self: ok_response
+        ok_response.__exit__ = lambda self, *a: False
+
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=30, context=None):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise urllib.error.URLError(
+                    ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+                )
+            return ok_response
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        result = _request_json("https://example.invalid/api")
+        assert result == {"ok": True}
+        assert calls["n"] == 3
+
+    def test_http_error_not_retried(self, monkeypatch):
+        """HTTP 状态错误不重试，直接抛给调用方分流"""
+        from illusion.auth.codex_oauth import _request_json
+
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=30, context=None):
+            calls["n"] += 1
+            raise urllib.error.HTTPError("url", 400, "Bad Request", None, None)  # type: ignore[arg-type]
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        with pytest.raises(urllib.error.HTTPError):
+            _request_json("https://example.invalid/api")
+        assert calls["n"] == 1

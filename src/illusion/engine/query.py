@@ -829,7 +829,7 @@ async def run_query(
 
         try:
             # 流式请求模型响应
-            async for event in context.api_client.stream_message(  # type: ignore[attr-defined]
+            async for event in context.api_client.stream_message(
                 ApiMessageRequest(
                     model=context.model,
                     messages=[message.for_model() for message in messages],

@@ -46,23 +46,24 @@ def build_api_client_for_env(settings: Any, env_key: str) -> SupportsStreamingMe
     base_url = env.base_url
 
     if api_format == "copilot":
-        from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth, copilot_extra_headers
+        from illusion.api.copilot_client import CopilotApiClient
+        from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth
 
         _copilot = CopilotAuth()
-        _copilot_token = _copilot.get_valid_token()
         # 企业部署（copilot-api.{domain}）与权威 endpoints.api 由认证数据推导；
         # 用户显式改过的 base_url（≠ 默认值）仍优先，保持自定义端点能力
         _copilot_base = _copilot.get_api_base_url() if base_url in ("", COPILOT_API_BASE) else base_url
-        return OpenAICompatibleClient(  # type: ignore[return-value]
-            api_key=_copilot_token,
+        # 按模型能力分流三协议端点（Claude → Messages，gpt-5+ → Responses，
+        # 其余 → chat）；auto 模型在客户端内先路由再分流
+        return CopilotApiClient(
+            auth=_copilot,
             base_url=_copilot_base,
-            extra_headers=copilot_extra_headers(),
         )
     if api_format == "codex":
         from illusion.api.codex_client import CodexApiClient
         from illusion.auth.codex_oauth import CodexOAuth
 
-        return CodexApiClient(  # type: ignore[return-value]
+        return CodexApiClient(
             auth_token_resolver=CodexOAuth().get_valid_token,
             base_url=base_url,
         )
@@ -71,7 +72,7 @@ def build_api_client_for_env(settings: Any, env_key: str) -> SupportsStreamingMe
     # 对齐 runtime._rebuild_api_client：auth 解析放格式分支内。
     auth = settings.resolve_auth_for(env_key)
     if api_format == "anthropic":
-        return AnthropicApiClient(  # type: ignore[return-value]
+        return AnthropicApiClient(
             api_key=auth.value if auth.auth_kind == "api_key" else None,
             base_url=base_url,
             auth_token=auth.value if auth.auth_kind == "auth_token" else None,
@@ -80,13 +81,13 @@ def build_api_client_for_env(settings: Any, env_key: str) -> SupportsStreamingMe
     if api_format == "response":
         from illusion.api.responses_client import ResponsesApiClient
 
-        return ResponsesApiClient(  # type: ignore[return-value]
+        return ResponsesApiClient(
             api_key=auth.value if auth.auth_kind == "api_key" else None,
             base_url=base_url,
             auth_token=auth.value if auth.auth_kind == "auth_token" else None,
         )
     # "openai" 及其他 OpenAI 兼容格式
-    return OpenAICompatibleClient(  # type: ignore[return-value]
+    return OpenAICompatibleClient(
         api_key=auth.value,
         base_url=base_url,
     )
