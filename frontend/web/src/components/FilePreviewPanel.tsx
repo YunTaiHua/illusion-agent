@@ -21,6 +21,7 @@ import BrowserPreviewBody from './BrowserPreviewBody';
 import { normalizeBrowserInput } from '../lib/browserUrl';
 import type { BrowserFrameStore } from '../lib/browserFrameStore';
 import { CopyButton, FilePreviewBody, splitFilePath } from './FileViewerModal';
+import { FileViewModeToggle } from './FileRichPreview';
 import { CloseIcon, FileIcon, GlobeIcon, MinusIcon, PlusIcon, PopOutIcon, TrashIcon } from './icons';
 import type { BrowserState, PreviewTab } from '../types/protocol';
 
@@ -101,6 +102,10 @@ export default function FilePreviewPanel({
   // 文件专属头部（路径/复制/Diff 切换）不适用
   // 占位兜底：forceMount 门下 activePreviewTab 可能为 null（浏览器 open 但未激活）
   const activePreview = activeTab ?? tabs[0] ?? null;
+  // md/svg 渲染/源码双视图状态：切换 tab（文件）时重置回渲染视图。
+  // 必须位于提前 return 之前（hooks 顺序稳定）
+  const [richViewMode, setRichViewMode] = useState<'preview' | 'source'>('preview');
+  useEffect(() => { setRichViewMode('preview'); }, [activePreview?.key]);
   if (!activePreview) {
     return <aside className="panel-card panel-card-right-stack preview-card flex flex-col h-full shrink-0 overflow-hidden select-none" style={{ width: `${width}px` }} />;
   }
@@ -235,7 +240,8 @@ export default function FilePreviewPanel({
               {filename}
             </AutoScrollText>
           </div>
-          {/* 左侧文字按钮：内容 / Diff 视图切换 + 复制（字体样式统一） */}
+          {/* 左侧文字按钮：内容 / Diff 视图切换 + md/svg 渲染/源码切换 +
+              复制（字体样式统一） */}
           {showToggle && (
             <button
               onClick={() => (isDiff ? onOpenContent(activePreview.key) : onOpenDiff(activePreview.key))}
@@ -245,6 +251,7 @@ export default function FilePreviewPanel({
               {isDiff ? t(lang, 'content_view') : t(lang, 'diff_view')}
             </button>
           )}
+          <FileViewModeToggle lang={lang} payload={payload ?? { path: activePreview.path }} mode={richViewMode} onChange={setRichViewMode} />
           <CopyButton lang={lang} payload={payload ?? { path: activePreview.path }} />
           {/* 右侧图标按钮：弹窗查看 + 收起（隐藏卡片但保留所有 tab 与浏览器，
               不卸载 guest） */}
@@ -299,7 +306,7 @@ export default function FilePreviewPanel({
         )}
         {!isBrowserTab && (
           <div className="absolute inset-0 overflow-hidden select-text">
-            <FilePreviewBody lang={lang} payload={payload ?? { path: activePreview.path }} loading={activePreview.loading} />
+            <FilePreviewBody lang={lang} payload={payload ?? { path: activePreview.path }} loading={activePreview.loading} viewMode={richViewMode} />
           </div>
         )}
       </div>

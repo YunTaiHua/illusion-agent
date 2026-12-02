@@ -439,10 +439,10 @@ class TestReadFilePayload:
     def test_truncation_by_lines(self, tmp_path: Path):
         """超过行数上限截断并标记"""
         target = tmp_path / "big.txt"
-        target.write_text("\n".join(str(i) for i in range(5000)), encoding="utf-8")
+        target.write_text("\n".join(str(i) for i in range(9000)), encoding="utf-8")
         payload = _read_file_payload(target, "big.txt")
         assert payload["truncated"] is True
-        assert payload["content"].count("\n") == 3999
+        assert payload["content"].count("\n") == 7999
 
     def test_missing_file_error(self, tmp_path: Path):
         """文件消失时返回 error 载荷而非抛异常"""

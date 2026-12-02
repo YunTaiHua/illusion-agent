@@ -16,6 +16,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import hljs from 'highlight.js/lib/common';
 import { t, type UiLanguage } from '../i18n';
 import { FileIcon as FileGlyphIcon } from './icons';
+import { FileViewModeToggle, RichFileView, resolveRichKind } from './FileRichPreview';
 import type { FileContentPayload } from '../types/protocol';
 
 /** 本地化会话文件预览错误码：后端下发错误码（如 session_not_found），
@@ -79,6 +80,10 @@ export default function FileViewerModal({ lang, payload, loading, onClose, rootD
     return () => window.removeEventListener('keydown', onKey);
   }, [payload, onClose]);
 
+  // md/svg 渲染/源码双视图状态：切换文件时重置回渲染视图
+  const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview');
+  useEffect(() => { setViewMode('preview'); }, [payload?.path]);
+
   if (!payload) return null;
 
   const [dir, filename] = splitFilePath(payload.path);
@@ -107,6 +112,8 @@ export default function FileViewerModal({ lang, payload, loading, onClose, rootD
             </div>
             {showMetaLine && <PreviewMetaLine lang={lang} payload={payload} />}
           </div>
+          {/* 视图切换/复制按钮区（md/svg 的「渲染/源码」与复制同风格同排） */}
+          <FileViewModeToggle lang={lang} payload={payload} mode={viewMode} onChange={setViewMode} />
           <CopyButton lang={lang} payload={payload} />
           <button
             onClick={onClose}
@@ -122,7 +129,7 @@ export default function FileViewerModal({ lang, payload, loading, onClose, rootD
 
         {/* 主体：共享渲染体（滚动条贴住弹窗边缘，不再留间隙；允许自由选中文本） */}
         <div className="flex-1 min-h-0 overflow-hidden select-text">
-          <FilePreviewBody lang={lang} payload={payload} loading={loading} />
+          <FilePreviewBody lang={lang} payload={payload} loading={loading} viewMode={viewMode} />
         </div>
       </div>
     </div>
@@ -133,19 +140,25 @@ export default function FileViewerModal({ lang, payload, loading, onClose, rootD
  * 文件预览共享渲染体
  *
  * 按载荷状态渲染：读取中 / 错误 / 二进制提示 / diff 着色视图 /
- * 行号 + 语法高亮代码。弹窗与右栏停靠列共用，填充父容器
- * （父级需提供确定高度并自带滚动条间隙内边距）。
+ * 行号 + 语法高亮代码；markdown/svg 支持「渲染/源码」双视图（源码
+ * 即下方 CodeView，与普通代码文件同一套行号/滚动/高亮），富文本
+ * 二进制（图片/音视频/pdf/docx/pptx）按 base64 载荷路由到富文本渲染。
+ * 弹窗与右栏停靠列共用，填充父容器（父级需提供确定高度并自带
+ * 滚动条间隙内边距）。
  */
-export function FilePreviewBody({ lang, payload, loading }: {
+export function FilePreviewBody({ lang, payload, loading, viewMode = 'preview' }: {
   /** 当前 UI 语言 */
   lang: UiLanguage;
   /** 预览载荷 */
   payload: FileContentPayload;
   /** 内容读取中 */
   loading: boolean;
+  /** md/svg 双视图当前模式（默认渲染视图；由宿主头部按钮区切换） */
+  viewMode?: 'preview' | 'source';
 }) {
   const content = payload.content ?? '';
   const isDiff = payload.kind === 'diff';
+  const richKind = resolveRichKind(payload);
 
   if (loading && !payload.error && payload.binary === undefined) {
     return <div className="h-full flex items-center justify-center text-sm text-content-secondary">{t(lang, 'loading')}</div>;
@@ -162,14 +175,31 @@ export function FilePreviewBody({ lang, payload, loading }: {
         />
       );
     }
-    return <div className="h-full flex items-center justify-center text-sm text-danger px-6 text-center">{locPreviewError(lang, payload.error)}</div>;
+    // preview_too_large：富文本二进制超过预览上限——载荷仍带 kind，
+    // 交给富文本视图展示"文件过大 + 大小"卡片，其余错误文案直接展示
+    if (payload.error !== 'preview_too_large') {
+      return <div className="h-full flex items-center justify-center text-sm text-danger px-6 text-center">{locPreviewError(lang, payload.error)}</div>;
+    }
   }
-  if (payload.binary) {
+  // 不可渲染二进制（无 data_b64 载荷）：维持"二进制文件"提示；
+  // 可渲染类型（richKind 非空）继续走富文本视图展示"过大"卡片
+  if (payload.binary && !payload.data_b64 && !richKind) {
     return <div className="h-full flex items-center justify-center text-sm text-content-secondary">{t(lang, 'binary_file')}</div>;
   }
 
   if (isDiff) {
     return <DiffView content={content} emptyHint={t(lang, 'git_no_changes')} truncated={payload.truncated === true} truncatedLabel={t(lang, 'truncated_label')} />;
+  }
+
+  // md/svg 源码模式：直接复用代码视图（行号 + 横向滚动 + 语法高亮）
+  if ((richKind === 'markdown' || richKind === 'svg') && viewMode === 'source' && payload.content) {
+    return <CodeView content={payload.content} path={payload.path} truncated={payload.truncated === true} truncatedLabel={t(lang, 'truncated_label')} />;
+  }
+
+  // 富文本渲染路由（按 resolveRichKind 判定；JSX 元素恒非 null，
+  // 不可用元素本身做判据）；非富文本回落代码高亮视图
+  if (richKind) {
+    return <RichFileView lang={lang} payload={payload} />;
   }
 
   return <CodeView content={content} path={payload.path} truncated={payload.truncated === true} truncatedLabel={t(lang, 'truncated_label')} />;

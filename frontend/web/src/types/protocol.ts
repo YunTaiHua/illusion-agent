@@ -461,11 +461,15 @@ export interface GitStatusSnapshot {
 export interface FileContentPayload {
   /** 工作区内相对路径，或任意绝对路径（预览列按路径打开外部文件） */
   path: string;
-  /** 视图类型：'content' 文件当前内容（默认）| 'diff' 相对 HEAD 的变更 */
-  kind?: 'content' | 'diff';
-  /** 文件内容（二进制为空串；diff 视图为 unified diff 文本） */
+  /**
+   * 视图/文件类型：'content' 文件当前内容（默认）| 'diff' 相对 HEAD 的变更 |
+   * 'markdown' markdown 文档（渲染/源码双视图）| 'svg' 矢量图（双视图）|
+   * 'image'/'video'/'audio'/'pdf'/'docx'/'pptx' 富文本二进制（data_b64 载荷）
+   */
+  kind?: 'content' | 'diff' | 'markdown' | 'svg' | 'image' | 'video' | 'audio' | 'pdf' | 'docx' | 'pptx';
+  /** 文件内容（文本类；二进制为空串；diff 视图为 unified diff 文本） */
   content?: string;
-  /** 是否为二进制文件 */
+  /** 是否为二进制文件（可渲染二进制同时携带 data_b64） */
   binary?: boolean;
   /** 文件字节大小 */
   size?: number;
@@ -473,6 +477,10 @@ export interface FileContentPayload {
   truncated?: boolean;
   /** 读取失败信息 */
   error?: string;
+  /** 二进制数据 base64（image/video/audio/pdf/docx/pptx 渲染载荷） */
+  data_b64?: string;
+  /** MIME 类型（与 data_b64 配套） */
+  mime?: string;
 }
 
 /**

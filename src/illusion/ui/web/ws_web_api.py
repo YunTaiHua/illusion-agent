@@ -23,6 +23,7 @@ Web 专属请求分发层模块
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import subprocess
@@ -2978,11 +2979,62 @@ def _collect_hook_catalog(
 
 # 单层目录条目上限（超出截断，前端显示省略行）
 _TREE_MAX_ENTRIES = 500
-# 文件预览限制
-_PREVIEW_MAX_BYTES = 512 * 1024
-_PREVIEW_MAX_LINES = 4000
+# 文件预览限制：文本 2MB / 8000 行（超限截断并标记，前端展示截断提示）
+_PREVIEW_MAX_BYTES = 2 * 1024 * 1024
+_PREVIEW_MAX_LINES = 8000
+# 富文本二进制预览上限（图片/音视频/pdf/docx/pptx 的 base64 载荷字节数上限；
+# 64MB——base64 后约 85MB，WS JSON 单帧可承载，前端解码耗时约 1~2 秒）
+_BINARY_PREVIEW_MAX_BYTES = 64 * 1024 * 1024
 # git 子进程超时（秒）
 _GIT_TIMEOUT = 5.0
+
+# 可渲染二进制类型的扩展名分类（kind 决定前端渲染器路由）
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".apng"}
+_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
+_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac", ".weba"}
+_PDF_EXTS = {".pdf"}
+_DOCX_EXTS = {".docx"}
+_PPTX_EXTS = {".pptx"}
+
+# 图片扩展名 → MIME（其他二进制类型 mime 固定）
+_IMAGE_MIME = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".ico": "image/x-icon", ".avif": "image/avif", ".apng": "image/apng",
+}
+_VIDEO_MIME = {
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+    ".m4v": "video/x-m4v", ".mkv": "video/x-matroska", ".ogv": "video/ogg",
+}
+_AUDIO_MIME = {
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg", ".opus": "audio/opus", ".flac": "audio/flac",
+    ".aac": "audio/aac", ".weba": "audio/webm",
+}
+
+
+def _classify_preview_kind(ext: str) -> tuple[str, str] | None:
+    """按扩展名分类可渲染二进制预览类型
+
+    Args:
+        ext: 小写扩展名（含点）
+
+    Returns:
+        tuple[str, str] | None: (kind, mime)；不可渲染返回 None
+    """
+    if ext in _IMAGE_EXTS:
+        return "image", _IMAGE_MIME.get(ext, "application/octet-stream")
+    if ext in _VIDEO_EXTS:
+        return "video", _VIDEO_MIME.get(ext, "video/mp4")
+    if ext in _AUDIO_EXTS:
+        return "audio", _AUDIO_MIME.get(ext, "audio/mpeg")
+    if ext in _PDF_EXTS:
+        return "pdf", "application/pdf"
+    if ext in _DOCX_EXTS:
+        return "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if ext in _PPTX_EXTS:
+        return "pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    return None
 
 
 def _resolve_within_root(root: str, rel: str) -> Path | None:
@@ -3455,21 +3507,51 @@ def _git_file_diff(cwd: str, rel: str) -> dict[str, Any]:
 
 
 def _read_file_payload(target: Path, rel: str) -> dict[str, Any]:
-    """读取文本文件生成预览载荷（二进制嗅探 + 大小/行数截断）。
+    """读取文件生成预览载荷（类型分类 + 二进制嗅探 + 大小/行数截断）。
+
+    三类载荷：
+    - 可渲染二进制（图片/音视频/pdf/docx/pptx）：{path, kind, binary, size,
+      truncated, data_b64, mime}——前端按 kind 路由到对应富文本渲染器；
+      超出 _BINARY_PREVIEW_MAX_BYTES 时不读内容，仅返回 kind + size（前端
+      提示"文件过大"）
+    - 文本：{path, binary: False, size, truncated, content}（超 512KB /
+      4000 行截断）；markdown/svg 额外携带 kind 供前端做渲染/源码双视图
+    - 不可渲染二进制：{path, binary: True, size, content: ""}（前端仅提示）
 
     Args:
         target: 文件绝对路径（已经过工作区边界校验）
         rel: 工作区内相对路径（回显给前端）
 
     Returns:
-        dict[str, Any]: {path, binary, size, truncated, content} 或 {path, error}
+        dict[str, Any]: 见上述三类载荷说明，读取失败返回 {path, error}
     """
+    ext = target.suffix.lower()
+    # 扩展名分类优先于 NUL 嗅探：PDF/OOXML 等格式的头部可能是纯 ASCII
+    # （如最小 PDF 无 NUL 字节），按扩展名即可确定渲染类型，直接走
+    # base64 载荷路径；未分类类型再靠 NUL 嗅探判二进制
+    classified = _classify_preview_kind(ext)
     try:
         size = target.stat().st_size
         with open(target, "rb") as fh:
-            if b"\0" in fh.read(8192):
+            if classified is None and b"\0" in fh.read(8192):
+                # 不可渲染二进制：仅提示
                 return {"path": rel, "binary": True, "size": size, "truncated": False, "content": ""}
             fh.seek(0)
+            if classified is not None:
+                kind, mime = classified
+                if size > _BINARY_PREVIEW_MAX_BYTES:
+                    return {
+                        "path": rel, "kind": kind, "binary": True, "size": size,
+                        "truncated": False, "content": "",
+                        "error": "preview_too_large",
+                    }
+                data = fh.read()
+                return {
+                    "path": rel, "kind": kind, "binary": True, "size": size,
+                    "truncated": False, "content": "",
+                    "data_b64": base64.b64encode(data).decode("ascii"),
+                    "mime": mime,
+                }
             data = fh.read(_PREVIEW_MAX_BYTES + 1)
     except OSError as exc:
         return {"path": rel, "error": str(exc)}
@@ -3481,13 +3563,19 @@ def _read_file_payload(target: Path, rel: str) -> dict[str, Any]:
     if len(lines) > _PREVIEW_MAX_LINES:
         lines = lines[:_PREVIEW_MAX_LINES]
         truncated = True
-    return {
+    payload: dict[str, Any] = {
         "path": rel,
         "binary": False,
         "size": size,
         "truncated": truncated,
         "content": "\n".join(lines),
     }
+    # markdown / svg 支持渲染/源码双视图：标记 kind 供前端切换默认视图
+    if ext in (".md", ".mdx"):
+        payload["kind"] = "markdown"
+    elif ext == ".svg":
+        payload["kind"] = "svg"
+    return payload
 
 
 async def _run_command_via_registry(line: str, bundle: RuntimeBundle) -> CommandResult | None:

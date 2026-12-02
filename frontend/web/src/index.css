@@ -1261,3 +1261,53 @@ pre code.hljs,
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* ========== 文件预览富文本渲染（FileRichPreview） ========== */
+
+/* 画布类视图（pptx/video/docx）统一背板：随主题明暗切换。
+   浅色为与原生 PDF 查看器背板协调的浅灰；深色为近黑深灰 */
+:root {
+  --rich-canvas-bg: #e8e9ec;
+}
+:root.dark {
+  --rich-canvas-bg: #191a1d;
+}
+.rich-canvas {
+  background: var(--rich-canvas-bg);
+}
+
+/* 图片预览透明底棋盘格：灰白格提示透明区域 */
+.image-checkerboard {
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--text-primary) 6%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--text-primary) 6%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--text-primary) 6%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--text-primary) 6%, transparent) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+/* docx 渲染宿主：docx-preview 生成 .docx-wrapper 文档页（白底圆角卡片），
+   深色模式下翻转页面底色与文字色保持可读。
+   覆盖库默认的 flex 居中（align-items:center）：页面宽超过预览列时居中
+   会让内容两侧同时溢出且左侧永远滚动不到（左版被截断）；改为块级布局
+   + fit-content：容器够宽时文档页居中，不够宽时左对齐、右侧完整可滚 */
+.docx-preview-host .docx-wrapper {
+  background: transparent;
+  padding: 0;
+  display: block;
+  width: fit-content;
+  margin: 0 auto;
+}
+.docx-preview-host .docx-wrapper > section.docx {
+  box-shadow: 0 1px 8px rgb(0 0 0 / 0.12);
+  margin-bottom: 16px;
+  border-radius: 8px;
+}
+:root.dark .docx-preview-host .docx-wrapper > section.docx {
+  background: var(--bg-card, #1e1f22);
+  color: var(--text-primary, #e2e4e9);
+}
+:root.dark .docx-preview-host .docx-wrapper > section.docx p {
+  color: var(--text-primary, #e2e4e9);
+}

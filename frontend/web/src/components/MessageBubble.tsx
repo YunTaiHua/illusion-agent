@@ -51,8 +51,10 @@ import {
  * - 过滤 script/style/iframe 及全部 on* 事件属性（如 <img onerror=...>）
  * - 额外允许 className（rehype-highlight 注入的语言类与 hljs 高亮 span 需要）
  * - img src 额外允许 data: 协议（兼容 base64 内联图片）
+ *
+ * 导出供文件预览的 markdown 渲染（FileRichPreview）复用同一消毒策略。
  */
-const sanitizeSchema: SanitizeOptions = {
+export const sanitizeSchema: SanitizeOptions = {
   ...defaultSchema,
   attributes: {
     ...defaultSchema.attributes,
@@ -64,8 +66,9 @@ const sanitizeSchema: SanitizeOptions = {
   },
 };
 
-/** 所有 markdown 渲染共用的 rehype 插件链：代码高亮 → 原始 HTML → 消毒 */
-const rehypePlugins: PluggableList = [
+/** 所有 markdown 渲染共用的 rehype 插件链：代码高亮 → 原始 HTML → 消毒
+ *  （导出供文件预览 markdown 渲染复用，见 FileRichPreview） */
+export const rehypePlugins: PluggableList = [
   rehypeHighlight,
   rehypeRaw,
   [rehypeSanitize, sanitizeSchema],
