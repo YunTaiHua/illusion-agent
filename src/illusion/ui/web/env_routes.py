@@ -447,18 +447,18 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         if provider == "copilot":
             from illusion.auth.copilot import CopilotAuth
 
-            auth = CopilotAuth()
-            return await asyncio.to_thread(auth.start_device_flow, body.enterprise_url)
+            copilot = CopilotAuth()
+            return await asyncio.to_thread(copilot.start_device_flow, body.enterprise_url)
         elif provider == "codex":
             from illusion.auth.codex_oauth import CodexOAuth
 
-            auth = CodexOAuth()  # type: ignore[assignment]
+            codex = CodexOAuth()
             if body.method == "browser":
                 try:
-                    return await asyncio.to_thread(auth.start_browser_flow)
+                    return await asyncio.to_thread(codex.start_browser_flow)
                 except RuntimeError as e:
                     return {"method": "browser", "status": "failed", "error": str(e)}
-            return await asyncio.to_thread(auth.start_device_flow)
+            return await asyncio.to_thread(codex.start_device_flow)
         else:
             raise HTTPException(
                 status_code=400, detail=_t("unknown_oauth_provider", provider=provider)
@@ -486,17 +486,17 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         elif provider == "codex":
             from illusion.auth.codex_oauth import CodexOAuth
 
-            auth = CodexOAuth()  # type: ignore[assignment]
+            codex = CodexOAuth()
             if req.state:
-                result = await asyncio.to_thread(auth.check_browser_flow, req.state)
+                result = await asyncio.to_thread(codex.check_browser_flow, req.state)
             elif req.device_code:
                 result = await asyncio.to_thread(
-                    auth.poll_once, req.device_code, req.user_code or ""
+                    codex.poll_once, req.device_code, req.user_code or ""
                 )
             else:
                 raise HTTPException(status_code=422, detail="state or device_code is required")
             if result.get("status") == "success":
-                result["username"] = auth.get_status().get("username")
+                result["username"] = codex.get_status().get("username")
             return result
         else:
             raise HTTPException(
@@ -518,8 +518,8 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         elif provider == "codex":
             from illusion.auth.codex_oauth import CodexOAuth
 
-            auth = CodexOAuth()  # type: ignore[assignment]
-            result = await asyncio.to_thread(auth.poll_once, req.device_code)
+            codex = CodexOAuth()
+            result = await asyncio.to_thread(codex.poll_once, req.device_code)
         else:
             raise HTTPException(
                 status_code=400, detail=_t("unknown_oauth_provider", provider=provider)
@@ -691,6 +691,7 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
             SandboxManager().update_config(load_settings())
         except (OSError, ValueError, RuntimeError) as exc:
             import logging
+
             logging.getLogger(__name__).warning("sandbox 配置热重载失败: %s", exc)
         return {"success": True, "sandbox": _sandbox_settings_payload(new_sandbox)}
 

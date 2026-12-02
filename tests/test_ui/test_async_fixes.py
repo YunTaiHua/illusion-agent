@@ -242,9 +242,9 @@ def test_env_routes_oauth_start_uses_to_thread():
     assert "asyncio.to_thread" in src, (
         "env_routes 必须用 asyncio.to_thread 包装同步 OAuth 调用"
     )
-    assert "auth.start_device_flow" in src, "oauth_start 应调用 start_device_flow"
-    assert "auth.poll_once" in src, "oauth_status 应调用非阻塞 poll_once"
-    assert "auth.poll_for_token" not in src, "oauth_status 不得调用阻塞式 poll_for_token"
+    assert ".start_device_flow" in src, "oauth_start 应调用 start_device_flow"
+    assert ".poll_once" in src, "oauth_status 应调用非阻塞 poll_once"
+    assert ".poll_for_token" not in src, "oauth_status 不得调用阻塞式 poll_for_token"
 
 
 def test_env_routes_does_not_use_requests():

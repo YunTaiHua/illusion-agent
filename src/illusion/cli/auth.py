@@ -333,6 +333,7 @@ def _codex_login(manager: Any) -> None:
     raw = input(f"{_t('enter_number')} (1): ").strip() or "1"
     use_browser = raw != "2"
 
+    flow: dict[str, Any] | None = None
     if use_browser:
         # 2a. 浏览器登录：启动本地回调服务器并打开授权页
         try:
@@ -341,8 +342,7 @@ def _codex_login(manager: Any) -> None:
             print(_t("codex_browser_fallback", reason=exc), file=sys.stderr)
             use_browser = False
 
-    if use_browser:
-        assert "flow" in locals()
+    if use_browser and flow is not None:
         print(_t("codex_browser_opening"))
         try:
             webbrowser.open(flow["authorize_url"])
