@@ -591,8 +591,14 @@ export default function App() {
    * @param side - 要调整的面板（'right' 右栏 / 'preview' 预览列）
    * @param e - 鼠标事件
    */
-  const handleResizeStart = useCallback((side: 'right' | 'preview', e: React.MouseEvent) => {
+  const handleResizeStart = useCallback((side: 'right' | 'preview', e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    // Pointer Capture：后续 pointermove/pointerup 全部定向到分隔条自身。
+    // 若用 document 级 mouse 监听，指针进入文件预览的 PDF iframe / 浏览器
+    // webview 后事件被内部文档吞掉——松手时父页面收不到 mouseup，拖拽
+    // 状态卡死，表现为"松手后鼠标滑过仍持续拖动分栏"
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
     // 用户主动拖动分隔条调整各栏宽度：标记为已自定义，后续文件预览不再自动调整
     userAdjustedPanelsRef.current = true;
     const startW = side === 'right' ? rightPanelWidth : previewPanelWidth;
@@ -607,7 +613,7 @@ export default function App() {
     const previewVisibleWidth = session.previewTabs.length > 0 && !previewPopOut ? previewPanelWidth : 0;
     const maxRightPanel = Math.max(MIN_RIGHT, maxTotal - previewVisibleWidth);
     dragRef.current = { side, startX: e.clientX, startW };
-    const onMove = (ev: MouseEvent) => {
+    const onMove = (ev: PointerEvent) => {
       if (!dragRef.current) return;
       const dx = ev.clientX - dragRef.current.startX;
       if (dragRef.current.side === 'right') {
@@ -645,9 +651,15 @@ export default function App() {
         }
       }
     };
-    const onUp = () => { dragRef.current = null; document.removeEventListener('mousemove', onMove); document.removeEventListener('mouseup', onUp); };
-    document.addEventListener('mousemove', onMove);
-    document.addEventListener('mouseup', onUp);
+    const onUp = () => {
+      dragRef.current = null;
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+    };
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
   }, [rightPanelWidth, previewPanelWidth, rightPanelCollapsed, session.previewTabs, previewPopOut]);
 
   /**
@@ -1484,7 +1496,7 @@ export default function App() {
       <div className="relative shrink-0">
         {/* 右侧（聊天区|右栏）拉伸热区：透明、不占布局、无视觉条（置于卡片外避免裁剪） */}
         <div className="absolute inset-y-0 -left-2 w-4 cursor-col-resize z-10"
-          onMouseDown={(e) => handleResizeStart('right', e)} />
+          onPointerDown={(e) => handleResizeStart('right', e)} />
         <RightPanel lang={lang} status={session.status}
           collapsed={rightPanelCollapsed} onToggle={toggleRightPanel}
           onRefreshResources={handleRefreshResources}
@@ -1544,7 +1556,7 @@ export default function App() {
         >
           {/* 预览列拉伸热区：透明、不占布局、无视觉条 */}
           <div className="absolute inset-y-0 -left-2 w-4 cursor-col-resize z-10"
-            onMouseDown={(e) => handleResizeStart('preview', e)} />
+            onPointerDown={(e) => handleResizeStart('preview', e)} />
           <FilePreviewPanel
             lang={lang}
             tabs={session.previewTabs}

@@ -133,7 +133,14 @@ class _AuthMiddleware:
     其余路径（``/api/*``、静态资源）按 签名 cookie / ``Authorization:
     Bearer`` / ``?token=`` 三路校验，任一通过即放行到内层栅栏，否则 401。
     dev 模式与生产完全一致（静态资源由 Vite 独立提供，不受本中间件影响）。
+
+    ``/favicon.ico`` 与 ``/icon.png`` 免认证放行：纯品牌图标不含任何敏感
+    信息，浏览器请求 favicon 时不会携带凭据——不放行会在每次打开页面时
+    于终端产生一条无意义的 401 警告。
     """
+
+    # 浏览器自动请求的图标路径（无凭据放行，见类 docstring）
+    _PUBLIC_ICON_PATHS = ("/favicon.ico", "/icon.png")
 
     def __init__(self, app: ASGIApp, auth: WebAuth, *, dev: bool) -> None:
         self.app = app
@@ -151,6 +158,10 @@ class _AuthMiddleware:
         cookie = headers.get("cookie")
         bearer = extract_bearer(headers.get("authorization"))
         query_token = _query_param(scope, TOKEN_QUERY)
+
+        if method == "GET" and path in self._PUBLIC_ICON_PATHS:
+            await self.app(scope, receive, send)
+            return
 
         if method == "GET" and path == "/":
             if self.auth.token_valid(query_token):
