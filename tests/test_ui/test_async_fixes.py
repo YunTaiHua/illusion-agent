@@ -229,7 +229,12 @@ async def test_handle_web_delete_sessions_swallows_individual_failures(monkeypat
 
 
 def test_env_routes_oauth_start_uses_to_thread():
-    """oauth_start/oauth_poll 用 asyncio.to_thread 包装同步 OAuth 调用（防止回归）。"""
+    """oauth_start/oauth_status 用 asyncio.to_thread 包装同步 OAuth 调用（防止回归）。
+
+    状态轮询已改为非阻塞单查（poll_once / check_browser_flow），旧的阻塞式
+    poll_for_token 仅保留给 CLI 使用——Web 轮询若挂在 poll_for_token 上会把
+    请求挂起最长 15 分钟，必须防止回归。
+    """
     from illusion.ui.web.env_routes import register_env_routes
 
     # register_env_routes 内部定义闭包路由，需通过源码字符串检查
@@ -238,7 +243,8 @@ def test_env_routes_oauth_start_uses_to_thread():
         "env_routes 必须用 asyncio.to_thread 包装同步 OAuth 调用"
     )
     assert "auth.start_device_flow" in src, "oauth_start 应调用 start_device_flow"
-    assert "auth.poll_for_token" in src, "oauth_poll 应调用 poll_for_token"
+    assert "auth.poll_once" in src, "oauth_status 应调用非阻塞 poll_once"
+    assert "auth.poll_for_token" not in src, "oauth_status 不得调用阻塞式 poll_for_token"
 
 
 def test_env_routes_does_not_use_requests():

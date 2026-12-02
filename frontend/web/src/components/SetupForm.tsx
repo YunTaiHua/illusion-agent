@@ -65,10 +65,10 @@ const DEFAULT_MODELS: Record<string, string> = {
 const API_FORMATS = ['anthropic', 'openai', 'response', 'copilot', 'codex'] as const;
 /** copilot/codex 走 OAuth，其余走密钥输入 */
 const OAUTH_FORMATS = new Set(['copilot', 'codex']);
-/** OAuth 轮询间隔（毫秒） */
+/** OAuth 轮询间隔（毫秒）：/status 单次非阻塞查询，前端按此节奏轮询 */
 const OAUTH_POLL_INTERVAL = 5000;
-/** OAuth 最大轮询次数（约 5 分钟超时） */
-const OAUTH_MAX_POLLS = 60;
+/** OAuth 最大轮询次数（约 10 分钟，与后端浏览器流程 TTL 对齐） */
+const OAUTH_MAX_POLLS = 120;
 
 /** 设置表单全部 Tab（左侧导航与内容区共用；子智能体 tab 内部再按七大扩展模块细分） */
 const SETUP_TAB_KEYS = [
@@ -107,13 +107,33 @@ interface EnvDraft {
   oauth_authorized: boolean;
 }
 
-/** OAuth 流程状态 */
+/** OAuth 流程状态（codex 支持浏览器/设备码两种方式，copilot 仅设备码） */
 interface OauthState {
   status: 'idle' | 'pending' | 'success' | 'failed';
-  user_code: string;
-  verification_uri: string;
+  /** 当前流程的登录方式（codex browser/device；copilot 固定 device） */
+  method: 'browser' | 'device' | '';
+  /** 设备码流程：设备码（轮询句柄） */
   device_code: string;
+  /** 设备码流程：用户码（展示给用户输入） */
+  user_code: string;
+  /** 设备码流程：验证网址 */
+  verification_uri: string;
+  /** 设备码流程：部署域名（copilot 企业部署） */
+  domain: string;
+  /** 浏览器流程：状态查询句柄 */
+  state: string;
+  /** 浏览器流程：授权 URL */
+  authorize_url: string;
+  /** 失败原因 */
   error: string;
+}
+
+/** OAuth 空状态 */
+function makeIdleOauth(): OauthState {
+  return {
+    status: 'idle', method: '', device_code: '', user_code: '', verification_uri: '',
+    domain: '', state: '', authorize_url: '', error: '',
+  };
 }
 
 /** 新建环境草稿初始值 */
@@ -1727,7 +1747,7 @@ function EnvEditor({ lang, draft, onDraftChange, onFormatChange, onUpdateModel, 
   /** 追加模型输入值（与已有环境卡片的追加行同布局） */
   const [newModel, setNewModel] = useState('');
   /** OAuth 流程状态 */
-  const [oauth, setOauth] = useState<OauthState>({ status: 'idle', user_code: '', verification_uri: '', device_code: '', error: '' });
+  const [oauth, setOauth] = useState<OauthState>(makeIdleOauth());
   /** 轮询计数 ref */
   const pollCountRef = useRef(0);
   /** 草稿是否可提交（与 SetupForm 的 draftValid 同规则） */
@@ -1735,47 +1755,93 @@ function EnvEditor({ lang, draft, onDraftChange, onFormatChange, onUpdateModel, 
     && draft.models.some((m) => m.name.trim())
     && (isOauth ? draft.oauth_authorized : (draft.auth_type === 'api_key' ? draft.api_key.trim() !== '' : draft.auth_token.trim() !== ''));
 
-  // OAuth 轮询：status=pending 时定时 poll
+  // 草稿引用：轮询 interval 内读取最新草稿（授权成功写回 oauth_authorized），
+  // effect 依赖只保留稳定项——若直接依赖 draft 对象，pending 期间任何字段
+  // 的编辑（API Key/模型名输入）都会重建 interval 并把轮询计数清零，
+  // 轮询被无限推迟，表现为"授权卡住不动"
+  const draftRef = useRef(draft);
+  useEffect(() => { draftRef.current = draft; }, [draft]);
+
+  // OAuth 轮询：status=pending 时按节奏单次非阻塞查询（/status 立即返回）。
+  // 浏览器流程查 state、设备码流程查 device_code；轮询次数有上限兜底
   useEffect(() => {
     if (oauth.status !== 'pending') return;
     pollCountRef.current = 0;
     const provider = draft.api_format as 'copilot' | 'codex';
+    const isBrowserFlow = oauth.method === 'browser';
     const timer = setInterval(async () => {
       pollCountRef.current += 1;
       if (pollCountRef.current > OAUTH_MAX_POLLS) {
         clearInterval(timer);
-        setOauth((s) => ({ ...s, status: 'failed', error: 'timeout' }));
+        setOauth((s) => ({ ...s, status: 'failed', error: t(lang, 'setupOauthTimeout') }));
         return;
       }
       try {
-        const res = await oauthApi.poll(provider, oauth.device_code);
-        if (res.success) {
+        const res = await oauthApi.status(provider, isBrowserFlow
+          ? { state: oauth.state }
+          : { device_code: oauth.device_code, domain: oauth.domain || undefined });
+        if (res.status === 'success') {
           clearInterval(timer);
           setOauth((s) => ({ ...s, status: 'success' }));
-          onDraftChange({ ...draft, oauth_authorized: true });
-        } else if (res.error) {
+          onDraftChange({ ...draftRef.current, oauth_authorized: true });
+        } else if (res.status === 'failed') {
           clearInterval(timer);
           setOauth((s) => ({ ...s, status: 'failed', error: res.error ?? 'failed' }));
         }
+        // pending：继续等待
       } catch (err) {
-        clearInterval(timer);
-        setOauth((s) => ({ ...s, status: 'failed', error: err instanceof Error ? err.message : String(err) }));
+        // 单次查询网络抖动不终止流程（后端 poll_once 对瞬时错误也返回 pending）
+        pollCountRef.current = Math.max(pollCountRef.current - 1, 0);
+        console.debug('oauth status poll failed', err);
       }
     }, OAUTH_POLL_INTERVAL);
     return () => clearInterval(timer);
-  }, [oauth.status, oauth.device_code, draft.api_format, draft, onDraftChange]);
+  }, [oauth.status, oauth.method, oauth.device_code, oauth.state, oauth.domain, draft.api_format, lang, onDraftChange]);
 
-  /** 启动 OAuth 设备码流程 */
-  const startOauth = useCallback(async () => {
-    setOauth({ status: 'pending', user_code: '', verification_uri: '', device_code: '', error: '' });
+  /**
+   * 启动 OAuth 流程
+   *
+   * codex browser：后端启动本地回调服务器并返回授权 URL，前端打开授权页；
+   * 设备码流程（codex device / copilot）：返回用户码与验证网址。
+   */
+  const startOauth = useCallback(async (opts: { method: 'browser' | 'device'; enterprise_url?: string | null }) => {
+    setOauth({ ...makeIdleOauth(), status: 'pending', method: opts.method });
     try {
       const provider = draft.api_format as 'copilot' | 'codex';
-      const res = await oauthApi.start(provider);
-      setOauth({ status: 'pending', user_code: res.user_code, verification_uri: res.verification_uri, device_code: res.device_code, error: '' });
+      const res = await oauthApi.start(provider, {
+        method: opts.method,
+        enterprise_url: opts.enterprise_url ?? null,
+      });
+      if (res.status === 'failed') {
+        setOauth({ ...makeIdleOauth(), status: 'failed', error: res.error ?? 'failed' });
+        return;
+      }
+      if (res.method === 'browser' && res.authorize_url && res.state) {
+        setOauth({ ...makeIdleOauth(), status: 'pending', method: 'browser', state: res.state, authorize_url: res.authorize_url });
+        // 打开授权页（弹窗被拦截时用户可点击手动链接）
+        window.open(res.authorize_url, '_blank', 'noopener');
+        return;
+      }
+      setOauth({
+        ...makeIdleOauth(),
+        status: 'pending',
+        method: 'device',
+        device_code: res.device_code ?? '',
+        user_code: res.user_code ?? '',
+        verification_uri: res.verification_uri ?? '',
+        domain: res.domain ?? '',
+      });
     } catch (err) {
-      setOauth({ status: 'failed', user_code: '', verification_uri: '', device_code: '', error: err instanceof Error ? err.message : String(err) });
+      setOauth({ ...makeIdleOauth(), status: 'failed', error: err instanceof Error ? err.message : String(err) });
     }
   }, [draft.api_format]);
+
+  /** codex 登录方式选择（浏览器默认推荐；设备码适合远程部署） */
+  const [codexMethod, setCodexMethod] = useState<'browser' | 'device'>('browser');
+  /** copilot 部署形态选择（github.com 公有云 / enterprise 企业版） */
+  const [copilotDeployment, setCopilotDeployment] = useState<'github' | 'enterprise'>('github');
+  /** 企业部署域名输入 */
+  const [enterpriseUrl, setEnterpriseUrl] = useState('');
 
   return (
     <div className="space-y-4 rounded-lg border border-border-light p-4 bg-surface-card-alt/50">
@@ -1796,16 +1862,105 @@ function EnvEditor({ lang, draft, onDraftChange, onFormatChange, onUpdateModel, 
         />
       </div>
 
-      {/* 认证：OAuth 格式走设备码，其余走密钥输入 */}
+      {/* 认证：OAuth 格式走浏览器/设备码登录，其余走密钥输入 */}
       {isOauth ? (
         <div className="space-y-2">
-          <div className={labelClass}>{t(lang, 'setupFieldAuthType')}</div>
+          {draft.api_format === 'codex' && oauth.status === 'idle' && (
+            <div>
+              <div className={labelClass}>{t(lang, 'setupOauthMethodLabel')}</div>
+              <div className="flex gap-2">
+                {([
+                  { value: 'browser', label: t(lang, 'setupOauthMethodBrowser') },
+                  { value: 'device', label: t(lang, 'setupOauthMethodDevice') },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.value}
+                    onClick={() => setCodexMethod(opt.value)}
+                    className={`flex-1 px-3 py-2 rounded-md text-sm border transition-all cursor-pointer ${
+                      codexMethod === opt.value
+                        ? 'border-primary bg-primary-light text-primary'
+                        : 'border-border-light text-content-secondary hover:bg-surface-hover'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {draft.api_format === 'copilot' && oauth.status === 'idle' && (
+            <div>
+              <div className={labelClass}>{t(lang, 'setupOauthDeploymentLabel')}</div>
+              <div className="flex gap-2">
+                {([
+                  { value: 'github', label: t(lang, 'setupOauthDeploymentPublic') },
+                  { value: 'enterprise', label: t(lang, 'setupOauthDeploymentEnterprise') },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.value}
+                    onClick={() => setCopilotDeployment(opt.value)}
+                    className={`flex-1 px-3 py-2 rounded-md text-sm border transition-all cursor-pointer ${
+                      copilotDeployment === opt.value
+                        ? 'border-primary bg-primary-light text-primary'
+                        : 'border-border-light text-content-secondary hover:bg-surface-hover'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {copilotDeployment === 'enterprise' && (
+                <div className="mt-2">
+                  <div className={labelClass}>{t(lang, 'setupOauthEnterpriseUrl')}</div>
+                  <input
+                    type="text"
+                    value={enterpriseUrl}
+                    onChange={(e) => setEnterpriseUrl(e.target.value)}
+                    placeholder={t(lang, 'setupOauthEnterpriseUrlHint')}
+                    className={inputClass}
+                  />
+                </div>
+              )}
+            </div>
+          )}
           {oauth.status === 'idle' && (
-            <button onClick={startOauth} className="px-3 py-2 text-sm text-white bg-primary hover:bg-primary-hover rounded-md transition-colors cursor-pointer">
+            <button
+              onClick={() => {
+                if (draft.api_format === 'copilot' && copilotDeployment === 'enterprise' && !enterpriseUrl.trim()) return;
+                startOauth(
+                  draft.api_format === 'codex'
+                    ? { method: codexMethod }
+                    : { method: 'device', enterprise_url: copilotDeployment === 'enterprise' ? enterpriseUrl.trim() : null },
+                );
+              }}
+              disabled={draft.api_format === 'copilot' && copilotDeployment === 'enterprise' && !enterpriseUrl.trim()}
+              className="px-3 py-2 text-sm text-white bg-primary hover:bg-primary-hover rounded-md transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
               {t(lang, 'setupOauthStart')}
             </button>
           )}
-          {oauth.status === 'pending' && (
+          {oauth.status === 'pending' && oauth.method === 'browser' && (
+            <div className="space-y-1.5 rounded-md border border-border-light p-3 bg-surface-card">
+              <div className="text-xs text-content-secondary">{t(lang, 'setupOauthBrowserHint')}</div>
+              <div className="text-xs text-content-secondary">{t(lang, 'setupOauthBrowserManual')}</div>
+              <a
+                href={oauth.authorize_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm text-primary break-all underline underline-offset-2"
+              >
+                {t(lang, 'setupOauthOpenAuthPage')}
+              </a>
+              <div className="flex items-center gap-2 text-xs text-content-disabled">
+                <svg className="w-3 h-3 animate-spin" viewBox="0 0 16 16" fill="none">
+                  <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="2" strokeOpacity="0.4" />
+                  <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                {t(lang, 'setupOauthPolling')}
+              </div>
+            </div>
+          )}
+          {oauth.status === 'pending' && oauth.method === 'device' && (
             <div className="space-y-1.5 rounded-md border border-border-light p-3 bg-surface-card">
               <div className="text-xs text-content-secondary">{t(lang, 'setupOauthOpenUrl')}</div>
               <div className="text-sm text-primary break-all">{oauth.verification_uri}</div>

@@ -243,7 +243,7 @@ def test_add_model_no_existing_env():
 
 def test_auth_login_first_time_prompts_working_dir(tmp_path, monkeypatch):
     """首次登录时应触发工作目录提示"""
-    from unittest.mock import patch, MagicMock
+    from unittest.mock import MagicMock, patch
 
     config_dir = tmp_path / "config"
     config_dir.mkdir()
@@ -252,12 +252,15 @@ def test_auth_login_first_time_prompts_working_dir(tmp_path, monkeypatch):
 
     # mock CopilotAuth 以避免真实 OAuth（_copilot_login 内部 from illusion.auth.copilot import CopilotAuth）
     # 直接调用 _copilot_login(mock_manager) 传入 mock manager，无需 mock AuthManager
-    with patch("illusion.auth.copilot.CopilotAuth") as mock_copilot_cls:
+    # 输入 "1" 选择 github.com 部署形态（默认公有云，跳过企业域名输入）
+    with patch("illusion.auth.copilot.CopilotAuth") as mock_copilot_cls, \
+         patch("builtins.input", side_effect=["1"]):
         mock_copilot = MagicMock()
         mock_copilot.start_device_flow.return_value = {
             "device_code": "test",
             "user_code": "ABCD1234",
             "verification_uri": "https://github.com/login/device",
+            "domain": "github.com",
         }
         mock_copilot.poll_for_token.return_value = True
         mock_copilot.get_status.return_value = {"username": "testuser"}
@@ -279,19 +282,22 @@ def test_auth_login_first_time_prompts_working_dir(tmp_path, monkeypatch):
 
 def test_auth_login_not_first_time_skips_prompt(tmp_path, monkeypatch):
     """非首次登录时不触发工作目录提示"""
-    from unittest.mock import patch, MagicMock
+    from unittest.mock import MagicMock, patch
 
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     (config_dir / "settings.json").write_text("{}")
     monkeypatch.setenv("ILLUSION_CONFIG_DIR", str(config_dir))
 
-    with patch("illusion.auth.copilot.CopilotAuth") as mock_copilot_cls:
+    # 输入 "1" 选择 github.com 部署形态（默认公有云，跳过企业域名输入）
+    with patch("illusion.auth.copilot.CopilotAuth") as mock_copilot_cls, \
+         patch("builtins.input", side_effect=["1"]):
         mock_copilot = MagicMock()
         mock_copilot.start_device_flow.return_value = {
             "device_code": "test",
             "user_code": "ABCD1234",
             "verification_uri": "https://github.com/login/device",
+            "domain": "github.com",
         }
         mock_copilot.poll_for_token.return_value = True
         mock_copilot.get_status.return_value = {"username": "testuser"}

@@ -73,6 +73,29 @@ class UpdateEnvRequest(BaseModel):
     remove_models: list[str] | None = None
 
 
+class OauthStartRequest(BaseModel):
+    """OAuth 启动请求体。
+
+    method 仅 codex 有效：browser（默认，本地回调 + PKCE）/ device（设备码）。
+    enterprise_url 仅 copilot 有效：企业部署域名（如 company.ghe.com）。
+    """
+
+    method: str = Field(default="device", pattern="^(browser|device)$")
+    enterprise_url: str | None = Field(default=None, max_length=256)
+
+
+class OauthStatusRequest(BaseModel):
+    """OAuth 状态查询请求体（单次非阻塞检查）。
+
+    codex browser 流程用 state；device 流程用 device_code（copilot 需附 domain）。
+    """
+
+    state: str | None = Field(default=None, max_length=256)
+    device_code: str | None = Field(default=None, max_length=256)
+    domain: str | None = Field(default=None, max_length=256)
+    user_code: str | None = Field(default=None, max_length=64)
+
+
 class OauthPollRequest(BaseModel):
     """OAuth 轮询请求体。"""
 
@@ -413,18 +436,68 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         return {"success": True}
 
     @app.post("/api/oauth/{provider}/start")
-    async def oauth_start(provider: str) -> dict[str, Any]:
-        """启动 OAuth device flow。"""
+    async def oauth_start(provider: str, req: OauthStartRequest | None = None) -> dict[str, Any]:
+        """启动 OAuth 流程。
+
+        codex 支持 browser（本地回调 + PKCE，返回 authorize_url）与
+        device（设备码）两种方式；copilot 走设备码流程，enterprise_url
+        指定企业部署域名（缺省 github.com）。
+        """
+        body = req or OauthStartRequest()
         if provider == "copilot":
             from illusion.auth.copilot import CopilotAuth
 
             auth = CopilotAuth()
-            return await asyncio.to_thread(auth.start_device_flow)
+            return await asyncio.to_thread(auth.start_device_flow, body.enterprise_url)
         elif provider == "codex":
             from illusion.auth.codex_oauth import CodexOAuth
 
             auth = CodexOAuth()  # type: ignore[assignment]
+            if body.method == "browser":
+                try:
+                    return await asyncio.to_thread(auth.start_browser_flow)
+                except RuntimeError as e:
+                    return {"method": "browser", "status": "failed", "error": str(e)}
             return await asyncio.to_thread(auth.start_device_flow)
+        else:
+            raise HTTPException(
+                status_code=400, detail=_t("unknown_oauth_provider", provider=provider)
+            )
+
+    @app.post("/api/oauth/{provider}/status")
+    async def oauth_status(provider: str, req: OauthStatusRequest) -> dict[str, Any]:
+        """单次非阻塞检查 OAuth 完成状态。
+
+        返回 {status: pending|success|failed, error?}；轮询节奏由前端控制，
+        后端请求立即返回，杜绝旧 /poll 阻塞式轮询把请求挂起 15 分钟的
+        "流程卡死"问题。
+        """
+        if provider == "copilot":
+            from illusion.auth.copilot import CopilotAuth
+
+            auth = CopilotAuth()
+            if not req.device_code:
+                raise HTTPException(status_code=422, detail="device_code is required")
+            domain = (req.domain or "").strip() or "github.com"
+            result = await asyncio.to_thread(auth.poll_once, req.device_code, domain)
+            if result.get("status") == "success":
+                result["username"] = auth.get_status().get("username")
+            return result
+        elif provider == "codex":
+            from illusion.auth.codex_oauth import CodexOAuth
+
+            auth = CodexOAuth()  # type: ignore[assignment]
+            if req.state:
+                result = await asyncio.to_thread(auth.check_browser_flow, req.state)
+            elif req.device_code:
+                result = await asyncio.to_thread(
+                    auth.poll_once, req.device_code, req.user_code or ""
+                )
+            else:
+                raise HTTPException(status_code=422, detail="state or device_code is required")
+            if result.get("status") == "success":
+                result["username"] = auth.get_status().get("username")
+            return result
         else:
             raise HTTPException(
                 status_code=400, detail=_t("unknown_oauth_provider", provider=provider)
@@ -432,29 +505,30 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
 
     @app.post("/api/oauth/{provider}/poll")
     async def oauth_poll(provider: str, req: OauthPollRequest) -> dict[str, Any]:
-        """轮询 OAuth 完成状态。"""
+        """单次检查 OAuth 完成状态（兼容旧端点，语义已改为非阻塞单查）。
+
+        旧实现调用阻塞式 poll_for_token（最长挂起 15 分钟），Web 前端
+        5s 间隔轮询会堆积大量挂起请求；现改为与 /status 相同的单次检查。
+        """
         if provider == "copilot":
             from illusion.auth.copilot import CopilotAuth
 
             auth = CopilotAuth()
-            try:
-                success = await asyncio.to_thread(auth.poll_for_token, req.device_code)
-                return {"success": success}
-            except RuntimeError as e:
-                return {"success": False, "error": str(e)}
+            result = await asyncio.to_thread(auth.poll_once, req.device_code, "github.com")
         elif provider == "codex":
             from illusion.auth.codex_oauth import CodexOAuth
 
             auth = CodexOAuth()  # type: ignore[assignment]
-            try:
-                success = await asyncio.to_thread(auth.poll_for_token, req.device_code)
-                return {"success": success}
-            except RuntimeError as e:
-                return {"success": False, "error": str(e)}
+            result = await asyncio.to_thread(auth.poll_once, req.device_code)
         else:
             raise HTTPException(
                 status_code=400, detail=_t("unknown_oauth_provider", provider=provider)
             )
+        if result.get("status") == "success":
+            return {"success": True}
+        if result.get("status") == "failed":
+            return {"success": False, "error": result.get("error") or "failed"}
+        return {"success": False}
 
     @app.patch("/api/settings/ui_language")
     async def update_ui_language(req: UpdateUiLanguageRequest) -> dict[str, Any]:

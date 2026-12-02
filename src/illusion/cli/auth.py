@@ -226,7 +226,7 @@ def auth_login() -> None:
 
 
 def _copilot_login(manager: Any) -> None:
-    """Copilot 设备码 OAuth 认证流程
+    """Copilot 设备码 OAuth 认证流程（支持 github.com / 企业部署）
 
     Args:
         manager: AuthManager 实例
@@ -236,31 +236,48 @@ def _copilot_login(manager: Any) -> None:
 
     copilot = CopilotAuth()
 
-    # 1. 启动设备码流程
+    # 1. 选择部署形态：github.com 公有云 / GitHub Enterprise（数据驻留域
+    #    company.ghe.com 或自建 GHES），企业域名决定全部授权端点
+    print(_t("copilot_select_deployment"))
+    print(f"  1. {_t('copilot_deployment_public')}")
+    print(f"  2. {_t('copilot_deployment_enterprise')}")
+    raw = input(f"{_t('enter_number')} (1): ").strip() or "1"
+    enterprise_url: str | None = None
+    if raw == "2":
+        enterprise_url = input(_t("copilot_enterprise_url_prompt")).strip()
+        if not enterprise_url:
+            print(_t("copilot_enterprise_url_required"), file=sys.stderr)
+            raise typer.Exit(1)
+
+    # 2. 启动设备码流程
     try:
-        flow = copilot.start_device_flow()
+        flow = copilot.start_device_flow(enterprise_url)
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise typer.Exit(1)
 
-    # 2. 显示用户码和验证 URL
+    # 3. 显示用户码和验证 URL
     print(_t("copilot_open_url"))
     print(f"  {flow['verification_uri']}")
     print(_t("copilot_enter_code", code=flow["user_code"]))
     print()
     print(_t("copilot_waiting"))
 
-    # 3. 轮询等待授权
+    # 4. 轮询等待授权
     try:
-        success = copilot.poll_for_token(flow["device_code"])
+        success = copilot.poll_for_token(
+            flow["device_code"], flow["domain"], interval=int(flow.get("interval", 5))
+        )
     except RuntimeError as exc:
         msg = str(exc)
-        if "过期" in msg or "expired" in msg.lower():
+        if "设备码已过期" in msg or "expired" in msg.lower():
             print(_t("copilot_device_expired"), file=sys.stderr)
         elif "拒绝" in msg or "denied" in msg.lower():
             print(_t("copilot_auth_denied"), file=sys.stderr)
         elif "订阅" in msg or "subscription" in msg.lower():
             print(_t("copilot_no_subscription"), file=sys.stderr)
+        elif "登录已过期" in msg:
+            print(_t("copilot_login_expired"), file=sys.stderr)
         else:
             print(f"Error: {exc}", file=sys.stderr)
         raise typer.Exit(1)
@@ -273,7 +290,8 @@ def _copilot_login(manager: Any) -> None:
     username = status.get("username") or ""
     print(_t("copilot_auth_success", user=username))
 
-    # 4. 输入 model 名 + 新建 env 保存
+    # 5. 输入 model 名 + 新建 env 保存（端点留默认值：企业部署由认证数据
+    #    推导权威 Copilot API 基址，用户显式改过则尊重用户输入）
     was_first_login = is_first_login(manager.settings)
     saved_env_key = _prompt_models_and_create_env(
         manager=manager,
@@ -292,34 +310,88 @@ def _copilot_login(manager: Any) -> None:
 
 
 def _codex_login(manager: Any) -> None:
-    """Codex OAuth 设备码认证流程
+    """Codex OAuth 认证流程：浏览器登录（PKCE + 本地回调）或设备码登录
 
-    使用 OpenAI Device Code 流程让用户通过浏览器授权 ChatGPT 账号。
+    默认走浏览器登录（自动打开浏览器完成授权）；
+    本地回调端口不可用（被占用/无 GUI 环境）时自动降级设备码登录，
+    用户也可显式选择设备码方式（适用于后端与浏览器不同机的远程场景）。
 
     Args:
         manager: AuthManager 实例
     """
+    import time as _time
+    import webbrowser
+
     from illusion.auth.codex_oauth import CodexOAuth
 
     codex = CodexOAuth()
 
-    # 1. 启动设备码流程
+    # 1. 选择登录方式：浏览器（默认）/ 设备码
+    print(_t("codex_select_method"))
+    print(f"  1. {_t('codex_method_browser')}")
+    print(f"  2. {_t('codex_method_device')}")
+    raw = input(f"{_t('enter_number')} (1): ").strip() or "1"
+    use_browser = raw != "2"
+
+    if use_browser:
+        # 2a. 浏览器登录：启动本地回调服务器并打开授权页
+        try:
+            flow = codex.start_browser_flow()
+        except RuntimeError as exc:
+            print(_t("codex_browser_fallback", reason=exc), file=sys.stderr)
+            use_browser = False
+
+    if use_browser:
+        assert "flow" in locals()
+        print(_t("codex_browser_opening"))
+        try:
+            webbrowser.open(flow["authorize_url"])
+        except OSError:
+            # 无 GUI 环境打不开浏览器：让用户手动复制 URL
+            print(_t("codex_browser_open_url"))
+            print(f"  {flow['authorize_url']}")
+        print(_t("codex_browser_wait"))
+
+        # 3a. 非阻塞轮询回调结果（2s 间隔，10 分钟超时与流程 TTL 对齐）
+        deadline = _time.time() + 600
+        while _time.time() < deadline:
+            result = codex.check_browser_flow(flow["state"])
+            if result["status"] == "success":
+                status = codex.get_status()
+                username = status.get("username") or ""
+                print(_t("codex_auth_success", user=username))
+                _codex_save_env(manager)
+                return
+            if result["status"] == "failed":
+                msg = result.get("error") or "failed"
+                if "过期" in msg or "expired" in msg.lower():
+                    print(_t("codex_device_expired"), file=sys.stderr)
+                elif "拒绝" in msg or "denied" in msg.lower():
+                    print(_t("codex_auth_denied"), file=sys.stderr)
+                else:
+                    print(f"Error: {msg}", file=sys.stderr)
+                raise typer.Exit(1)
+            _time.sleep(2)
+        print(_t("codex_browser_timeout"), file=sys.stderr)
+        codex.cancel_browser_flow(flow["state"])
+        raise typer.Exit(1)
+
+    # 2b. 设备码登录：显示用户码和验证 URL
     try:
         flow = codex.start_device_flow()
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise typer.Exit(1)
 
-    # 2. 显示用户码和验证 URL
     print(_t("codex_open_url"))
     print(f"  {flow['verification_uri']}")
     print(_t("codex_enter_code", code=flow["user_code"]))
     print()
     print(_t("codex_waiting"))
 
-    # 3. 轮询等待授权
+    # 3b. 轮询等待授权（携带 user_code，与服务端授权请求关联）
     try:
-        success = codex.poll_for_token(flow["device_code"])
+        success = codex.poll_for_token(flow["device_code"], flow["user_code"])
     except RuntimeError as exc:
         msg = str(exc)
         if "过期" in msg or "expired" in msg.lower():
@@ -338,7 +410,12 @@ def _codex_login(manager: Any) -> None:
     username = status.get("username") or ""
     print(_t("codex_auth_success", user=username))
 
-    # 4. 输入 model 名 + 新建 env 保存
+    # 4b. 输入 model 名 + 新建 env 保存
+    _codex_save_env(manager)
+
+
+def _codex_save_env(manager: Any) -> None:
+    """Codex 认证成功后录入模型并新建 env（浏览器/设备码两流程共用）"""
     was_first_login = is_first_login(manager.settings)
     saved_env_key = _prompt_models_and_create_env(
         manager=manager,

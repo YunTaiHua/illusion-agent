@@ -246,20 +246,37 @@ export interface UpdatePermissionReviewPayload {
 
 /** OAuth device flow 启动响应 */
 export interface OauthStartResponse {
-  /** 设备码（用于轮询） */
-  device_code: string;
-  /** 用户码（展示给用户输入） */
-  user_code: string;
-  /** 验证网址（用户在浏览器打开） */
-  verification_uri: string;
+  /** 设备码（用于轮询；browser 流程无此字段） */
+  device_code?: string;
+  /** 用户码（展示给用户输入；browser 流程无此字段） */
+  user_code?: string;
+  /** 验证网址（用户在浏览器打开；device 流程） */
+  verification_uri?: string;
+  /** 设备码流程轮询间隔（秒） */
+  interval?: number;
+  /** 设备码有效期（秒） */
+  expires_in?: number;
+  /** 设备码所属部署域名（copilot 企业部署；github.com 流程为 github.com） */
+  domain?: string;
+  /** codex browser 流程标记 */
+  method?: 'browser' | 'device';
+  /** codex browser 流程：完整授权 URL（前端 window.open 打开） */
+  authorize_url?: string;
+  /** codex browser 流程：状态查询句柄 */
+  state?: string;
+  /** 启动失败标记（browser 流程端口绑定失败等） */
+  status?: 'failed';
+  error?: string;
 }
 
-/** OAuth 轮询响应 */
-export interface OauthPollResponse {
-  /** 是否授权成功 */
-  success: boolean;
+/** OAuth 状态查询响应（单次非阻塞检查） */
+export interface OauthStatusResponse {
+  /** 授权状态 */
+  status: 'pending' | 'success' | 'failed';
   /** 失败时的错误文本（可选） */
   error?: string;
+  /** 成功时的用户名（可选） */
+  username?: string | null;
 }
 
 /** 渠道配置（GET/PATCH /api/channels，结构与后端 ChannelsConfig 对齐） */
@@ -528,16 +545,35 @@ export const envApi = {
     }),
 };
 
-/** OAuth 相关 API（copilot / codex 设备码流程） */
+/** OAuth 相关 API（copilot / codex 登录流程） */
 export const oauthApi = {
-  /** 启动设备码授权流程 */
-  start: (provider: 'copilot' | 'codex') =>
-    request<OauthStartResponse>(`/api/oauth/${provider}/start`, { method: 'POST' }),
-  /** 轮询授权完成状态 */
-  poll: (provider: 'copilot' | 'codex', deviceCode: string) =>
-    request<OauthPollResponse>(`/api/oauth/${provider}/poll`, {
+  /**
+   * 启动授权流程
+   *
+   * codex：method 'browser'（默认，本地回调 + PKCE，返回 authorize_url）或
+   * 'device'（设备码）；copilot：设备码流程，enterpriseUrl 指定企业部署域名。
+   */
+  start: (
+    provider: 'copilot' | 'codex',
+    payload?: { method?: 'browser' | 'device'; enterprise_url?: string | null },
+  ) =>
+    request<OauthStartResponse>(`/api/oauth/${provider}/start`, {
       method: 'POST',
-      body: JSON.stringify({ device_code: deviceCode }),
+      body: JSON.stringify(payload ?? {}),
+    }),
+  /**
+   * 单次非阻塞查询授权状态
+   *
+   * codex browser 流程传 state；设备码流程传 deviceCode（copilot 需附
+   * domain）。由前端按自身节奏调用，后端请求立即返回不再挂起。
+   */
+  status: (
+    provider: 'copilot' | 'codex',
+    payload: { state?: string; device_code?: string; domain?: string; user_code?: string },
+  ) =>
+    request<OauthStatusResponse>(`/api/oauth/${provider}/status`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
 

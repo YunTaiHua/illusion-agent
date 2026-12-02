@@ -46,13 +46,16 @@ def build_api_client_for_env(settings: Any, env_key: str) -> SupportsStreamingMe
     base_url = env.base_url
 
     if api_format == "copilot":
-        from illusion.auth.copilot import CopilotAuth, copilot_extra_headers
+        from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth, copilot_extra_headers
 
         _copilot = CopilotAuth()
         _copilot_token = _copilot.get_valid_token()
+        # 企业部署（copilot-api.{domain}）与权威 endpoints.api 由认证数据推导；
+        # 用户显式改过的 base_url（≠ 默认值）仍优先，保持自定义端点能力
+        _copilot_base = _copilot.get_api_base_url() if base_url in ("", COPILOT_API_BASE) else base_url
         return OpenAICompatibleClient(  # type: ignore[return-value]
             api_key=_copilot_token,
-            base_url=base_url or "https://api.githubcopilot.com",
+            base_url=_copilot_base,
             extra_headers=copilot_extra_headers(),
         )
     if api_format == "codex":

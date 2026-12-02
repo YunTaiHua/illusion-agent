@@ -579,12 +579,19 @@ async def build_runtime(
         if api_client:
             resolved_api_client = api_client
         elif settings.api_format == "copilot":
-            from illusion.auth.copilot import CopilotAuth, copilot_extra_headers
+            from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth, copilot_extra_headers
             _copilot = CopilotAuth()
             _copilot_token = _copilot.get_valid_token()
+            # 企业部署（copilot-api.{domain}）与权威 endpoints.api 由认证数据推导；
+            # 用户显式改过的 base_url（≠ 默认值）仍优先，保持自定义端点能力
+            _copilot_base = (
+                _copilot.get_api_base_url()
+                if (settings.base_url or "") in ("", COPILOT_API_BASE)
+                else settings.base_url
+            )
             resolved_api_client = OpenAICompatibleClient(  # type: ignore[assignment]
                 api_key=_copilot_token,
-                base_url=settings.base_url or "https://api.githubcopilot.com",
+                base_url=_copilot_base,
                 extra_headers=copilot_extra_headers(),
             )
         elif settings.api_format == "codex":
@@ -1095,12 +1102,19 @@ def _rebuild_api_client(bundle: RuntimeBundle, settings: Settings) -> None:
     try:
         _api_format = settings.api_format
         if _api_format == "copilot":
-            from illusion.auth.copilot import CopilotAuth, copilot_extra_headers
+            from illusion.auth.copilot import COPILOT_API_BASE, CopilotAuth, copilot_extra_headers
             _copilot = CopilotAuth()
             _copilot_token = _copilot.get_valid_token()
+            # 企业部署（copilot-api.{domain}）与权威 endpoints.api 由认证数据推导；
+            # 用户显式改过的 base_url（≠ 默认值）仍优先，保持自定义端点能力
+            _copilot_base = (
+                _copilot.get_api_base_url()
+                if (settings.base_url or "") in ("", COPILOT_API_BASE)
+                else settings.base_url
+            )
             new_client = OpenAICompatibleClient(
                 api_key=_copilot_token,
-                base_url=settings.base_url or "https://api.githubcopilot.com",
+                base_url=_copilot_base,
                 extra_headers=copilot_extra_headers(),
             )
         elif _api_format == "codex":

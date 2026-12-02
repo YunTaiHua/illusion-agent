@@ -151,44 +151,107 @@ def test_update_ui_language(client):
 
 
 def test_oauth_start_copilot(client, monkeypatch):
-    """POST /api/oauth/copilot/start 启动 device flow。"""
-    def _fake_start(self):
+    """POST /api/oauth/copilot/start 启动 device flow（支持企业域名）。"""
+    captured = {}
+
+    def _fake_start(self, enterprise_url=None):
+        captured["enterprise_url"] = enterprise_url
         return {
             "device_code": "test-device-code",
             "user_code": "TEST-CODE",
             "verification_uri": "https://github.com/login/device",
             "expires_in": 900,
             "interval": 5,
+            "domain": "github.com",
         }
     monkeypatch.setattr("illusion.auth.copilot.CopilotAuth.start_device_flow", _fake_start)
 
-    resp = client.post("/api/oauth/copilot/start")
+    resp = client.post("/api/oauth/copilot/start", json={})
     assert resp.status_code == 200
     data = resp.json()
     assert "device_code" in data
     assert "verification_uri" in data
+    assert data["domain"] == "github.com"
+    assert captured["enterprise_url"] is None
 
 
-def test_oauth_poll_copilot_success(client, monkeypatch):
-    """POST /api/oauth/copilot/poll 轮询成功。"""
-    def _fake_poll(self, device_code):
-        return True
-    monkeypatch.setattr("illusion.auth.copilot.CopilotAuth.poll_for_token", _fake_poll)
+def test_oauth_start_copilot_enterprise(client, monkeypatch):
+    """POST /api/oauth/copilot/start 透传企业域名。"""
+    captured = {}
 
-    resp = client.post("/api/oauth/copilot/poll", json={"device_code": "test-code"})
+    def _fake_start(self, enterprise_url=None):
+        captured["enterprise_url"] = enterprise_url
+        return {
+            "device_code": "d", "user_code": "u",
+            "verification_uri": "https://company.ghe.com/login/device",
+            "domain": "company.ghe.com",
+        }
+    monkeypatch.setattr("illusion.auth.copilot.CopilotAuth.start_device_flow", _fake_start)
+
+    resp = client.post("/api/oauth/copilot/start", json={"enterprise_url": "company.ghe.com"})
     assert resp.status_code == 200
-    assert resp.json()["success"] is True
+    assert resp.json()["domain"] == "company.ghe.com"
+    assert captured["enterprise_url"] == "company.ghe.com"
 
 
-def test_oauth_poll_codex_success(client, monkeypatch):
-    """POST /api/oauth/codex/poll 轮询成功。"""
-    def _fake_poll(self, device_code):
-        return True
-    monkeypatch.setattr("illusion.auth.codex_oauth.CodexOAuth.poll_for_token", _fake_poll)
+def test_oauth_status_copilot_success(client, monkeypatch):
+    """POST /api/oauth/copilot/status 单次非阻塞查询成功。"""
+    def _fake_poll_once(self, device_code, domain="github.com"):
+        assert device_code == "test-code"
+        assert domain == "github.com"
+        return {"status": "success"}
+    monkeypatch.setattr("illusion.auth.copilot.CopilotAuth.poll_once", _fake_poll_once)
 
-    resp = client.post("/api/oauth/codex/poll", json={"device_code": "test-code"})
+    resp = client.post("/api/oauth/copilot/status", json={"device_code": "test-code"})
     assert resp.status_code == 200
-    assert resp.json()["success"] is True
+    data = resp.json()
+    assert data["status"] == "success"
+
+
+def test_oauth_status_copilot_enterprise_domain(client, monkeypatch):
+    """POST /api/oauth/copilot/status 透传部署域名。"""
+    def _fake_poll_once(self, device_code, domain="github.com"):
+        return {"status": "success", "domain_seen": domain}
+    monkeypatch.setattr("illusion.auth.copilot.CopilotAuth.poll_once", _fake_poll_once)
+
+    resp = client.post("/api/oauth/copilot/status", json={
+        "device_code": "test-code", "domain": "company.ghe.com",
+    })
+    assert resp.status_code == 200
+    assert resp.json()["domain_seen"] == "company.ghe.com"
+
+
+def test_oauth_status_codex_browser_state(client, monkeypatch):
+    """POST /api/oauth/codex/status 浏览器流程按 state 查询。"""
+    def _fake_check(self, state):
+        assert state == "flow-state"
+        return {"status": "pending"}
+    monkeypatch.setattr("illusion.auth.codex_oauth.CodexOAuth.check_browser_flow", _fake_check)
+
+    resp = client.post("/api/oauth/codex/status", json={"state": "flow-state"})
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "pending"
+
+
+def test_oauth_status_codex_device(client, monkeypatch):
+    """POST /api/oauth/codex/status 设备码流程单查。"""
+    def _fake_poll_once(self, device_code, user_code=""):
+        assert device_code == "dev-1"
+        assert user_code == "ABCD"
+        return {"status": "success"}
+    monkeypatch.setattr("illusion.auth.codex_oauth.CodexOAuth.poll_once", _fake_poll_once)
+
+    resp = client.post("/api/oauth/codex/status", json={
+        "device_code": "dev-1", "user_code": "ABCD",
+    })
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "success"
+
+
+def test_oauth_status_missing_params_returns_422(client):
+    """POST /api/oauth/codex/status 缺少 state 与 device_code 返回 422。"""
+    resp = client.post("/api/oauth/codex/status", json={})
+    assert resp.status_code == 422
 
 
 def test_oauth_poll_missing_device_code_returns_422(client):
