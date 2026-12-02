@@ -8,19 +8,18 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from illusion.api.errors import IllusionAgentApiError
 from illusion.commands.types import CommandContext, CommandResult
 from illusion.config.i18n import t
 from illusion.config.settings import load_settings, save_settings
 from illusion.engine.messages import ConversationMessage
-from illusion.goal.prompts import is_goal_system_message
 from illusion.prompts import build_runtime_system_prompt
 from illusion.services import (
     estimate_conversation_tokens,
     get_context_window,
 )
-from illusion.tasks.types import is_task_notification
 
 
 async def new_handler(_: str, context: CommandContext) -> CommandResult:
@@ -129,7 +128,11 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
 
     try:
         settings = load_settings()
-        system_prompt = build_runtime_system_prompt(settings, cwd=context.cwd, channel_hint=context.channel_hint)
+        system_prompt = build_runtime_system_prompt(
+            settings, cwd=context.cwd, channel_hint=context.channel_hint,
+            permission_mode=context.engine.permission_checker.effective_mode,
+            plan_session_id=context.session_id or None,
+        )
         compacted = await compact_conversation(
             context.engine.messages,
             api_client=context.engine._api_client,
@@ -391,24 +394,13 @@ async def rewind_handler(args: str, context: CommandContext) -> CommandResult:
 
     # 记录被回退轮次中"恢复点"的那条 user 消息（回退后引擎消息已变，
     restored_text: str | None = None
+    restored_images: list[dict[str, Any]] = []
     if turns > 0:
-        from illusion.services.session_reference import is_session_reference_snapshot
-
-        removed_user_texts: list[str] = []
-        for msg in reversed(context.engine.messages):
-            if (
-                msg.role == "user"
-                and msg.text.strip()
-                and not is_task_notification(msg.text)
-                and not is_goal_system_message(msg.text)
-                and not is_session_reference_snapshot(msg.text)
-            ):
-                removed_user_texts.append(msg.text.strip())
-                if len(removed_user_texts) >= turns:
-                    break
-        if removed_user_texts:
-            # 倒序收集：列表末尾 = 时间顺序最前 = 倒数第 N 轮
-            restored_text = removed_user_texts[-1]
+        removed_users = [msg for msg in reversed(context.engine.messages) if msg.is_user_submission]
+        if removed_users:
+            restored_user = removed_users[min(turns, len(removed_users)) - 1]
+            restored_text = restored_user.text
+            restored_images = [image.model_dump() for image in restored_user.images]
 
     # 回退对话
     if mode in ("both", "conversation"):
@@ -444,6 +436,7 @@ async def rewind_handler(args: str, context: CommandContext) -> CommandResult:
         message="\n".join(lines),
         refresh_state=True,
         rewind_restored_text=restored_text if mode in ("both", "conversation") else None,
+        rewind_restored_images=restored_images if mode in ("both", "conversation") else None,
     )
 
 

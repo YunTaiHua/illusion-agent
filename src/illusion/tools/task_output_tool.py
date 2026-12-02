@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from illusion.tasks.manager import get_task_manager
@@ -46,8 +48,10 @@ class TaskOutputTool(BaseTool[TaskOutputToolInput]):
     name = "task_output"
     description = """- Retrieves output from a running or completed task (background shell, agent, or remote session)
 - Takes a task_id parameter identifying the task
-- Returns the task output along with status information
+- Always returns task ID, type, current status, exit code (if available), termination reason, and captured output
+- Running tasks with no output explicitly report that they are still running; this call does not wait for completion
 - Works with all task types: background shells, async agents, and remote sessions
+- Completion is notified automatically; do not repeatedly poll this tool
 
 task_id source:
 - Background bash/powershell command: returned by the bash/powershell tool as "task_id=bXXXXXX"
@@ -62,7 +66,13 @@ task_id source:
     async def execute(self, arguments: TaskOutputToolInput, context: ToolExecutionContext) -> ToolResult:
         del context
         try:
-            output = get_task_manager().read_task_output(arguments.task_id, max_bytes=arguments.max_bytes)
-        except ValueError as exc:
+            report = await asyncio.to_thread(
+                get_task_manager().task_output_report,
+                arguments.task_id, max_bytes=arguments.max_bytes,
+            )
+        except (ValueError, OSError) as exc:
             return ToolResult(output=str(exc), is_error=True)
-        return ToolResult(output=output or "(no output)")
+        return ToolResult(
+            output=f"{report['status_text']}\n\nOutput:\n{report['output']}",
+            metadata={key: value for key, value in report.items() if key not in {"status_text", "output"}},
+        )

@@ -17,6 +17,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from illusion.tasks.manager import get_task_manager
+from illusion.tasks.types import task_status_text
 from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
 
@@ -57,7 +58,7 @@ task_id source:
         del context
         manager = get_task_manager()
         try:
-            task = await manager.stop_task(arguments.task_id)
+            task = await manager.stop_task(arguments.task_id, reason="agent_stop")
         except ValueError as exc:
             return ToolResult(output=str(exc), is_error=True)
 
@@ -65,7 +66,11 @@ task_id source:
         # - killed: 本次 task_stop 终止的
         # - completed/failed: 任务在调用 task_stop 之前已自然结束
         if task.status == "killed":
-            return ToolResult(output=f"Stopped task {task.id}")
+            return ToolResult(
+                output=f"Stopped task {task.id}\n{task_status_text(task)}",
+                metadata={"task_id": task.id, "status": task.status,
+                          "termination_reason": task.termination_reason},
+            )
         # 任务已自然结束
         return_code_info = f" (return_code={task.return_code})" if task.return_code is not None else ""
         return ToolResult(

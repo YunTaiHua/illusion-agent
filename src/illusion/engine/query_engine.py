@@ -39,7 +39,12 @@ from illusion.api.effort import EffortLevel
 from illusion.api.usage import UsageSnapshot
 from illusion.config.capabilities import ModelCapabilities
 from illusion.engine.cost_tracker import CostTracker
-from illusion.engine.messages import ConversationMessage, SlashResourceBlock, ToolResultBlock
+from illusion.engine.messages import (
+    ConversationMessage,
+    ImageAttachment,
+    SlashResourceBlock,
+    ToolResultBlock,
+)
 from illusion.engine.query import (
     AskUserPrompt,
     BackgroundAgentTracker,
@@ -704,6 +709,7 @@ class QueryEngine:
 
     async def submit_message(
         self, prompt: str, *, slash_context: str = "", slash_references: SlashReferences | None = None,
+        images: list[ImageAttachment] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """追加用户消息并执行查询循环。
 
@@ -751,6 +757,8 @@ class QueryEngine:
         # 一条真实用户消息、一个 checkpoint。资源和原文分块，恢复后继续使用
         # 提交时捕获的正文；重放、回填和 @ 引用读取的仍是普通文本块。
         user_message = ConversationMessage.from_user_text(prompt, slash_references=slash_references)
+        if images:
+            user_message.content.extend(image.to_media_block() for image in images)
         if slash_context:
             user_message.content.append(SlashResourceBlock(text="\n\n" + slash_context))
         self._messages.append(user_message)

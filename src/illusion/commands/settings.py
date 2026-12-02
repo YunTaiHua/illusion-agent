@@ -143,7 +143,11 @@ async def effort_handler(args: str, context: CommandContext) -> CommandResult:
     save_settings(settings)
     if context.engine is not None:
         context.engine.effort = effort_level
-        context.engine.set_system_prompt(build_runtime_system_prompt(settings, cwd=context.cwd, channel_hint=context.channel_hint))
+        context.engine.set_system_prompt(build_runtime_system_prompt(
+            settings, cwd=context.cwd, channel_hint=context.channel_hint,
+            permission_mode=context.engine.permission_checker.effective_mode,
+            plan_session_id=context.session_id or None,
+        ))
     if context.app_state is not None:
         context.app_state.set(effort=value)
     return CommandResult(message=f"Reasoning effort set to {value}.")
@@ -220,12 +224,37 @@ def _apply_permission_checker(context: CommandContext, settings: Settings) -> No
     """
     checker = PermissionChecker(settings.permission)
     checker.sync_sandbox_restrictions(
-        settings.sandbox, working_directory=settings.working_directory
+        settings.sandbox, working_directory=context.cwd
     )
     if context.engine is not None:
         context.engine.set_permission_checker(checker)
     if context.app_state is not None:
         context.app_state.set(permission_mode=settings.permission.mode.value)
+
+
+def _enter_session_plan_mode(context: CommandContext, settings: Settings) -> None:
+    """进入当前会话的计划模式（不写入全局设置）。
+
+    手动切换必须与工具入口等价：注册计划文件、记录前置模式，退出后
+    变更工具才能立即恢复。其他会话的权限模式与计划文件保持独立。
+    """
+    from illusion.config.plan_file import DEFAULT_SESSION_ID, get_plan_file_path
+
+    session_id = context.session_id or DEFAULT_SESSION_ID
+    plan_path = str(get_plan_file_path(session_id))
+    checker = PermissionChecker(settings.permission)
+    checker.sync_sandbox_restrictions(
+        settings.sandbox, working_directory=settings.working_directory
+    )
+    checker.enter_plan(plan_path)
+    from illusion.config.plan_file import save_plan_state
+
+    save_plan_state(context.cwd, session_id, active=True,
+                    pre_mode=checker.pre_plan_mode.value)
+    if context.engine is not None:
+        context.engine.set_permission_checker(checker)
+    if context.app_state is not None:
+        context.app_state.set(permission_mode=PermissionMode.PLAN.value)
 
 
 async def permissions_handler(args: str, context: CommandContext) -> CommandResult:
@@ -249,10 +278,14 @@ async def permissions_handler(args: str, context: CommandContext) -> CommandResu
             )
         )
     if tokens[0] == "set" and len(tokens) == 2:
-        settings.permission.mode = PermissionMode(tokens[1])
+        mode = PermissionMode(tokens[1])
+        if mode == PermissionMode.PLAN:
+            _enter_session_plan_mode(context, settings)
+            return CommandResult(message="Permission mode set to Plan Mode")
+        settings.permission.mode = mode
         save_settings(settings)
         _apply_permission_checker(context, settings)
-        label = _MODE_LABELS.get(tokens[1], tokens[1])
+        label = _MODE_LABELS.get(mode.value, mode.value)
         return CommandResult(message=f"Permission mode set to {label}")
     if tokens[0] == "auto":
         # /permissions auto on|off|toggle|status（类似 /memory auto 流程）

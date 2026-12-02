@@ -14,6 +14,19 @@
  *
  * 表示对话中的一个消息项，可以是用户消息、助手回复、工具调用等。
  */
+export interface ImageAttachment {
+  id: string;
+  filename: string;
+  mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  data: string;
+  size: number;
+}
+
+export interface UserSubmission {
+  text: string;
+  images: ImageAttachment[];
+}
+
 export interface TranscriptItem {
   /**
    * 消息角色类型：
@@ -28,6 +41,7 @@ export interface TranscriptItem {
   role: 'system' | 'user' | 'assistant' | 'tool' | 'tool_result' | 'log' | 'plan';
   /** 消息文本内容 */
   text: string;
+  images?: ImageAttachment[];
   /** 该条 user 消息实际调用的原文 token。空表表示无命中，老会话可以没有此字段。 */
   slash_references?: Record<string, 'skill' | 'command'>;
   /** 工具名称（仅在 role 为 'tool' 或 'tool_result' 时存在） */
@@ -46,6 +60,8 @@ export interface TranscriptItem {
   progress_messages?: Array<{message: string; type?: string}>;
   /** 命令产物标记：命令选择器产生的转录（如 /compact 压缩历史），非真实用户输入 */
   is_command?: boolean;
+  /** 流式工具锚点的原始 wire tool_use_id（本地临时 id 时用于结果对账） */
+  sourceToolId?: string;
   /** 工具结构化输出（tool_completed 携带；变更工具含增减行数等统计） */
   structured_output?: Record<string, unknown>;
   /** 附带媒体（可选；browser_screenshot 等工具的截图，聊天工具卡片渲染） */
@@ -320,6 +336,10 @@ export interface AgentTaskItem {
   status: string;
   /** 摘要（截断到 160 字） */
   summary: string;
+  /** 后端确认该任务仍可取消（历史记录无此字段） */
+  can_stop?: boolean;
+  execution?: 'foreground' | 'background';
+  termination_reason?: string | null;
 }
 
 /**
@@ -720,6 +740,7 @@ export interface BackendEvent {
   // === rewind / 会话回退事件字段 ===
   /** session_rewind 携带的被回退 user 消息（回填输入框用） */
   restored_text?: string;
+  restored_images?: ImageAttachment[];
   // === 内置浏览器（右栏可视化面板）===
   /** browser_state 载荷（open/mode/tabs/viewport） */
   browser?: BrowserState;
@@ -765,8 +786,11 @@ export interface BackendEvent {
   web_git_status?: GitStatusSnapshot;
   /** web_file_content 推送的文件预览载荷（可选） */
   web_file_content?: FileContentPayload;
+  /** web_media_content 推送的 Markdown 内嵌媒体资源（按 request_id 关联） */
+  web_media_content?: FileContentPayload & { error?: string };
   /** web_agent_tasks 推送的智能体与后台任务列表（可选） */
   web_agent_tasks?: AgentTaskItem[];
+  task_id?: string;
   /** web_agents 推送的代理分组列表（global + projects，可选） */
   web_agents?: AgentCatalog;
   /** web_agent_op_result 的操作名（update/delete，可选） */

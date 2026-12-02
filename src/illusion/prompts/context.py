@@ -22,6 +22,7 @@ from pathlib import Path
 from illusion.commands.slash_skills import format_prompt_entry
 from illusion.config.settings import Settings
 from illusion.memory import find_relevant_memories, load_memory_prompt
+from illusion.permissions.modes import PermissionMode
 from illusion.prompts.claudemd import load_claude_md_prompt
 from illusion.prompts.system_prompt import build_system_prompt
 from illusion.skills.loader import get_project_rules_dir, load_skill_registry
@@ -97,6 +98,8 @@ def build_runtime_system_prompt(
     cwd: str | Path,
     latest_user_prompt: str | None = None,
     channel_hint: str | None = None,
+    permission_mode: PermissionMode | None = None,
+    plan_session_id: str | None = None,
 ) -> str:
     """构建运行时系统提示词
 
@@ -113,12 +116,11 @@ def build_runtime_system_prompt(
     sections = [build_system_prompt(cwd=str(cwd))]
 
     # 计划模式
-    from illusion.permissions.modes import PermissionMode
-
-    if settings.permission.mode == PermissionMode.PLAN:
+    effective_mode = permission_mode or settings.permission.mode
+    if effective_mode == PermissionMode.PLAN:
         from illusion.config.plan_file import DEFAULT_SESSION_ID, get_plan_file_path
 
-        plan_path = str(get_plan_file_path(DEFAULT_SESSION_ID))
+        plan_path = str(get_plan_file_path(plan_session_id or DEFAULT_SESSION_ID))
         sections.append(
             "# Plan Mode\n"
             "Plan mode is active. The user indicated that they do not want you to execute yet -- "

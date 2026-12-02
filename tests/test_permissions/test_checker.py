@@ -394,3 +394,33 @@ def test_pattern_with_surrounding_whitespace_is_stripped():
 
     decision = checker.evaluate("read_file", is_read_only=True, file_path="/etc/passwd")
     assert decision.allowed is False
+
+
+def test_enter_plan_registers_file_and_restores_to_previous_mode(tmp_path):
+    """手动进入计划模式：记录前置模式并注册计划文件，退出后恢复原模式。"""
+    plan_file = str(tmp_path / "plan.md")
+    checker = PermissionChecker(PermissionSettings(mode=PermissionMode.FULL_AUTO))
+    checker.enter_plan(plan_file)
+    assert checker.effective_mode == PermissionMode.PLAN
+    assert checker.evaluate("write_file", is_read_only=False, file_path=plan_file).allowed
+    assert not checker.evaluate("write_file", is_read_only=False, file_path=str(tmp_path / "x.py")).allowed
+    checker.restore_mode()
+    assert checker.effective_mode == PermissionMode.FULL_AUTO
+
+
+def test_restore_mode_never_stays_in_plan_without_pre_mode():
+    """以 PLAN 启动（无可恢复前置模式）时退出必须落到 DEFAULT。"""
+    checker = PermissionChecker(PermissionSettings(mode=PermissionMode.DEFAULT))
+    checker.set_mode(PermissionMode.PLAN)
+    checker.restore_mode()
+    assert checker.effective_mode == PermissionMode.DEFAULT
+
+
+def test_checker_isolated_from_shared_settings_mutation():
+    """检查器持有配置快照：外部修改 settings 不改变会话权限模式。"""
+    settings = PermissionSettings(mode=PermissionMode.DEFAULT)
+    checker = PermissionChecker(settings)
+    checker.enter_plan("C:/tmp/p.md")
+    settings.mode = PermissionMode.PLAN
+    checker.restore_mode()
+    assert checker.effective_mode == PermissionMode.DEFAULT

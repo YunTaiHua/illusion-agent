@@ -41,18 +41,34 @@ def test_wait_for_completion_timeout():
 
 
 def test_notify_completed_guard_against_negative():
-    """重复 notify 不会使 _pending_count 变负。"""
+    """重复 notify 幂等：计数不为负且不重复通知。"""
 
     tracker = BackgroundAgentTracker()
     tracker.register("agent_1")
     # 第一次 notify 正常
     tracker.notify_completed("agent_1", "<notification>1</notification>")
     assert tracker._pending_count == 0
-    # 重复 notify 不应使 _pending_count 变负
+    # 重复 notify（任务已完成/已停止）幂等：不重复计数也不重复注入通知
     tracker.notify_completed("agent_1", "<notification>2</notification>")
-    assert tracker._pending_count == 0  # guard 生效
-    # completions 仍累积（避免丢失通知）
-    assert len(tracker._completions) == 2
+    assert tracker._pending_count == 0
+    assert len(tracker._completions) == 1
+
+
+def test_user_stop_is_deferred_without_waking_or_triggering_resume():
+    tracker = BackgroundAgentTracker()
+    tracker.register("a1")
+    tracker.register("a2")
+    tracker.defer_notification("a1", "user stopped a1")
+    assert tracker._pending_count == 1
+    assert not tracker.has_completions()
+    assert not tracker._wake_event.is_set()
+    tracker.notify_completed("a1", "late duplicate")
+    assert tracker.drain_now() == []
+    deferred = tracker.drain_deferred()
+    assert [(item.agent_id, item.notification_xml) for item in deferred] == [("a1", "user stopped a1")]
+    assert tracker.drain_deferred() == []
+    tracker.notify_completed("a2", "done")
+    assert tracker.has_completions()
 
 
 def test_shutdown_is_idempotent():
@@ -273,3 +289,14 @@ def test_idle_timeout_race_condition_completion_at_timeout_boundary():
         )
 
     asyncio.run(run())
+
+
+def test_register_after_settle_allows_new_completion():
+    """agent 续聊重启后重新 register，新的完成通知不能被 _settled 吞掉。"""
+    tracker = BackgroundAgentTracker()
+    tracker.register("a1")
+    tracker.notify_completed("a1", "first")
+    assert [item.notification_xml for item in tracker.drain_now()] == ["first"]
+    tracker.register("a1")
+    tracker.notify_completed("a1", "second")
+    assert [item.notification_xml for item in tracker.drain_now()] == ["second"]

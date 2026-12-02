@@ -445,12 +445,14 @@ class TestWebSetSetting:
 
     @pytest.mark.asyncio
     async def test_set_permission_mode_writes(self, dispatcher_setting):
-        """测试设置 permission_mode 写入 settings.permission.mode"""
+        """计划模式是会话级覆盖：不写入全局 settings.permission.mode"""
         dispatcher, fake_settings = dispatcher_setting
         from illusion.ui.protocol import FrontendRequest
         req = FrontendRequest(type="web_set_setting", setting_key="permission_mode", setting_value="plan")
         await dispatcher.handle(req)
-        assert fake_settings.permission.mode.value == "plan"
+        assert fake_settings.permission.mode.value != "plan"
+        calls = dispatcher._host._emit.call_args_list
+        assert "web_setting_changed" in [c.args[0].type for c in calls]
 
     @pytest.mark.asyncio
     async def test_set_unknown_key_emits_error(self, dispatcher_setting):
@@ -489,8 +491,8 @@ class TestWebSetSetting:
         from illusion.ui.protocol import FrontendRequest
         req = FrontendRequest(type="web_set_setting", setting_key="permission_mode", setting_value="plan")
         await dispatcher.handle(req)
-        # 验证权限模式确实切换为 plan
-        assert real_settings.permission.mode.value == "plan"
+        # 计划模式为会话级覆盖，不写入全局配置
+        assert real_settings.permission.mode.value != "plan"
         # 验证引擎的权限检查器被更新（回归：旧实现未更新 PermissionChecker）
         host._bundle.engine.set_permission_checker.assert_called_once()
         # 验证发送了 web_setting_changed 而非 error
@@ -505,7 +507,7 @@ class TestEngineSettingBroadcast:
 
     @pytest.mark.asyncio
     async def test_permission_mode_reaches_all_session_engines(self, monkeypatch, tmp_path):
-        """切换权限模式必须更新所有会话引擎的 PermissionChecker（安全相关）。"""
+        """计划模式按会话隔离：只更新目标会话引擎，不污染其他会话。"""
         from illusion.ui.protocol import FrontendRequest
         from illusion.ui.web.ws_web_api import WebApiDispatcher
 
@@ -538,14 +540,17 @@ class TestEngineSettingBroadcast:
             "illusion.ui.web.ws_web_api._save_settings", lambda s: None
         )
 
-        req = FrontendRequest(type="web_set_setting", setting_key="permission_mode", setting_value="plan")
+        req = FrontendRequest(
+            type="web_set_setting", setting_key="permission_mode",
+            setting_value="plan", session_id="a",
+        )
         await dispatcher.handle(req)
 
-        # 三个引擎（初始 + 两个会话）都被注入新的 PermissionChecker
-        host._bundle.engine.set_permission_checker.assert_called_once()
+        # 计划模式只作用于目标会话，其他会话保持各自模式
         engine_a.set_permission_checker.assert_called_once()
-        engine_b.set_permission_checker.assert_called_once()
-        assert real_settings.permission.mode.value == "plan"
+        host._bundle.engine.set_permission_checker.assert_not_called()
+        engine_b.set_permission_checker.assert_not_called()
+        assert real_settings.permission.mode.value != "plan"
 
     @pytest.mark.asyncio
     async def test_model_switch_reaches_all_session_engines(self, monkeypatch, tmp_path):

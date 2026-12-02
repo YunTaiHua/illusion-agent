@@ -426,16 +426,16 @@ class TestTaskCompletionRouting:
         assert task_id is not None
 
     def test_powershell_background_stamps_owner(self):
-        """powershell 后台任务创建路径包含归属 stamp（与 bash 一致）。"""
+        """powershell 后台任务经 manager 统一创建，归属 stamp 与 bash 共用同一路径。"""
         import inspect
 
+        from illusion.tasks.manager import BackgroundTaskManager
         from illusion.tools import powershell_tool
 
-        src = inspect.getsource(powershell_tool)
-        assert "current_task_session_owner" in src, (
-            "powershell 后台任务必须 stamp owner_session_id（否则完成通知路由错误）"
-        )
-        assert "owner_session_id" in src
+        assert "register_shell_process" in inspect.getsource(powershell_tool)
+        register_src = inspect.getsource(BackgroundTaskManager.register_shell_process)
+        assert "_stamp_owner_session" in register_src
+        assert "owner_session_id" in inspect.getsource(BackgroundTaskManager._stamp_owner_session)
 
 
 class TestPushSessions:
@@ -589,3 +589,30 @@ class TestWebApiSessionScoping:
         assert "s1" in host._sessions
         assert host._sessions["s1"].engine is fake_engine
         host._set_active_session.assert_called_once_with("s1")
+
+
+class TestMediaPathResolution:
+    def test_relative_doc_dir_is_anchored_to_workspace(self, tmp_path):
+        from illusion.ui.web.ws_web_api import WebApiDispatcher
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        target, roots = WebApiDispatcher._resolve_media_target(tmp_path, "img.png", "docs")
+        assert target == (docs / "img.png").resolve()
+        assert tmp_path.resolve() in roots
+        assert docs.resolve() in roots
+
+    def test_absolute_doc_dir_is_outside_workspace_root(self, tmp_path):
+        from illusion.ui.web.ws_web_api import WebApiDispatcher
+
+        outside = tmp_path.parent / "media-root"
+        outside.mkdir(exist_ok=True)
+        target, roots = WebApiDispatcher._resolve_media_target(tmp_path, "a.png", str(outside))
+        assert target == (outside / "a.png").resolve()
+        assert outside.resolve() in roots
+
+    def test_absolute_media_outside_roots_is_detected(self, tmp_path):
+        from illusion.ui.web.ws_web_api import WebApiDispatcher
+
+        target, roots = WebApiDispatcher._resolve_media_target(tmp_path, "/etc/passwd", "docs")
+        assert not any(target == root or root in target.parents for root in roots)

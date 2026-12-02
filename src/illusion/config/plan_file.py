@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
+from typing import Any
 
 from illusion.config.paths import get_config_dir
 
@@ -183,3 +184,57 @@ def get_plan(session_id: str) -> str | None:
         return None
     except OSError:
         return None
+
+
+def save_plan_state(
+    cwd: str | Path, session_id: str, *, active: bool, pre_mode: str = "default"
+) -> None:
+    """把会话级计划模式状态写入会话 meta（重启/淘汰后恢复）。"""
+    from illusion.services.session_storage import (
+        read_meta_from,
+        session_dir_for,
+        write_meta_to,
+    )
+
+    if not session_id:
+        return
+    try:
+        session_dir = session_dir_for(cwd, session_id)
+        meta = read_meta_from(session_dir, session_id)
+        if meta is None:
+            return
+        meta["plan_mode"] = bool(active)
+        meta["plan_pre_mode"] = pre_mode
+        meta["plan_file"] = str(get_plan_file_path(session_id)) if active else ""
+        write_meta_to(session_dir, session_id, meta)
+    except (OSError, ValueError):
+        return
+
+
+def load_plan_state(cwd: str | Path, session_id: str) -> tuple[bool, str]:
+    """读取会话级计划模式状态，返回 (active, pre_mode)。"""
+    from illusion.services.session_storage import read_meta_from, session_dir_for
+
+    if not session_id:
+        return False, "default"
+    try:
+        meta = read_meta_from(session_dir_for(cwd, session_id), session_id)
+    except (OSError, ValueError):
+        return False, "default"
+    if not meta or not meta.get("plan_mode"):
+        return False, "default"
+    return True, str(meta.get("plan_pre_mode") or "default")
+
+
+def apply_saved_plan_state(checker: Any, cwd: str | Path, session_id: str) -> None:
+    """把持久化的计划状态应用到新构建的检查器。"""
+    from illusion.permissions.modes import PermissionMode
+
+    active, pre_mode = load_plan_state(cwd, session_id)
+    if not active and checker.current_mode != PermissionMode.PLAN:
+        return
+    try:
+        checker.reset_mode(PermissionMode(pre_mode))
+    except ValueError:
+        pass
+    checker.enter_plan(str(get_plan_file_path(session_id)))

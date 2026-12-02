@@ -137,21 +137,23 @@ User: "What files handle routing?"
     async def execute(self, arguments: EnterPlanModeToolInput, context: ToolExecutionContext) -> ToolResult:
         from illusion.config.plan_file import DEFAULT_SESSION_ID, get_plan_file_path, get_plan_slug
 
-        # 1. 保存设置（持久化到磁盘）
-        settings = load_settings()
-        settings.permission.mode = PermissionMode.PLAN
-        save_settings(settings)
-
-        # 2. 即时更新权限检查器（当前轮次立即生效）
+        # 计划模式是会话级覆盖：不写入全局 settings，避免其他会话被一并限制
+        session_id = str(context.metadata.get("session_id") or DEFAULT_SESSION_ID)
         checker = context.metadata.get("permission_checker")
-        if checker:
-            checker.set_mode(PermissionMode.PLAN)
 
-        # 3. 生成并缓存 slug，注册计划文件路径
-        get_plan_slug(DEFAULT_SESSION_ID, name=arguments.name)
-        plan_path = str(get_plan_file_path(DEFAULT_SESSION_ID))
+        # 生成并缓存 slug，注册计划文件路径（按实际会话归属）
+        get_plan_slug(session_id, name=arguments.name)
+        plan_path = str(get_plan_file_path(session_id))
         if checker:
-            checker.set_plan_file(plan_path)
+            checker.enter_plan(plan_path)
+            from illusion.config.plan_file import save_plan_state
+
+            save_plan_state(context.cwd, session_id, active=True,
+                            pre_mode=checker.pre_plan_mode.value)
+        else:
+            settings = load_settings()
+            settings.permission.mode = PermissionMode.PLAN
+            save_settings(settings)
 
         # 4. 返回确认信息
         return ToolResult(

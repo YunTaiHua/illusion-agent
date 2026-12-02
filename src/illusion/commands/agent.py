@@ -64,6 +64,13 @@ async def agent_handler(args: str, context: CommandContext) -> CommandResult:
         )
 
     query_id = tokens[0]
+    from illusion.tasks.manager import get_task_manager
+
+    manager = get_task_manager()
+    task = manager.get_task(query_id)
+    if task is not None and task.metadata.get("owner_session_id", "") == context.session_id:
+        report = manager.task_output_report(query_id)
+        return CommandResult(message=f"{report['status_text']}\n\n{report['output']}")
 
     # 1. 前台 agent：从 transcript 找 tool_use_id 匹配的 tool_result
     #    跳过 "launched in background/as subprocess" 启动通知（非摘要，
@@ -83,22 +90,25 @@ async def agent_handler(args: str, context: CommandContext) -> CommandResult:
     # 2. 后台任务（agent / bash / powershell 等）：从 transcript 的 task-notification 提取 <result>
     #    task-notification 是后端在后台任务完成时注入的 user 消息 TextBlock，
     #    天然随会话同步，避免 manager._tasks 进程级单例跨会话不同步问题。
-    for msg in context.engine.messages:
+    for msg in reversed(context.engine.messages):
         if msg.role != "user":
             continue
         for block in msg.content:
             if not isinstance(block, TextBlock):
                 continue
-            match = TASK_NOTIFICATION_RE.search(block.text)
-            if not match:
+            matches = [match for match in TASK_NOTIFICATION_RE.finditer(block.text)
+                       if match.group("task_id").strip() == query_id]
+            if not matches:
                 continue
-            task_id = match.group("task_id").strip()
-            if task_id != query_id:
-                continue
+            match = matches[-1]
             status = match.group("status").strip()
             if status != "completed":
+                if status in {"failed", "killed"} and match.group("result"):
+                    reason = match.group("termination_reason")
+                    reason_text = f"\nTermination reason: {reason}" if reason else ""
+                    return CommandResult(message=f"Task ID: {query_id}\nStatus: {status}{reason_text}\n\n{match.group('result')}")
                 return CommandResult(message=f"Agent '{query_id}' is not completed (status: {status}).")
-            result_text = match.group("result").strip()
+            result_text = (match.group("result") or "").strip()
             # 若 <result> 为空，从 tasks 目录的 .log 文件提取实际输出
             if not result_text:
                 try:

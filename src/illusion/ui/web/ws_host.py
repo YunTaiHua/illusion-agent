@@ -46,6 +46,7 @@ from pydantic import ValidationError
 from illusion.api.client import SupportsStreamingMessages
 from illusion.auth.manager import AuthManager
 from illusion.coordinator.agent_definitions import get_all_agent_definitions
+from illusion.engine.messages import ImageAttachment
 from illusion.engine.stream_events import (
     AssistantTextDelta,
     AssistantTurnComplete,
@@ -82,6 +83,7 @@ from illusion.ui.protocol import (
 from illusion.ui.runtime import (
     RuntimeBundle,
     _on_task_complete,
+    _on_task_restart,
     build_runtime,
     build_session_bundle,
     build_session_engine,
@@ -491,6 +493,13 @@ class WebBackendHost:
 
         _task_manager.on_task_complete = _wrapped_on_task_complete
 
+        def _wrapped_on_task_restart(task_id: str, task: Any) -> None:
+            target = self._route_task_completion(task)
+            if target is not None:
+                _on_task_restart(task_id, task, target.engine._bg_agent_tracker)
+
+        _task_manager.on_task_restart = _wrapped_on_task_restart
+
         # 启动写循环（单一消费者，串行化所有 WebSocket 写入）
         self._write_task = asyncio.create_task(self._write_loop())
         # 发送就绪事件
@@ -765,13 +774,16 @@ class WebBackendHost:
                 session_id=session.session_id,
             )
             return True
-        if not line:
+        if not line and not request.images:
             return True
         session.busy = True
         # 文本通道仅跳过内置命令分派；资源、引用、转录与队列提交使用相同入口。
         session.current_request_id = request.request_id or None
         self._spawn_session_line(
-            session, self._process_line(session, line, treat_as_text=bool(request.treat_as_text)),
+            session, self._process_line(
+                session, line, treat_as_text=bool(request.treat_as_text) or bool(request.images),
+                images=request.images,
+            ),
         )
         return True
 
@@ -810,7 +822,10 @@ class WebBackendHost:
                         f"Invalid plugin toggle request: {exc}", cwd if isinstance(cwd, str) else None,
                     )
                 else:
-                    await self._emit(BackendEvent(type="error", message=f"Invalid request: {exc}"))
+                    await self._emit(
+                        BackendEvent(type="error", message=f"Invalid request: {exc}"),
+                        session_id=(raw.get("session_id") if isinstance(raw, dict) else None),
+                    )
                 continue
 
             # 立即解析模态对话框交互以避免死锁
@@ -1055,7 +1070,7 @@ class WebBackendHost:
                 # 计划相关工具完成时发送 plan_mode_change 事件
                 # （仅 enter_plan_mode / exit_plan_mode 两个工具存在）
                 if event.tool_name in ("enter_plan_mode", "exit_plan_mode"):
-                    raw_mode = session.bundle.current_settings().permission.mode.value
+                    raw_mode = session.engine.permission_checker.effective_mode.value
                     formatted_mode = format_permission_mode(raw_mode)
                     session.bundle.app_state.set(permission_mode=raw_mode)
                     await self._emit(
@@ -1128,25 +1143,16 @@ class WebBackendHost:
         Args:
             session: 目标会话运行时
         """
-        if session.busy or self._bundle is None:
+        if session.busy or session.stopping or self._bundle is None:
             return
         tracker = session.engine._bg_agent_tracker
         # 仅在有实际完成通知时才恢复处理，避免任务未完成时误触发 LLM 调用
         if tracker is None or not tracker.has_completions():
             return
         session.busy = True
-        try:
-            await self._process_bg_completions(session)
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            log.exception("处理后台完成通知时出错")
-            # 确保前端 busy 状态释放，避免异常路径卡死输入框
-            await self._emit(BackendEvent(type="line_complete"), session_id=session.session_id)
-        finally:
-            session.busy = False
+        self._spawn_session_line(session, self._process_bg_completions(session))
 
-    async def _process_bg_completions(self, session: SessionRuntime) -> None:
+    async def _process_bg_completions(self, session: SessionRuntime) -> bool:
         # 后台完成处理属对话流，清除上一行的命令标志
         # （置于函数体首行；本函数无 docstring，直接以注释说明）
         session.current_line_is_command = False
@@ -1178,6 +1184,7 @@ class WebBackendHost:
         )
 
         await self._finish_session_line(session)
+        return True
 
     async def _check_post_idle_bg(self, session: SessionRuntime) -> None:
         """会话行任务结束后检查是否有后台完成通知需要自动恢复。
@@ -1190,7 +1197,7 @@ class WebBackendHost:
             session: 目标会话运行时
         """
         tracker = session.engine._bg_agent_tracker
-        if tracker is not None and tracker.has_completions():
+        if not session.stopping and tracker is not None and tracker.has_completions():
             self._create_background_task(self._auto_resume_bg(session))
 
     async def _finish_session_line(self, session: SessionRuntime) -> None:
@@ -1252,6 +1259,7 @@ class WebBackendHost:
         transcript_line: str | None = None,
         collect_output: list[str] | None = None,
         treat_as_text: bool = False,
+        images: list[ImageAttachment] | None = None,
     ) -> bool:
         """处理用户输入的行内容（会话隔离）。
 
@@ -1297,13 +1305,14 @@ class WebBackendHost:
                         text=transcript_line or line,
                         is_command=parsed_cmd is not None and not is_goal_create,
                         slash_references=references,
+                        images=images or [],
                     ),
                 ),
                 session_id=session.session_id,
             )
             # 提交即刷新列表：新会话立即出现在侧栏（label 带摘要），
             # 不必等行任务结束才推送
-            self._refresh_session_after_submit(session, line)
+            self._refresh_session_after_submit(session, line or ("[Image attachment]" if images else line))
 
         if parsed_cmd is not None and (transcript_line is not None or is_goal_create):
             await _emit_user({})
@@ -1368,10 +1377,11 @@ class WebBackendHost:
                 session_id=session.session_id,
             )
 
-        async def _rewind_restored(text: str) -> None:
-            """rewind 被回退的 user 消息：通知前端回填输入框（重新编辑）。"""
+        async def _rewind_restored(text: str, restored_images: list[dict[str, Any]]) -> None:
+            """恢复被回退的用户正文与图片快照。"""
             await self._emit(
-                BackendEvent(type="session_rewind", restored_text=text),
+                BackendEvent(type="session_rewind", restored_text=text,
+                             restored_images=[ImageAttachment.model_validate(i) for i in restored_images]),
                 session_id=session.session_id,
             )
 
@@ -1387,7 +1397,8 @@ class WebBackendHost:
             replay_transcript_item=_replay_transcript_item,
             command_result_emitter=_command_result_emitter,
             replace_transcript_items=_replace_transcript_items,
-            rewind_restored_emitter=_rewind_restored,
+            rewind_images_emitter=_rewind_restored,
+            images=images,
             treat_as_text=treat_as_text,
         )
 
@@ -2615,8 +2626,9 @@ class WebBackendHost:
             session_owner_ctx.reset(token)
             if session.active_line_task is asyncio.current_task():
                 session.active_line_task = None
-            session.busy = False
-            self._create_background_task(self._check_post_idle_bg(session))
+                session.busy = False
+                if not session.stopping:
+                    self._create_background_task(self._check_post_idle_bg(session))
 
     # === 会话绑定的 modal 回调 ===
 
@@ -2747,25 +2759,25 @@ class WebBackendHost:
                     "description": "写入/执行前询问"
                     if zh
                     else "Ask before write/execute operations",
-                    "active": settings.permission.mode.value == "default",
+                    "active": session.engine.permission_checker.effective_mode.value == "default",
                 },
                 {
                     "value": "full_auto",
                     "label": "自动" if zh else "Auto",
                     "description": "自动允许所有工具（仍受沙箱限制）" if zh else "Allow all tools automatically (still sandboxed)",
-                    "active": settings.permission.mode.value == "full_auto",
+                    "active": session.engine.permission_checker.effective_mode.value == "full_auto",
                 },
                 {
                     "value": "yolo",
                     "label": "YOLO",
                     "description": "绕过沙箱完全运行" if zh else "Bypass sandbox and run fully",
-                    "active": settings.permission.mode.value == "yolo",
+                    "active": session.engine.permission_checker.effective_mode.value == "yolo",
                 },
                 {
                     "value": "plan",
                     "label": "计划模式" if zh else "Plan Mode",
                     "description": "阻止所有写入操作" if zh else "Block all write operations",
-                    "active": settings.permission.mode.value == "plan",
+                    "active": session.engine.permission_checker.effective_mode.value == "plan",
                 },
             ]
             await self._emit(
@@ -2960,7 +2972,7 @@ class WebBackendHost:
                     task_id = match.group("task_id").strip()
                     task_name = (match.group("task_name") or "").strip()
                     summary_tag = match.group("summary").strip()
-                    result_text = match.group("result").strip()
+                    result_text = (match.group("result") or "").strip()
                     if not result_text:
                         try:
                             log_file = tasks_dir / f"{task_id}.log"
@@ -3658,27 +3670,12 @@ class WebBackendHost:
                 )
 
     async def _stop_active_line(self, session_id: str | None = None) -> None:
-        """停止指定会话的活动行任务及其归属的后台任务。
-
-        多会话模式下 stop 只作用于目标会话：取消该会话的行处理任务，
-        并停止该会话发起的后台任务（按任务归属会话 ID 过滤，避免
-        误杀其他会话正在运行的任务）。
-
-        Args:
-            session_id: 目标会话 ID（缺省回退到活跃会话）
-        """
+        """停止指定会话的主对话生成；后台任务由各自的终止入口处理。"""
         session = self._resolve_session(session_id)
         if session is None:
             return
         task = session.active_line_task
-        # 检查该会话是否还有运行中的后台任务：行任务已结束（后台 agent 在跑）时
-        # active_line_task 为 None，但 stop 仍应终止这些 agent 进程
-        owned_tasks = [
-            t for t in get_task_manager().list_tasks()
-            if t.status in ("running", "pending")
-            and t.metadata.get("owner_session_id", "") == session.session_id
-        ]
-        if (task is None or task.done()) and not owned_tasks:
+        if task is None or task.done():
             from illusion.config.i18n import t as _t
 
             await self._emit(
@@ -3689,7 +3686,8 @@ class WebBackendHost:
                 session_id=session.session_id,
             )
             return
-        if task is not None and not task.done():
+        session.stopping = True
+        try:
             task.cancel()
             try:
                 await task
@@ -3697,44 +3695,34 @@ class WebBackendHost:
                 pass
             except Exception:
                 log.exception("停止行处理任务异常")
-        # 停止该会话发起的后台任务（agent / bash / powershell 等）
-        if self._bundle is not None:
-            from illusion.ui.runtime import stop_all_tasks
-            await stop_all_tasks(self._bundle, session_ids=[session.session_id])
-        # 清空该会话 tracker 的积压完成通知：stop 后行任务 finally 会触发
-        # _check_post_idle_bg，若不清空，已在停止前完成的后台任务通知会
-        # 驱动 auto_resume 再次调用 LLM（对话"无法终止"的偶发根因）。
-        # （stop_all_tasks 内部 clear 的是共享 bundle 的 tracker，与目标
-        #   会话的 tracker 不是同一个，必须在此处按会话清理。）
-        session_tracker = session.engine._bg_agent_tracker
-        if session_tracker is not None:
-            session_tracker.clear()
-        session.busy = False
-        await self._update_phase(session, "idle")
-        await self._emit(BackendEvent(type="modal_request", modal=None), session_id=session.session_id)
-        from illusion.config.i18n import t as _t
+            session.busy = False
+            await self._update_phase(session, "idle")
+            await self._emit(BackendEvent(type="modal_request", modal=None), session_id=session.session_id)
+            from illusion.config.i18n import t as _t
 
-        stopped_message = _t("task_stopped")
-        await self._emit(
-            BackendEvent(
-                type="transcript_item",
-                item=TranscriptItem(role="system", text=stopped_message),
-            ),
-            session_id=session.session_id,
-        )
-        # 任务终止 toast：终止也可能由终端/其他会话侧触发，用户未必盯着
-        # 当前界面；正文用会话摘要说明停掉的是哪件事
-        await self._emit_toast(
-            "task_stopped",
-            "info",
-            _t("toast_title_task_stopped"),
-            session.summary or stopped_message,
-            session_id=session.session_id,
-        )
-        await self._emit(self._status_snapshot())
-        await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
-        await self._emit(BackendEvent(type="line_complete"), session_id=session.session_id)
-        await self._push_sessions()
+            stopped_message = _t("task_stopped")
+            await self._emit(
+                BackendEvent(
+                    type="transcript_item",
+                    item=TranscriptItem(role="system", text=stopped_message),
+                ),
+                session_id=session.session_id,
+            )
+            # 任务终止 toast：终止也可能由终端/其他会话侧触发，用户未必盯着
+            # 当前界面；正文用会话摘要说明停掉的是哪件事
+            await self._emit_toast(
+                "task_stopped",
+                "info",
+                _t("toast_title_task_stopped"),
+                session.summary or stopped_message,
+                session_id=session.session_id,
+            )
+            await self._emit(self._status_snapshot())
+            await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
+            await self._emit(BackendEvent(type="line_complete"), session_id=session.session_id)
+            await self._push_sessions()
+        finally:
+            session.stopping = False
 
     async def _update_phase(self, session: SessionRuntime, phase: str) -> None:
         """更新会话阶段。

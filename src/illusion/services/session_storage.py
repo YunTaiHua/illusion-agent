@@ -289,11 +289,18 @@ def _is_real_turn_user_record(record: dict[str, Any]) -> bool:
     if not isinstance(message, dict):
         return False
     text = ""
+    has_media = False
     for block in message.get("content") or []:
-        if isinstance(block, dict) and block.get("type") == "text":
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_result":
+            return False
+        if block.get("type") == "media":
+            has_media = True
+        elif block.get("type") == "text":
             text += block.get("text", "")
     text = text.strip()
-    if not text:
+    if not text and not has_media:
         return False
     from illusion.goal.prompts import is_goal_system_message
     from illusion.services.session_reference import is_session_reference_snapshot

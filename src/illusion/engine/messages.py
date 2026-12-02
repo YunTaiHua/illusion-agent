@@ -17,10 +17,13 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from illusion.skills.types import SlashReferences
 
@@ -42,6 +45,44 @@ class SlashResourceBlock(BaseModel):
 
     type: Literal["slash_resource"] = "slash_resource"
     text: str
+
+
+MAX_INPUT_IMAGES = 4
+MAX_INPUT_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_INPUT_IMAGES_BYTES = 8 * 1024 * 1024
+
+
+class ImageAttachment(BaseModel):
+    """用户主动提交的图片快照，不接受客户端指定本机路径。"""
+
+    id: str = Field(min_length=1, max_length=100)
+    filename: str = Field(min_length=1, max_length=255)
+    mime: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    data: str = Field(max_length=4 * ((MAX_INPUT_IMAGE_BYTES + 2) // 3))
+    size: int = Field(default=0, ge=0, le=MAX_INPUT_IMAGE_BYTES)
+
+    @model_validator(mode="after")
+    def validate_image(self) -> ImageAttachment:
+        try:
+            raw = base64.b64decode(self.data, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("Invalid image base64") from exc
+        valid = {
+            "image/png": raw.startswith(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg": raw.startswith(b"\xff\xd8\xff"),
+            "image/gif": raw.startswith((b"GIF87a", b"GIF89a")),
+            "image/webp": raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
+        }
+        if not raw or len(raw) > MAX_INPUT_IMAGE_BYTES or not valid[self.mime]:
+            raise ValueError("Invalid or oversized image")
+        self.size = len(raw)
+        return self
+
+    def to_media_block(self) -> MediaBlock:
+        return MediaBlock(
+            file_path=self.filename, media_type=self.mime, data=self.data,
+            metadata={"attachment_id": self.id, "filename": self.filename, "size": self.size},
+        )
 
 
 class ToolUseBlock(BaseModel):
@@ -357,6 +398,36 @@ class ConversationMessage(BaseModel):
         """
         return "".join(
             block.text for block in self.content if isinstance(block, TextBlock)
+        )
+
+    @property
+    def images(self) -> list[ImageAttachment]:
+        result: list[ImageAttachment] = []
+        for block in self.content:
+            if not isinstance(block, MediaBlock) or not block.data:
+                continue
+            if block.media_type not in SUPPORTED_IMAGE_MEDIA_TYPES:
+                continue
+            result.append(ImageAttachment.model_validate({
+                "id": block.metadata.get("attachment_id") or hashlib.sha256(block.data.encode()).hexdigest()[:24],
+                "filename": block.metadata.get("filename") or block.file_path or "image.png",
+                "mime": "image/jpeg" if block.media_type == "image/jpg" else block.media_type,
+                "data": block.data,
+            }))
+        return result
+
+    @property
+    def is_user_submission(self) -> bool:
+        from illusion.goal.prompts import is_goal_system_message
+        from illusion.services.session_reference import is_session_reference_snapshot
+        from illusion.tasks.types import is_task_notification
+
+        if self.role != "user" or any(isinstance(b, ToolResultBlock) for b in self.content):
+            return False
+        text = self.text.strip()
+        has_media = any(isinstance(b, MediaBlock) for b in self.content)
+        return bool(text or has_media) and not (
+            is_task_notification(text) or is_goal_system_message(text) or is_session_reference_snapshot(text)
         )
 
     def for_model(self) -> ConversationMessage:

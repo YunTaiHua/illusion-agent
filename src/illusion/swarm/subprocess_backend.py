@@ -119,7 +119,7 @@ class SubprocessBackend:
 
         manager = get_task_manager()
         try:
-            await manager.stop_task(task_id)
+            await manager.stop_task(task_id, reason="session_closed")
         except ValueError as exc:
             logger.debug("[SubprocessBackend] stop_task for %s: %s", task_id, exc)
         finally:

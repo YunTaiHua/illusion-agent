@@ -61,7 +61,12 @@ from illusion.commands.registry import CommandRegistry
 from illusion.config import load_settings
 from illusion.config.settings import Settings
 from illusion.engine import QueryEngine
-from illusion.engine.messages import ConversationMessage, ToolResultBlock, ToolUseBlock
+from illusion.engine.messages import (
+    ConversationMessage,
+    ImageAttachment,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 from illusion.engine.query import BackgroundAgentTracker, MaxTurnsExceeded
 from illusion.engine.stream_events import StreamEvent
 from illusion.goal.manager import GoalManager
@@ -238,10 +243,19 @@ def build_session_engine(
     # 会话专属 query_engine / bg_agent_tracker 由新引擎自身提供
     tool_metadata = dict(bundle.engine.tool_metadata)
     tool_metadata["session_id"] = session_id
+    # 每个会话持有独立检查器：计划模式等会话级覆盖不能经共享实例
+    # 泄漏到同一工作区的其他会话
+    session_checker = PermissionChecker(settings.permission)
+    session_checker.sync_sandbox_restrictions(
+        settings.sandbox, working_directory=bundle.cwd
+    )
+    from illusion.config.plan_file import apply_saved_plan_state
+
+    apply_saved_plan_state(session_checker, bundle.cwd, session_id)
     engine = QueryEngine(
         api_client=bundle.api_client,
         tool_registry=bundle.tool_registry,
-        permission_checker=bundle.engine.permission_checker,
+        permission_checker=session_checker,
         cwd=bundle.cwd,
         model=settings.active_model_name,
         system_prompt=bundle.engine.system_prompt,
@@ -317,11 +331,24 @@ def _on_task_complete(
         agent_type_display,
         format_task_notification,
     )
+    from illusion.tasks.types import task_status_text
+
+    if task.type == "in_process_agent" and task.completion_handled_by_callback:
+        return
+    if task.status == "killed":
+        agent_id = task.metadata.get("agent_id", task_id)
+        killed_notification = format_task_notification(TaskNotification(
+            task_id=agent_id, status=task.status, summary=task.description,
+            task_name=task.metadata.get("name") or task.description,
+            result=task_status_text(task), termination_reason=task.termination_reason,
+        ))
+        tracker.defer_notification(agent_id, killed_notification)
+        return
 
     # 读取任务实际输出（从 output_file 或内存 result）
     result_text = ""
     try:
-        if task.type == "in_process_agent" and task.result:
+        if task.result:
             result_text = task.result
         elif task.output_file:
             content = task.output_file.read_text(encoding="utf-8", errors="replace")
@@ -329,13 +356,11 @@ def _on_task_complete(
     except OSError:
         pass
 
-    if task.type in {"local_agent", "remote_agent", "in_process_teammate"}:
+    if task.status == "failed":
+        result_text = f"{task_status_text(task)}\n\n{result_text}".rstrip()
+
+    if task.type in {"local_agent", "remote_agent", "in_process_teammate", "in_process_agent"}:
         agent_id = task.metadata.get("agent_id", task_id)
-        # 被用户停止（killed）的任务不注入通知：stop 结果对 LLM 无意义，
-        # 且会触发 _auto_resume_bg 自动恢复，导致 Ctrl+X 后 LLM 被无意义调用
-        if task.status == "killed":
-            tracker.discard(agent_id)
-            return
         # task_name 格式：任务名 · agent类型（PascalCase，与 /agent 列表一致），
         # 类型为空时默认 "GeneralPurpose"
         task_name_raw = task.metadata.get("name") or task.description or ""
@@ -348,14 +373,11 @@ def _on_task_complete(
             task_name=task_name,
             result=result_text or None,
             usage=None,
+            termination_reason=task.termination_reason,
         )
         notification_xml = format_task_notification(notification)
         tracker.notify_completed(agent_id, notification_xml)
     elif task.type == "local_bash":
-        # 被用户停止（killed）的任务不注入通知（同上）
-        if task.status == "killed":
-            tracker.discard(task_id)
-            return
         # 后台 Bash/PowerShell 命令完成后通知 LLM
         summary = f'Background command "{task.description}" {task.status}'
         if task.return_code is not None:
@@ -369,9 +391,18 @@ def _on_task_complete(
             task_name=task_name,
             result=result_text or None,
             usage=None,
+            termination_reason=task.termination_reason,
         )
         notification_xml = format_task_notification(notification)
         tracker.notify_completed(task_id, notification_xml)
+
+
+def _on_task_restart(
+    task_id: str, task: TaskRecord, tracker: BackgroundAgentTracker,
+) -> None:
+    """续聊重启的 agent 重新登记，允许新一代完成通知通过。"""
+    del task_id
+    tracker.register(str(task.metadata.get("agent_id") or task.id))
 
 
 def _build_system_prompt_with_append(
@@ -755,6 +786,9 @@ async def build_runtime(
     # 创建权限检查器并同步沙箱限制
     permission_checker = PermissionChecker(settings.permission)
     permission_checker.sync_sandbox_restrictions(settings.sandbox, working_directory=cwd)
+    from illusion.config.plan_file import apply_saved_plan_state
+
+    apply_saved_plan_state(permission_checker, cwd, session_id)
 
     # 创建查询引擎
     engine = QueryEngine(
@@ -795,6 +829,16 @@ async def build_runtime(
             load_settings().merge_cli_overrides(**settings_overrides).get_model_capabilities()
         ),
     )
+    # 启动时若会话处于计划模式（CLI 或持久化状态），系统提示词需与
+    # 实际检查器一致；初始 prompt 在 checker 建立前构建，这里补一次。
+    from illusion.permissions.modes import PermissionMode
+
+    if permission_checker.effective_mode == PermissionMode.PLAN:
+        engine.set_system_prompt(build_runtime_system_prompt(
+            settings, cwd=cwd, latest_user_prompt=prompt, channel_hint=channel_hint,
+            permission_mode=permission_checker.effective_mode,
+            plan_session_id=session_id,
+        ))
     # 将引擎自身添加到工具元数据中，供子 agent 使用
     engine._tool_metadata["query_engine"] = engine
     # 将后台代理追踪器添加到工具元数据中，供 AgentTool 使用
@@ -810,6 +854,9 @@ async def build_runtime(
 
     from illusion.tasks.manager import get_task_manager
     get_task_manager().on_task_complete = _on_task_complete_callback
+    get_task_manager().on_task_restart = (
+        lambda task_id, task: _on_task_restart(task_id, task, engine._bg_agent_tracker)
+    )
     # 从保存的会话恢复消息（如果提供）
     if restore_messages:
         restored = [
@@ -1050,7 +1097,7 @@ def sync_app_state(bundle: RuntimeBundle) -> None:
     usage = bundle.engine.total_usage
     bundle.app_state.set(
         model=settings.active_model_name,
-        permission_mode=settings.permission.mode.value,
+        permission_mode=bundle.engine.permission_checker.effective_mode.value,
         ui_language=settings.ui_language,
         cwd=bundle.cwd,
         auth_status=auth_status(settings),
@@ -1205,7 +1252,7 @@ def _update_session_meta(bundle: RuntimeBundle) -> None:
     settings = bundle.current_settings()
     summary = ""
     for msg in bundle.engine.messages:
-        if msg.role == "user" and msg.text.strip():
+        if msg.is_user_submission:
             # 跳过后台任务完成通知、goal harness 注入消息与会话引用快照
             # （避免成为会话摘要）。
             # 命令从不进入 engine.messages（handle_line 命令分支直接拦截），
@@ -1217,7 +1264,7 @@ def _update_session_meta(bundle: RuntimeBundle) -> None:
                 or is_session_reference_snapshot(msg.text)
             ):
                 continue
-            summary = msg.text.strip()[:80]
+            summary = (msg.text.strip() or "[Image attachment]")[:80]
             break
     # 回退：首条真实用户消息不存在（如 goal 注入消息开局）时摘要为空，
     # 用当前 goal 的 objective 兜底，避免会话列表标题为空
@@ -1229,16 +1276,7 @@ def _update_session_meta(bundle: RuntimeBundle) -> None:
     # 一轮对话 = 一个用户输入 + 一个或多个 assistant 回复（含工具调用的中间回复）。
     # /goal 命令原文已作为真实 user 消息入库（record_goal_command），计入轮次；
     # goal 自动续跑的 <goal_round> 注入消息非用户输入，不再单独加成
-    from illusion.engine.messages import ToolResultBlock
-    turn_count = sum(
-        1 for m in bundle.engine.messages
-        if m.role == "user"
-        and not any(isinstance(b, ToolResultBlock) for b in m.content)
-        and m.text.strip()
-        and not is_task_notification(m.text)
-        and not is_goal_system_message(m.text)
-        and not is_session_reference_snapshot(m.text)
-    )
+    turn_count = sum(m.is_user_submission for m in bundle.engine.messages)
     # 保留原始 created_at（首次调用时不存在则用当前时间）
     existing = read_meta_from(session_dir, session_id) or {}
     created_at = existing.get("created_at", time.time())
@@ -1275,6 +1313,8 @@ async def handle_line(
     treat_as_text: bool = False,
     slash_input_end: int | None = None,
     user_submission_emitter: Callable[[SlashReferences], Awaitable[None]] | None = None,
+    images: list[ImageAttachment] | None = None,
+    rewind_images_emitter: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
 ) -> bool:
     """处理提交的一行输入（用于无头或 TUI 渲染）。
 
@@ -1362,6 +1402,7 @@ async def handle_line(
             result, print_system, clear_output, render_event,
             replay_transcript_item, command_result_emitter,
             replace_transcript_items, rewind_restored_emitter,
+            rewind_images_emitter=rewind_images_emitter,
         )
         if result.restored_session_id:
             bundle.session_id = result.restored_session_id
@@ -1383,6 +1424,8 @@ async def handle_line(
                 cwd=bundle.cwd,
                 latest_user_prompt=_last_user_text(bundle.engine.messages),
                 channel_hint=bundle.channel_hint,
+                permission_mode=bundle.engine.permission_checker.effective_mode,
+                plan_session_id=bundle.engine.session_id or None,
             )
             for ctx in bundle.hook_additional_contexts:
                 if ctx:
@@ -1430,7 +1473,11 @@ async def handle_line(
     # 用户原文和模型资源保持独立：引用、钩子和会话转录使用原文。
     settings = bundle.current_settings()
     bundle.engine.set_max_turns(settings.max_turns)
-    system_prompt = build_runtime_system_prompt(settings, cwd=bundle.cwd, latest_user_prompt=line, channel_hint=bundle.channel_hint)
+    system_prompt = build_runtime_system_prompt(
+        settings, cwd=bundle.cwd, latest_user_prompt=line, channel_hint=bundle.channel_hint,
+        permission_mode=bundle.engine.permission_checker.effective_mode,
+        plan_session_id=bundle.engine.session_id or None,
+    )
     # 追加钩子注入的 additionalContext
     for ctx in bundle.hook_additional_contexts:
         if ctx:
@@ -1439,6 +1486,7 @@ async def handle_line(
     try:
         async for event in bundle.engine.submit_message(
             line, slash_context=slash_context, slash_references=submission.references,
+            images=images,
         ):
             await render_event(event)
     except MaxTurnsExceeded as exc:
@@ -1479,7 +1527,7 @@ async def stop_all_tasks(
         ]
     for t in running:
         try:
-            await manager.stop_task(t.id)
+            await manager.stop_task(t.id, reason="session_closed" if session_ids is not None else "user_stop")
         except Exception:
             import logging
             logging.getLogger(__name__).exception("停止任务 %s 时出错", t.id)
@@ -1521,6 +1569,8 @@ async def handle_background_completions(
         cwd=bundle.cwd,
         latest_user_prompt=_last_user_text(bundle.engine.messages),
         channel_hint=bundle.channel_hint,
+        permission_mode=bundle.engine.permission_checker.effective_mode,
+        plan_session_id=bundle.engine.session_id or None,
     )
     # 追加钩子注入的 additionalContext
     for ctx in bundle.hook_additional_contexts:
@@ -1541,6 +1591,8 @@ async def handle_background_completions(
 def user_replay_item(message: ConversationMessage) -> dict[str, Any]:
     """重放发送时的原文和激活拼写，仅旧记录回退到前端当前目录。"""
     item: dict[str, Any] = {"role": "user", "text": message.text}
+    if message.images:
+        item["images"] = [image.model_dump() for image in message.images]
     if message.slash_references is not None:
         item["slash_references"] = message.slash_references
     return item
@@ -1555,6 +1607,8 @@ async def _render_command_result(
 	command_result_emitter: CommandResultEmitter | None = None,
 	replace_transcript_items: ReplaceTranscriptItems | None = None,
 	rewind_restored_emitter: Callable[[str], Awaitable[None]] | None = None,
+	*,
+	rewind_images_emitter: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
 ) -> None:
 	"""渲染命令执行结果。
 
@@ -1571,8 +1625,11 @@ async def _render_command_result(
 	# rewind 被回退的 user 消息：通知前端回填输入框（重新编辑）。
 	# 必须在分支前调用——rewind 返回 replay_messages（回退后的消息），
 	# 会命中下方 replay 分支并提前 return，末尾调用会被跳过。
-	if result.rewind_restored_text and rewind_restored_emitter is not None:
-		await rewind_restored_emitter(result.rewind_restored_text)
+	if result.rewind_restored_text is not None:
+		if rewind_images_emitter is not None:
+			await rewind_images_emitter(result.rewind_restored_text, result.rewind_restored_images or [])
+		elif rewind_restored_emitter is not None:
+			await rewind_restored_emitter(result.rewind_restored_text)
 
 	if result.replay_messages and replace_transcript_items is not None:
 		from illusion.engine.messages import ToolResultBlock, ToolUseBlock
@@ -1593,12 +1650,7 @@ async def _render_command_result(
 			if msg.role == "user":
 				# 跳过后台任务完成通知、goal harness 注入消息与会话引用快照：
 				# 仅注入 LLM，不参与前端重放渲染
-				if (
-					msg.text.strip()
-					and not is_task_notification(msg.text)
-					and not is_goal_system_message(msg.text)
-					and not is_session_reference_snapshot(msg.text)
-				):
+				if msg.is_user_submission:
 					replay_items.append(user_replay_item(msg))
 				for block in msg.content:
 					if isinstance(block, ToolResultBlock):
@@ -1665,12 +1717,7 @@ async def _render_command_result(
 				if msg.role == "user":
 					# 跳过后台任务完成通知、goal harness 注入消息与会话引用快照：
 					# 仅注入 LLM，不参与前端重放渲染
-					if (
-						msg.text.strip()
-						and not is_task_notification(msg.text)
-						and not is_goal_system_message(msg.text)
-						and not is_session_reference_snapshot(msg.text)
-					):
+					if msg.is_user_submission:
 						if replay_transcript_item is not None:
 							await replay_transcript_item(user_replay_item(msg))
 						else:

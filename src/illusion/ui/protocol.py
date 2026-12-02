@@ -30,8 +30,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from illusion.engine.messages import MAX_INPUT_IMAGES, MAX_INPUT_IMAGES_BYTES, ImageAttachment
 from illusion.mcp.types import McpConnectionStatus
 from illusion.state.app_state import AppState
 from illusion.tasks.types import TaskRecord, to_task_display_status
@@ -93,8 +94,10 @@ class FrontendRequest(BaseModel):
         "web_request_file_tree",
         "web_request_git_status",
         "web_read_file",
+        "web_read_media",
         "web_file_diff",
         "web_request_agent_tasks",
+        "web_stop_task",
         "web_request_session_files",
         "web_read_session_file",
         "web_request_file_mentions",
@@ -132,6 +135,16 @@ class FrontendRequest(BaseModel):
         # === 七大扩展模块启停开关（设置页 plugin/skill/command/rule/hook/mcp/agent Tab）===
         "web_module_toggle",
     ]
+    images: list[ImageAttachment] = Field(default_factory=list, max_length=MAX_INPUT_IMAGES)
+
+    @model_validator(mode="after")
+    def validate_image_budget(self) -> FrontendRequest:
+        if sum(image.size for image in self.images) > MAX_INPUT_IMAGES_BYTES:
+            raise ValueError("Image attachments exceed 8 MiB total limit")
+        if self.images and self.type != "submit_line":
+            raise ValueError("Images are only accepted with user submissions")
+        return self
+
     line: str | None = None
     command: str | None = None
     value: str | None = None
@@ -165,6 +178,9 @@ class FrontendRequest(BaseModel):
     path: str | None = None
     # web_request_file_mentions 专属：@ 提及补全的查询串（@ 后、光标前的路径片段）
     query: str | None = None
+    task_id: str | None = None
+    # web_read_media 专属：文档所在目录（相对媒体路径的解析基准）
+    doc_dir: str | None = None
     # submit_line 专属：为 True 时跳过命令注册表，直接当 user 消息提交给 LLM
     treat_as_text: bool | None = None
     # === agent 向导专属字段 ===
@@ -226,6 +242,7 @@ class TranscriptItem(BaseModel):
     reasoning: str | None = None
     tool_use_id: str | None = None
     media: TranscriptMedia | None = None
+    images: list[ImageAttachment] = Field(default_factory=list)
     # 新增：并行分组支持
     message_id: str | None = None
     # 新增：会话快照恢复标记
@@ -341,7 +358,9 @@ class BackendEvent(BaseModel):
         "web_file_tree",
         "web_git_status",
         "web_file_content",
+        "web_media_content",
         "web_agent_tasks",
+        "web_task_stopped",
         "web_session_files",
         "web_file_mentions",
         "web_restore_started",
@@ -408,6 +427,7 @@ class BackendEvent(BaseModel):
     rewind_to_index: int | None = None
     # === rewind / 会话回退事件字段 ===
     restored_text: str | None = None                    # session_rewind 携带的被回退 user 消息（回填输入框）
+    restored_images: list[ImageAttachment] | None = None
 
     # === web_* 推送事件字段 ===
     session_id: str | None = None                       # web_restore_started/completed 的会话 ID
@@ -431,7 +451,9 @@ class BackendEvent(BaseModel):
     web_file_tree: dict[str, Any] | None = None         # web_file_tree 推送的目录条目（path + entries）
     web_git_status: dict[str, Any] | None = None        # web_git_status 推送的 Git 快照（branch/upstream/files）
     web_file_content: dict[str, Any] | None = None      # web_file_content 推送的文件内容（预览）
+    web_media_content: dict[str, Any] | None = None     # web_read_media 推送的嵌入媒体资源
     web_agent_tasks: list[dict[str, Any]] | None = None # web_agent_tasks 推送的智能体与后台任务列表
+    task_id: str | None = None
     web_session_files: list[dict[str, Any]] | None = None  # web_session_files 推送的会话内修改文件列表（会话文件区块）
     web_file_mentions: dict[str, Any] | None = None     # web_file_mentions 推送的 @ 提及补全候选（query + candidates）
     # === 分页恢复（长会话左侧轮次导航数据源）===

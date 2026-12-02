@@ -71,8 +71,9 @@ Ensure your plan is complete and unambiguous:
 
         from illusion.config.plan_file import DEFAULT_SESSION_ID, get_plan, get_plan_file_path
 
+        session_id = str(context.metadata.get("session_id") or DEFAULT_SESSION_ID)
         # 1. 读取计划文件
-        plan_content = get_plan(DEFAULT_SESSION_ID)
+        plan_content = get_plan(session_id)
         if not plan_content:
             return ToolResult(
                 output="No plan file found. Write your plan to the plan file first.",
@@ -80,17 +81,19 @@ Ensure your plan is complete and unambiguous:
             )
 
         # 2. 获取计划文件路径（用于退出消息引用）
-        plan_path = get_plan_file_path(DEFAULT_SESSION_ID)
+        plan_path = get_plan_file_path(session_id)
 
-        # 3. 恢复权限模式（恢复到进入计划模式之前的模式）
-        settings = load_settings()
+        # 3. 恢复会话权限模式（计划模式不写入全局设置）
         checker = context.metadata.get("permission_checker")
         if checker:
             checker.restore_mode()
-            settings.permission.mode = checker.current_mode
+            from illusion.config.plan_file import save_plan_state
+
+            save_plan_state(context.cwd, session_id, active=False)
         else:
+            settings = load_settings()
             settings.permission.mode = PermissionMode.DEFAULT
-        save_settings(settings)
+            save_settings(settings)
 
         # 4. 调用审批回调
         plan_approval_prompt: Any = context.metadata.get("plan_approval_prompt")
@@ -120,11 +123,11 @@ Ensure your plan is complete and unambiguous:
             )
         else:
             # 用户拒绝：切回计划模式，重新注册计划文件路径以便继续修改
-            settings = load_settings()
-            settings.permission.mode = PermissionMode.PLAN
-            save_settings(settings)
             if checker:
-                checker.set_mode(PermissionMode.PLAN)
-                checker.set_plan_file(plan_path)
+                checker.enter_plan(str(plan_path))
+                from illusion.config.plan_file import save_plan_state
+
+                save_plan_state(context.cwd, session_id, active=True,
+                                pre_mode=checker.pre_plan_mode.value)
             reason = feedback or _t("User rejected the plan.")
             return ToolResult(output=reason, is_error=True)

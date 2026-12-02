@@ -86,21 +86,19 @@ def test_file_write_tool_uses_asyncio_to_thread():
 
 
 def test_bash_tool_background_uses_to_thread_for_io():
-    """BashTool 后台任务中文件追加写入应通过 asyncio.to_thread 完成。"""
-    # 模块级 _append_chunk 助手存在
-    assert hasattr(bash_tool, "_append_chunk")
-    src = _src(bash_tool.BashTool.execute)
-    # 在锁内调用 asyncio.to_thread(_append_chunk, ...)
-    assert "asyncio.to_thread(_append_chunk" in src
-    assert "asyncio.to_thread(record.output_file.write_text" in src
+    """BashTool 后台任务交给 manager 统一落盘，写入通过 asyncio.to_thread 完成。"""
+    from illusion.tasks.manager import BackgroundTaskManager
+
+    assert "register_shell_process" in _src(bash_tool.BashTool.execute)
+    assert "asyncio.to_thread(self._append_output" in _src(BackgroundTaskManager._copy_output)
 
 
 def test_powershell_tool_background_uses_to_thread_for_io():
-    """PowerShellTool 后台任务中文件追加写入应通过 asyncio.to_thread 完成。"""
-    assert hasattr(powershell_tool, "_append_chunk")
-    src = _src(powershell_tool.PowerShellTool.execute)
-    assert "asyncio.to_thread(_append_chunk" in src
-    assert "asyncio.to_thread(record.output_file.write_text" in src
+    """PowerShellTool 后台任务交给 manager 统一落盘，写入通过 asyncio.to_thread 完成。"""
+    from illusion.tasks.manager import BackgroundTaskManager
+
+    assert "register_shell_process" in _src(powershell_tool.PowerShellTool.execute)
+    assert "asyncio.to_thread(self._append_output" in _src(BackgroundTaskManager._copy_output)
 
 
 def test_bash_tool_no_sync_file_open_in_lock():
@@ -366,16 +364,17 @@ async def test_bash_background_writes_use_to_thread(tmp_path: Path, monkeypatch)
 
     from illusion.engine.query import BackgroundAgentTracker
 
-    # 拦截 asyncio.to_thread 调用，记录 _append_chunk 的调用次数
-    real_to_thread = _asyncio.to_thread
-    append_calls: list[int] = []
+    import threading
+    from illusion.tasks.manager import BackgroundTaskManager
 
-    async def fake_to_thread(fn, *args, **kwargs):
-        if getattr(fn, "__name__", "") == "_append_chunk":
-            append_calls.append(len(args))
-        return await real_to_thread(fn, *args, **kwargs)
+    real_append = BackgroundTaskManager._append_output
+    append_threads: list[threading.Thread] = []
 
-    monkeypatch.setattr("illusion.tools.bash_tool.asyncio.to_thread", fake_to_thread)
+    def record_append(path, chunk):
+        append_threads.append(threading.current_thread())
+        real_append(path, chunk)
+
+    monkeypatch.setattr(BackgroundTaskManager, "_append_output", staticmethod(record_append))
 
     tracker = BackgroundAgentTracker()
     context = ToolExecutionContext(
@@ -402,5 +401,31 @@ async def test_bash_background_writes_use_to_thread(tmp_path: Path, monkeypatch)
         except _asyncio.TimeoutError:
             pass
 
-    # 至少调用过一次 _append_chunk（写入 stdout 字节）
-    assert len(append_calls) > 0, "后台任务应通过 asyncio.to_thread 调用 _append_chunk"
+    assert append_threads, "后台任务应写入输出文件"
+    assert all(thread is not threading.main_thread() for thread in append_threads),         "输出写入必须在线程池执行，不能阻塞事件循环"
+
+
+@pytest.mark.asyncio
+async def test_background_bash_stamps_owner_session(tmp_path: Path):
+    """后台 bash 经 manager 注册时必须真实写入 owner_session_id。"""
+    import sys
+    if sys.platform == "win32":
+        from illusion.utils.shell import _resolve_windows_bash
+        if not _resolve_windows_bash():
+            pytest.skip("bash is not available on this Windows machine")
+
+    from illusion.tasks.manager import get_task_manager, session_owner_ctx
+
+    token = session_owner_ctx.set("session-owner-test")
+    try:
+        result = await BashTool().execute(
+            BashToolInput(command="echo owner", run_in_background=True),
+            ToolExecutionContext(cwd=tmp_path),
+        )
+    finally:
+        session_owner_ctx.reset(token)
+    assert result.is_error is False
+    task_id = result.output.split("task_id=", 1)[1].split(")")[0].strip()
+    record = get_task_manager().get_task(task_id)
+    assert record is not None
+    assert record.metadata.get("owner_session_id") == "session-owner-test"

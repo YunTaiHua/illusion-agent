@@ -233,3 +233,47 @@ async def test_agent_tool_inherits_parent_tool_metadata(tmp_path: Path, monkeypa
     # 活字典引用（非拷贝）：热切换写入同一字典后子 agent 立即可见
     assert inherited is engine._tool_metadata
     assert "browser_manager" in inherited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [True, False])
+async def test_agent_cancellation_reason_and_notification(tmp_path, monkeypatch, manual):
+    from illusion.engine.query import BackgroundAgentTracker
+    from illusion.tasks.manager import get_task_manager
+    from illusion.swarm.agent_executor import parse_task_notification
+
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    started = asyncio.Event()
+
+    async def run(config, query_context, parent_registry, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
+    context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
+    tracker = BackgroundAgentTracker()
+    context.metadata["bg_agent_tracker"] = tracker
+    context.metadata["tool_use_id"] = "source-call"
+    await AgentTool().execute(AgentToolInput(description="review", prompt="review", run_in_background=True), context)
+    manager = get_task_manager()
+    record = manager.list_tasks()[0]
+    await started.wait()
+    execution = record.async_task
+    if manual:
+        await manager.stop_task(record.id)
+        assert record.status == "killed"
+        assert record.termination_reason == "user_stop"
+        assert not tracker.has_completions()
+        notifications = tracker.drain_deferred()
+    else:
+        execution.cancel()
+        await asyncio.gather(execution, return_exceptions=True)
+        assert record.status == "failed"
+        assert record.termination_reason == "cancelled"
+        notifications = tracker.drain_now()
+    assert record.metadata["source_tool_use_id"] == "source-call"
+    assert len(notifications) == 1
+    notification = parse_task_notification(notifications[0].notification_xml)
+    assert notification.status == record.status
+    assert notification.termination_reason == record.termination_reason
+    assert "Termination reason:" in notification.result

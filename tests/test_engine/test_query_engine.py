@@ -123,6 +123,37 @@ async def test_query_engine_plain_text_reply(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_deferred_user_stop_is_visible_on_next_query(tmp_path):
+    captured = []
+
+    class Client(StaticApiClient):
+        async def stream_message(self, request):
+            captured.append([message.text for message in request.messages])
+            async for event in super().stream_message(request):
+                yield event
+
+    engine = QueryEngine(
+        api_client=Client("Understood"), tool_registry=create_default_tool_registry(),
+        permission_checker=PermissionChecker(PermissionSettings()), cwd=tmp_path,
+        model="test-model", system_prompt="system",
+    )
+    tracker = engine._bg_agent_tracker
+    tracker.register("stopped-task")
+    tracker.defer_notification("stopped-task", (
+        "<task-notification><task-id>stopped-task</task-id><status>killed</status>"
+        "<summary>review</summary><termination-reason>user_stop</termination-reason>"
+        "<result>Stopped by the user</result></task-notification>"
+    ))
+    assert not tracker.has_completions()
+    assert not captured
+    events = [event async for event in engine.submit_message("what happened?")]
+    assert len(captured) == 1
+    assert any("Stopped by the user" in text for text in captured[0])
+    assert not tracker.drain_deferred()
+    assert isinstance(events[-1], AssistantTurnComplete)
+
+
+@pytest.mark.asyncio
 async def test_query_engine_emits_reasoning_delta(tmp_path: Path):
     engine = QueryEngine(
         api_client=ReasoningDeltaApiClient(),

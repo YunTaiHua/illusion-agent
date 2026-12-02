@@ -143,9 +143,10 @@ async def test_agent_task_still_notified(tmp_path: Path) -> None:
     assert "agent work" in xml
 
 
-def test_unrelated_task_type_is_ignored(tmp_path: Path) -> None:
-    """其他任务类型（如 in_process_agent）不应触发通知。"""
-    task_id = "inproc_1"
+@pytest.mark.asyncio
+async def test_in_process_agent_without_callback_falls_back_to_notification(tmp_path: Path) -> None:
+    """没有注册 completion callback 的 in_process_agent 由 manager 兜底通知。"""
+    task_id = "ainproc01"
     record = TaskRecord(
         id=task_id,
         type="in_process_agent",
@@ -161,5 +162,29 @@ def test_unrelated_task_type_is_ignored(tmp_path: Path) -> None:
 
     _on_task_complete(task_id, record, tracker)
 
-    # 没有通知被注入
+    completions = await tracker.wait_for_completion()
+    assert len(completions) == 1
+    assert "<status>completed</status>" in completions[0].notification_xml
+
+
+@pytest.mark.asyncio
+async def test_in_process_agent_handled_by_callback_is_not_duplicated(tmp_path: Path) -> None:
+    """agent_tool 已注册回调时，manager 全局回调不得重复通知。"""
+    task_id = "ainproc02"
+    record = TaskRecord(
+        id=task_id,
+        type="in_process_agent",
+        status="completed",
+        description="in-proc",
+        cwd=str(tmp_path),
+        output_file=tmp_path / f"{task_id}.log",
+        created_at=time.time(),
+        completion_handled_by_callback=True,
+    )
+
+    tracker = BackgroundAgentTracker()
+    tracker.register(task_id)
+
+    _on_task_complete(task_id, record, tracker)
+
     assert tracker._completions == []

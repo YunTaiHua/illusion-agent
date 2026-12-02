@@ -26,7 +26,8 @@ import {
   useState,
 } from "react";
 import { t, type UiLanguage } from "../i18n";
-import type { FileMentionCandidate } from "../types/protocol";
+import type { FileMentionCandidate, ImageAttachment } from "../types/protocol";
+import ImageAttachments from "./ImageAttachments";
 import { CompactToolsContext } from "../hooks/useCompactTools";
 import { highlightMentions, SlashCatalogContext } from "../utils/mention";
 import {
@@ -176,8 +177,11 @@ interface PromptInputProps {
   busy: boolean;
   /** 停止请求已发送、等待后端终止确认（终止过程可能有 1-2s 延迟，按钮显示旋转动画） */
   stopping?: boolean;
-  /** 是否有运行中的后台任务（agent / bash / powershell 等，空闲时也可停止） */
-  hasActiveTasks?: boolean;
+  images?: readonly ImageAttachment[];
+  imagesReading?: boolean;
+  imageError?: string;
+  onImageFiles?: (files: readonly File[]) => void;
+  onRemoveImage?: (id: string) => void;
   /** 是否已连接 */
   connected: boolean;
   /** 提交回调 */
@@ -247,7 +251,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       lang,
       busy,
       stopping,
-      hasActiveTasks,
+      images = [], imagesReading, imageError, onImageFiles, onRemoveImage,
       connected,
       onSubmit,
       onStop,
@@ -344,6 +348,8 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
     const selectedCommandRef = useRef<HTMLButtonElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const [draggingImages, setDraggingImages] = useState(false);
+    const hasAttachments = images.length > 0 || !!webElementContexts?.length;
     // 欢迎界面目录为空：必须先在目录按钮中选定目录（新建会话）才能开始对话，
     // 此时禁用发送，避免在未指定工作区时发空会话消息（handleKeyDown/发送按钮共用）
     const noWorkspaceOnWelcome = welcomeVisible === true && !activeCwd;
@@ -615,6 +621,12 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
     const handlePaste = useCallback(
       (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
         if (composing) return;
+        const files = Array.from(e.clipboardData.files);
+        if (files.length && onImageFiles) {
+          e.preventDefault();
+          onImageFiles(files);
+          return;
+        }
         const ta = e.currentTarget;
         const raw = e.clipboardData.getData("text/plain");
         if (!raw) return;
@@ -631,7 +643,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         onMenuOpen(null);
         setSlashDismissed(false);
       },
-      [value, onMenuOpen, composing],
+      [value, onMenuOpen, composing, onImageFiles],
     );
 
     const selectCommand = useCallback(
@@ -768,7 +780,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
           // 未知斜杠（如 /resume）与普通文本仍禁止，避免向忙碌中的会话注入正文
           if (busy && !builtinForLine(value, catalog)) return;
           const line = value.trim();
-          if (!line) return;
+          if ((!line && !hasAttachments) || imagesReading) return;
           if (noWorkspaceOnWelcome) return; // 欢迎界面未选目录时禁止发送
           onSubmit(line);
           // 始终清空输入框（包括 B 指令触发 inline popup 的情况）
@@ -801,6 +813,8 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         applyMention,
         catalog,
         composing,
+        hasAttachments,
+        imagesReading,
       ],
     );
 
@@ -820,13 +834,9 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         onStop();
         return;
       }
-      if (hasActiveTasks && !value.trim()) {
-        onStop();
-        return;
-      }
-      if (!connected) return;
+      if (!connected || imagesReading) return;
       const line = value.trim();
-      if (!line) return;
+      if (!line && !hasAttachments) return;
       if (noWorkspaceOnWelcome) return; // 欢迎界面未选目录时禁止发送
       onSubmit(line);
       setValue("");
@@ -836,12 +846,16 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
     };
 
     const showInline = !plusOpen && inlineOptions && inlineOptions.options.length > 0;
-    // 发送按钮状态：停止（busy 或后台任务+空输入）｜空输入灰色（不可发送）｜正常发送
-    const isStopState = busy || (hasActiveTasks && !value.trim());
-    const isIdleEmpty = !value.trim() && !busy && !stopping && !isStopState;
+    const isStopState = busy;
+    const isIdleEmpty = !value.trim() && !hasAttachments && !busy && !stopping;
 
     return (
-      <div className="relative px-3 pt-3" ref={containerRef}>
+      <div className={`relative px-3 pt-3 rounded-3xl ${draggingImages ? 'ring-2 ring-primary/40' : ''}`} ref={containerRef}
+        onDragOver={e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setDraggingImages(true); } }}
+        onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDraggingImages(false); }}
+        onDrop={e => { setDraggingImages(false); if (e.dataTransfer.files.length) { e.preventDefault(); onImageFiles?.(Array.from(e.dataTransfer.files)); } }}>
+        <ImageAttachments images={images} lang={lang} onRemove={onRemoveImage} />
+        {imageError && <div role="alert" className="px-2 py-1 text-xs text-danger">{imageError}</div>}
         {/* 内联选项 */}
         {showInline && (
           <div className="absolute bottom-full left-3 right-3 mb-1 bg-surface-card-alt border border-border-medium rounded-2xl max-h-64 overflow-y-auto p-1 z-20 dropdown-scroll dropdown-panel">
@@ -1081,7 +1095,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
             <button
               onClick={handleSend}
               disabled={
-                (!connected && !busy) || stopping || noWorkspaceOnWelcome
+                (!connected && !busy) || stopping || noWorkspaceOnWelcome || (!busy && (imagesReading || isIdleEmpty))
               }
               className={`shrink-0 w-8 h-8 flex items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                 stopping

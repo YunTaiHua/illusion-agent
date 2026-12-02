@@ -37,7 +37,9 @@ import type { SetupTabKey } from './components/SetupForm';
 import type { ModuleToggleKind } from './components/ExtensionModulesTab';
 import { GoalBar } from './components/GoalBar';
 import { ToastMarkdown } from './components/ToastMarkdown';
-import type { GoalStatus, PluginSnapshot } from './types/protocol';
+import type { GoalStatus, PluginSnapshot, UserSubmission } from './types/protocol';
+import { useImageAttachments } from './hooks/useImageAttachments';
+import { MediaResolveContext } from './components/MarkdownContent';
 import { PICK_ELEMENT_SCRIPT } from './lib/webElementPickerScript';
 import {
   buildPromptWithWebElementContexts,
@@ -304,6 +306,7 @@ export default function App() {
     if (payload) dispatchWebElementContextAddToChat(payload);
   }, [toElementPayload]);
   // composer 拾取附件（pill）：悬停展开详情、可单条/整组移除；提交时序列化
+  const imageAttachments = useImageAttachments(`${pickWorkspacePath}\0${session.activeSessionId ?? ''}`, lang);
   const webElementContexts = useWebElementContexts({
     workspacePath: pickWorkspacePath,
     scopeId: session.activeSessionId,
@@ -431,6 +434,17 @@ export default function App() {
   // 左栏宽度固定（不允许拖动调整宽度），仅保留折叠/展开能力
   const sidebarWidth = 280;
   const [rightPanelWidth, setRightPanelWidth] = useState(260);
+  // 正在终止的后台任务（回执前禁用按钮，避免重复点击）
+  const [stoppingTaskIds, setStoppingTaskIds] = useState<string[]>([]);
+  // 任务进入终态（can_stop=false）后立即解除终止按钮禁用，不依赖 10s 兜底
+  useEffect(() => {
+    const running = new Set(session.agentTasks.filter(task => task.can_stop).map(task => task.id));
+    setStoppingTaskIds(ids => {
+      const next = ids.filter(id => running.has(id));
+      return next.length === ids.length ? ids : next;
+    });
+  }, [session.agentTasks]);
+  const [backgroundTasksFocus, setBackgroundTasksFocus] = useState(0);
   // 预览列收起（display:none 保活：tab 与浏览器 guest 全部保留，
   // 恢复按钮在 RightPanelControls 旁）
   const [previewHidden, setPreviewHidden] = useState(false);
@@ -463,7 +477,7 @@ export default function App() {
   // 回退确认弹窗状态
   const [rewindConfirm, setRewindConfirm] = useState<{ turns: number } | null>(null);
   // 重新生成：存储待重发的 user 消息文本，rewind 完成后自动重发
-  const pendingRegenerateRef = useRef<string | null>(null);
+  const pendingRegenerateRef = useRef<UserSubmission | null>(null);
   const prevBusyRef = useRef(false);
   const promptInputRef = useRef<PromptInputHandle>(null);
   // rewind 回退到开头时欢迎界面重新挂载 PromptInput，用 state 持久化回退文本
@@ -512,7 +526,8 @@ export default function App() {
   useEffect(() => {
     // 注：select_request 内联选项已由 hook 按会话路由（session.inlineOptions），
     // 无需在此注册 onSelectRequest 回调
-    session.setOnRewindRestored((text) => {
+    session.setOnRewindRestored((text, images) => {
+      imageAttachments.replace(images);
       // 被回退的 user 消息可能带拾取块（`# Web page elements:`）：解析回
       // composer 附件（卡片形态），只把可见正文回填输入框，避免整块以
       // 纯文本形式落进输入框、重发时块内容重复拼接
@@ -554,7 +569,7 @@ export default function App() {
       session.setOnUpdateAvailable(null);
       session.setOnToast(null);
     };
-  }, [session.setOnSelectRequest, session.setOnCommandResult, session.setOnUpdateAvailable, session.setOnToast, session.setOnRewindRestored, webElementContexts.addContexts, pickWorkspacePath, showToast, lang]);
+  }, [session.setOnSelectRequest, session.setOnCommandResult, session.setOnUpdateAvailable, session.setOnToast, session.setOnRewindRestored, webElementContexts.addContexts, imageAttachments.replace, pickWorkspacePath, showToast, lang]);
 
   // 浏览器模式下的通知权限预申请：Chromium 拦截后台/无手势的
   // requestPermission，若等页面隐藏后透传时才申请会被静默拒绝。
@@ -678,7 +693,7 @@ export default function App() {
    * @param line - 用户输入的命令
    */
   const handleSubmit = (line: string) => {
-    if (!line.trim()) return;
+    if (!session.connected || (!line.trim() && !imageAttachments.images.length && !webElementContexts.hasContexts)) return;
     const trimmed = line.trim();
 
     // 通道 1：B 类斜杠指令 → web_query（精细化处理，不经过命令注册表）
@@ -753,10 +768,12 @@ export default function App() {
     // （通道 1）不携带上下文
     const contexts: readonly WebElementContextComposerAttachment[] = webElementContexts.contexts;
     const composed = buildPromptWithWebElementContexts(trimmed, contexts);
+    const images = [...imageAttachments.images];
     if (contexts.length > 0) webElementContexts.clearContexts();
     session.setBusyTrue();
-    session.optimisticSubmit(composed); // 乐观渲染 user 消息，后端回执按文本去重
-    session.sendRequest({ type: 'submit_line', line: composed, treat_as_text: true });
+    session.optimisticSubmit(composed, images);
+    session.sendRequest({ type: 'submit_line', line: composed, images, treat_as_text: true });
+    imageAttachments.consume(images.map(image => image.id));
     // 用户发送消息时清空持久化回退草稿，避免非欢迎态 rewind 残留影响后续
     setRewindDraft(null);
   };
@@ -907,6 +924,21 @@ export default function App() {
     session.sendStop();
   }, [session.sendStop]);
 
+  /** 终止单个后台任务（主对话与其他后台任务不受影响） */
+  const handleStopAgentTask = useCallback((taskId: string) => {
+    setStoppingTaskIds((ids) => (ids.includes(taskId) ? ids : [...ids, taskId]));
+    session.stopAgentTask(taskId);
+    window.setTimeout(() => setStoppingTaskIds((ids) => ids.filter((id) => id !== taskId)), 10000);
+  }, [session.stopAgentTask]);
+
+  /** 后台任务入口：展开右栏并定位到智能体与任务区块 */
+  const openBackgroundTasks = useCallback(() => {
+    setBackgroundTasksFocus(value => value + 1);
+    setRightPanelCollapsed(false);
+    session.requestResources();
+    session.requestAgentTasks();
+  }, [session.requestAgentTasks, session.requestResources]);
+
   /**
    * 处理回退到指定轮次
    *
@@ -945,7 +977,7 @@ export default function App() {
     if (pendingRegenerateRef.current) return;
     const lastUserMsg = [...session.staticItems].reverse().find((i) => i.role === 'user' && !i.is_command);
     if (!lastUserMsg) return;
-    pendingRegenerateRef.current = lastUserMsg.text;
+    pendingRegenerateRef.current = { text: lastUserMsg.text, images: lastUserMsg.images ?? [] };
     session.setBusyTrue();
     session.sendRequest({ type: 'submit_line', line: '/rewind 1 both' });
   }, [session]);
@@ -953,10 +985,15 @@ export default function App() {
   // 监听 busy 状态变化：rewind 完成后自动重发 user 消息（重新生成）
   useEffect(() => {
     if (prevBusyRef.current && !session.busy && pendingRegenerateRef.current) {
-      const text = pendingRegenerateRef.current;
+      const submission = pendingRegenerateRef.current;
       pendingRegenerateRef.current = null;
       session.setBusyTrue();
-      session.sendRequest({ type: 'submit_line', line: text, treat_as_text: true });
+      session.optimisticSubmit(submission.text, submission.images);
+      session.sendRequest({ type: 'submit_line', line: submission.text, images: submission.images, treat_as_text: true });
+      imageAttachments.replace([]);
+      webElementContexts.clearContexts();
+      setRewindDraft(null);
+      promptInputRef.current?.setDraft('');
     }
     prevBusyRef.current = session.busy;
   }, [session.busy, session]);
@@ -1366,11 +1403,8 @@ export default function App() {
   const composer = (
     <div className="glass-surface rounded-3xl focus-within:shadow-glow">
       <PromptInput ref={promptInputRef} lang={lang} busy={session.busy} connected={session.connected}
-        hasActiveTasks={session.tasks.some(
-          (t) =>
-            (t.status === 'in_progress' || t.status === 'pending') &&
-            t.metadata?.owner_session_id === session.activeSessionId,
-        )}
+        images={imageAttachments.images} imagesReading={imageAttachments.reading} imageError={imageAttachments.error}
+        onImageFiles={imageAttachments.addFiles} onRemoveImage={imageAttachments.remove}
         onSubmit={handleSubmit} onStop={handleStop} stopping={session.stopping}
         inlineOptions={session.inlineOptions} onInlineSelect={handleInlineSelect} onInlineClose={handleInlineClose}
         activeCwd={session.activeWorkspaceCwd}
@@ -1399,6 +1433,7 @@ export default function App() {
   );
 
   return (
+    <MediaResolveContext.Provider value={session.readMedia}>
     <SlashCatalogContext.Provider value={slashCatalog}>
     <div className="flex flex-col h-screen">
       {/* 桌面壳自定义顶部栏：与主内容同门控——遮罩期不渲染，避免品牌图标/字体
@@ -1468,6 +1503,8 @@ export default function App() {
             lang={lang} status={session.status} onToggle={toggleRightPanel}
             showPreviewRestore={previewHidden && session.previewTabs.length > 0}
             onRestorePreview={() => setPreviewHidden(false)}
+            backgroundTaskCount={session.agentTasks.filter((task) => task.can_stop).length}
+            onOpenBackgroundTasks={openBackgroundTasks}
           />
         )}
         {/* 预览列恢复（右栏展开、控件组不渲染时的独立入口；位于聊天列内不压右栏）。
@@ -1504,6 +1541,8 @@ export default function App() {
           agentTasks={session.agentTasks}
           onRequestAgentTasks={() => session.requestAgentTasks()}
           onViewAgentTask={(id) => session.viewAgentSummary(id)}
+          onStopAgentTask={handleStopAgentTask} stoppingTaskIds={stoppingTaskIds}
+          backgroundTasksFocus={backgroundTasksFocus}
           fileTree={session.fileTree} fileTreeLoadingPaths={session.fileTreeLoadingPaths}
           gitStatus={session.gitStatus} gitLoading={session.gitLoading}
           sessionFiles={session.sessionFiles}
@@ -1830,6 +1869,7 @@ export default function App() {
         onClose={() => setPreviewPopOut(false)} />
     </div>
     </SlashCatalogContext.Provider>
+    </MediaResolveContext.Provider>
   );
 }
 

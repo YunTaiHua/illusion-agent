@@ -1057,6 +1057,32 @@ pre code.hljs,
   }
 }
 
+/* 后台任务仅在父区块头部绘制一层更醒目的流动边框。 */
+.task-section-running::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 2px;
+  background: conic-gradient(
+    from var(--beam-angle),
+    transparent 0deg 220deg,
+    var(--primary) 265deg,
+    var(--beam-color-a) 310deg,
+    var(--beam-color-b) 342deg,
+    transparent 360deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  animation: beam-spin 2.6s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .task-section-running::after { animation: none; }
+}
+
 /* 工具栏胶囊 — 玻璃面板上的玻璃浮层（明显于纯白渐变） */
 .pill-badge {
   position: relative;

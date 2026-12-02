@@ -353,19 +353,51 @@ class AgentTool(BaseTool[AgentToolInput]):
                     cwd=cwd,
                     prompt=arguments.prompt,
                 )
-                agent_id = task_record.id  # 形如 a3f2c1b4
+                agent_id = task_record.id
+                task_record.metadata["name"] = arguments.description or config.name
+                task_record.metadata["subagent_type"] = arguments.subagent_type or "general-purpose"
+                source_tool_id = context.metadata.get("tool_use_id")
+                if source_tool_id:
+                    task_record.metadata["source_tool_use_id"] = str(source_tool_id)
 
                 # 注册到追踪器（用于通知唤醒主循环）
                 if bg_tracker is not None:
                     bg_tracker.register(agent_id)
 
+                from illusion.swarm.agent_executor import (
+                    TaskNotification,
+                    TeammateMessage,
+                    agent_type_display,
+                )
+                from illusion.tasks.types import TaskRecord, task_status_text
+
+                task_name = f"{arguments.description or config.name} · {agent_type_display(arguments.subagent_type)}"
+                completion_usage: dict[str, int] | None = None
+
+                def _on_complete(task: TaskRecord) -> None:
+                    text = task.result or ""
+                    if task.status != "completed":
+                        text = f"{task_status_text(task)}\n\n{text}".rstrip()
+                    notification_xml = format_task_notification(TaskNotification(
+                        task_id=task.id, status=task.status, summary=task_name,
+                        task_name=task_name, result=text, usage=completion_usage,
+                        termination_reason=task.termination_reason,
+                    ))
+                    if bg_tracker is not None:
+                        if task.status == "killed":
+                            bg_tracker.defer_notification(task.id, notification_xml)
+                        else:
+                            bg_tracker.notify_completed(task.id, notification_xml)
+                    parent_queue = context.metadata.get("parent_message_queue")
+                    if parent_queue is not None:
+                        parent_queue.put_nowait(TeammateMessage(text=notification_xml, from_agent="system"))
+
                 async def _run_background() -> None:
+                    nonlocal completion_usage
                     from illusion.swarm.agent_executor import (
                         AgentExecutionContext,
-                        TeammateMessage,
                         _register_agent,
                         _unregister_agent,
-                        agent_type_display,
                     )
 
                     bg_ctx = AgentExecutionContext(
@@ -378,11 +410,6 @@ class AgentTool(BaseTool[AgentToolInput]):
                         permission_mode=config.permission_mode,
                     )
                     _register_agent(bg_ctx)
-
-                    # task_name 格式：任务名 · agent类型（PascalCase，与前台
-                    # /agent 列表一致）；类型为空时默认 "general-purpose"
-                    task_name_raw = arguments.description or config.name
-                    task_name = f"{task_name_raw} · {agent_type_display(arguments.subagent_type)}"
 
                     # 后台模式仅传递 on_activity 回调：对所有事件（含文本生成、
                     # 工具事件）刷新 bg_tracker 的活动时间戳，让主循环通过 idle
@@ -401,82 +428,35 @@ class AgentTool(BaseTool[AgentToolInput]):
                             existing_context=bg_ctx,
                             on_activity=_on_bg_activity,
                         )
-                        # 构建通知 XML
-                        if result.notification:
-                            # 补充 task_name（run_agent_in_process 内部可能未设置）
-                            result.notification.task_name = task_name
-                            notification_xml = format_task_notification(result.notification)
-                        else:
-                            status = "completed" if result.success else "failed"
-                            summary = result.result_text or result.error or "Agent completed"
-                            from illusion.swarm.agent_executor import TaskNotification
-                            notification_xml = format_task_notification(TaskNotification(
-                                task_id=agent_id,
-                                status=status,
-                                summary=summary,
-                                task_name=task_name,
-                            ))
-                        # 把最终结果文本累积到 task output
-                        if result.result_text:
-                            await manager.write_to_task_output(agent_id, result.result_text)
-                        # 通知后台代理追踪器（唤醒主 agent）。
-                        # 必须先于 complete_in_process_agent：complete 会触发
-                        # on_task_complete（host 的 _wrapped_on_task_complete），
-                        # 其中检查 tracker.has_completions() 决定是否调度自动恢复；
-                        # 若通知后发，检查时看不到 completion，in_process_agent
-                        # 完成后将不会自动进入 busy。
-                        if bg_tracker is not None:
-                            bg_tracker.notify_completed(agent_id, notification_xml)
-                        # 标记任务完成（更新 status/ended_at/result，触发 on_task_complete）
+                        from illusion.tasks.types import TaskTerminationReason
+
+                        completion_usage = {
+                            "total_tokens": result.total_tokens, "tool_uses": result.tool_use_count,
+                            "duration_ms": result.duration_ms,
+                        }
+                        reason: TaskTerminationReason | None = None
+                        if not result.success:
+                            reason = "timeout" if result.error and "timed out" in result.error.lower() else "error"
+                        elif result.notification and result.notification.status == "killed":
+                            reason = "cancelled"
                         manager.complete_in_process_agent(
-                            agent_id,
-                            success=result.success,
-                            result=result.result_text,
+                            agent_id, success=result.success and reason is None,
+                            result=result.result_text, reason=reason, detail=result.error,
                         )
-                        # 通知父代理（团队上下文）
-                        parent_queue = context.metadata.get("parent_message_queue")
-                        if parent_queue:
-                            await parent_queue.put(TeammateMessage(
-                                text=notification_xml,
-                                from_agent="system",
-                            ))
                     except asyncio.CancelledError:
-                        # task_stop 取消时，标记为 killed。
-                        # 不注入通知：stop 结果对 LLM 无意义，避免触发自动恢复
-                        if bg_tracker is not None:
-                            bg_tracker.discard(agent_id)
-                        manager.complete_in_process_agent(
-                            agent_id,
-                            success=False,
-                            result="Agent was stopped by task_stop",
-                        )
+                        manager.finish_task(agent_id, status="failed", reason="cancelled")
                         raise
-                    except Exception:
+                    except Exception as exc:
                         logger.exception("[AgentTool] Background agent %s failed", agent_id)
-                        # 即使异常也先通知追踪器，避免主 agent 永远等待，
-                        # 并保证自动恢复调度能看到通知
-                        if bg_tracker is not None:
-                            from illusion.swarm.agent_executor import TaskNotification
-                            bg_tracker.notify_completed(
-                                agent_id,
-                                format_task_notification(TaskNotification(
-                                    task_id=agent_id,
-                                    status="failed",
-                                    summary="Agent crashed with unhandled exception",
-                                    task_name=task_name,
-                                )),
-                            )
                         manager.complete_in_process_agent(
-                            agent_id,
-                            success=False,
-                            result="Agent crashed with unhandled exception",
+                            agent_id, success=False, reason="error", detail=str(exc),
                         )
                     finally:
                         _unregister_agent(agent_id)
                         await _cleanup_worktree()
 
                 bg_async_task = asyncio.create_task(_run_background(), name=f"agent-{agent_id}")
-                task_record.async_task = bg_async_task
+                manager.bind_agent_task(agent_id, bg_async_task, _on_complete)
 
                 return ToolResult(
                     output=(

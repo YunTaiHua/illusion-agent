@@ -23,6 +23,7 @@ import {
 } from "react";
 import { t, type UiLanguage } from "../i18n";
 import MessageBubble, {
+  InterruptedToolBubble,
   PendingToolBubble,
   StreamingBuffer,
   StreamingReasoning,
@@ -134,6 +135,10 @@ const TaskCompleteSection = memo(function TaskCompleteSection({
   const liveText = assistantBuffer?.trim() ? assistantBuffer : undefined;
   const rows = useMemo(() => {
     const pending = new Map(pendingToolCalls?.map(call => [call.tool_use_id, call]));
+    const completed = new Set(
+      items.filter(item => item.role === "tool_result" && item.tool_use_id)
+        .map(item => item.tool_use_id as string),
+    );
     const nodes: ReactNode[] = [];
     let messageIndex = 0;
     for (const item of items) {
@@ -143,6 +148,8 @@ const TaskCompleteSection = memo(function TaskCompleteSection({
         if (call) {
           nodes.push(<PendingToolBubble key={`tool:${id}`} call={call} />);
           pending.delete(call.tool_use_id);
+        } else if (!id || (!completed.has(id) && !(item.sourceToolId && completed.has(item.sourceToolId)))) {
+          nodes.push(<InterruptedToolBubble key={`tool:${id ?? messageIndex}`} item={item} lang={lang} />);
         }
       } else if (open && item.role !== "plan") {
         const key = item.role === "tool_result" && id ? `tool:${id}` : `message:${messageIndex++}`;
@@ -201,7 +208,7 @@ const TaskCompleteSection = memo(function TaskCompleteSection({
               autoCollapsed={!!liveText && textVisible}
             />
           )}
-          {liveText && <StreamingBuffer text={liveText} onTextVisibleChange={setTextVisible} />}
+          {liveText && <StreamingBuffer text={liveText} lang={lang} onTextVisibleChange={setTextVisible} />}
         </div>
       )}
     </div>
@@ -224,6 +231,8 @@ interface TurnViewProps extends LiveProcessProps {
   busy: boolean;
   /** 当前轮是否仍在流式输出 */
   turnStreaming: boolean;
+  /** 该轮正在等待模型响应（显示轮内思考指示器） */
+  showThinking?: boolean;
   /** 当前 UI 语言 */
   lang: UiLanguage;
   /** 工具输入映射（引用稳定） */
@@ -253,6 +262,7 @@ const TurnView = memo(function TurnView({
   turnsToRewind,
   busy,
   turnStreaming,
+  showThinking,
   lang,
   toolInputMap,
   onRewindToTurn,
@@ -267,14 +277,16 @@ const TurnView = memo(function TurnView({
     [turn, turnStreaming],
   );
 
+  // 文件变更条只在整轮结束后出现在轮尾。轮内（含后台续轮）继续隐藏，
+  // 避免卡片在工具执行/思考过程中提前出现。
   const turnFilesFooter = useMemo(() => {
-    if (!finalAssistant) return null;
+    if (turnStreaming || (isLastTurn && busy)) return null;
     const stats = computeTurnFileStats(turn);
     return stats.size > 0 ? (
       <TurnFilesBar lang={lang} rawPaths={[...stats.values()].map(s => s.raw)}
         stats={stats} onOpenFile={onOpenSessionFile} />
     ) : null;
-  }, [finalAssistant, turn, lang, onOpenSessionFile]);
+  }, [turn, lang, onOpenSessionFile, turnStreaming, isLastTurn, busy]);
 
   // 分叉回调引用稳定：turnNumber 变化时才重建
   const handleFork = useCallback(() => {
@@ -323,6 +335,8 @@ const TurnView = memo(function TurnView({
           footer={turnFilesFooter}
         />
       )}
+      {showThinking && <div className="mt-4"><ThinkingIndicator lang={lang} /></div>}
+      {!finalAssistant && turnFilesFooter}
     </div>
   );
 });
@@ -455,19 +469,10 @@ export default function ChatArea({
     [followBottom],
   );
 
-  // 后台续跑有时没有可见 user。其活动后缀单独显示，上一轮仍保留自己的最终回复。
-  const detachedStart = liveTurnStartIndex !== null && staticItems[liveTurnStartIndex]?.role !== "user"
-    ? liveTurnStartIndex : null;
-  const groupedItems = useMemo(
-    () => detachedStart === null ? staticItems : staticItems.slice(0, detachedStart),
-    [staticItems, detachedStart],
-  );
-  const detachedItems = useMemo(
-    () => detachedStart === null ? null : staticItems.slice(detachedStart),
-    [staticItems, detachedStart],
-  );
-  const turns = useStableTurns(groupedItems);
-  const hasStreamingTurn = liveTurnStartIndex !== null && detachedStart === null;
+  // 后台续轮没有新的用户消息：活动项仍归入当前用户轮，避免同一轮被切成
+  // 两个过程块（文件变更条会被夹在中间）。liveTurnStartIndex 只表达"仍在活动"。
+  const turns = useStableTurns(staticItems);
+  const hasStreamingTurn = liveTurnStartIndex !== null;
 
   // 本地折叠裁剪：始终显示最新 (阈值 + expandedCount) 轮；本地全部显示后
   // 由服务端分页（加载更多）继续向前取数
@@ -514,6 +519,8 @@ export default function ChatArea({
 
   // 此判断只用于等待指示器；模型的一次 assistant_complete 可以接着调用工具或继续输出。
   const lastReplyDone = staticItems[staticItems.length - 1]?.role === "assistant";
+  const waitingForModel = busy && !assistantBuffer && !streamingReasoning
+    && pendingToolCalls.length === 0 && !lastReplyDone;
 
   // onRegenerate / onRewindToTurn 经 ref 稳定包装：App 传入的 onRegenerate
   // 依赖 session 对象（每次 patchView 重建），直接透传会导致所有 TurnView
@@ -1141,6 +1148,7 @@ export default function ChatArea({
                     }
                     busy={busy}
                     turnStreaming={turnStreaming}
+                    showThinking={isLastTurn && waitingForModel}
                     lang={lang}
                     toolInputMap={toolInputMap}
                     pendingToolCalls={turnStreaming ? pendingToolCalls : undefined}
@@ -1158,23 +1166,7 @@ export default function ChatArea({
                   />
                 );
               })}
-              {detachedItems !== null && (
-                <TaskCompleteSection
-                  streaming lang={lang} items={detachedItems} toolInputMap={toolInputMap}
-                  pendingToolCalls={pendingToolCalls} assistantBuffer={assistantBuffer}
-                  streamingReasoning={streamingReasoning} reasoningStreaming={reasoningStreaming}
-                  liveContentRef={observeLiveContent}
-                />
-              )}
-              {busy &&
-                !assistantBuffer &&
-                !streamingReasoning &&
-                pendingToolCalls.length === 0 &&
-                !lastReplyDone && (
-                  <div className={turns.length > 0 ? "mt-4" : ""}>
-                    <ThinkingIndicator lang={lang} />
-                  </div>
-                )}
+              {waitingForModel && turns.length === 0 && <ThinkingIndicator lang={lang} />}
               {modal?.kind === "permission" && (
                 <PermissionCard
                   modal={modal}

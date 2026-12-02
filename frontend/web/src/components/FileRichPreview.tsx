@@ -20,14 +20,12 @@
  * @module FileRichPreview
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { unzipSync } from 'fflate';
 import { renderAsync } from 'docx-preview';
 import { t, type UiLanguage } from '../i18n';
 import { openImagePreview } from '../utils/imagePreview';
-import { rehypePlugins } from './MessageBubble';
+import MarkdownContent from './MarkdownContent';
 import type { FileContentPayload } from '../types/protocol';
 
 /** 富文本可渲染类型 */
@@ -168,7 +166,7 @@ export function RichFileView({ lang, payload }: {
   if (!kind) return null;
   return (
     <>
-      {kind === 'markdown' && <MarkdownFileView content={payload.content ?? ''} truncated={payload.truncated === true} lang={lang} />}
+      {kind === 'markdown' && <MarkdownFileView content={payload.content ?? ''} truncated={payload.truncated === true} lang={lang} path={payload.path} />}
       {kind === 'svg' && <SvgFileView payload={payload} />}
       {kind === 'image' && <ImageView payload={payload} lang={lang} />}
       {kind === 'video' && <VideoView payload={payload} lang={lang} />}
@@ -180,51 +178,45 @@ export function RichFileView({ lang, payload }: {
   );
 }
 
-/**
- * markdown 文档内链接：外链（http/https）经 window.open 打开——Electron
- * 桌面壳会把新窗口转交系统浏览器，纯 Web 环境退化为新标签页；站内锚点、
- * 相对路径等其它目标一律阻止默认导航，避免把整个应用页面带走
- */
-function MarkdownFileLink({ href, children }: {
-  href?: string;
-  children?: ReactNode;
-}) {
-  return (
-    <a
-      href={href}
-      title={href}
-      rel="noopener noreferrer"
-      onClick={(e) => {
-        e.preventDefault();
-        if (href && /^https?:\/\//i.test(href)) window.open(href, '_blank', 'noopener');
-      }}
-      className="text-primary underline underline-offset-2 break-all cursor-pointer"
-    >
-      {children}
-    </a>
-  );
+/** 文档首部 YAML frontmatter：整块按原文展示，保留换行并正确分行 */
+function splitFrontmatter(content: string): { frontmatter: string | null; body: string } {
+  const normalized = content.replace(/^\uFEFF/, '');
+  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(normalized);
+  if (!match) return { frontmatter: null, body: normalized };
+  return { frontmatter: match[1] ?? '', body: normalized.slice(match[0].length) };
 }
 
-/** markdown 渲染视图（与消息气泡同一插件链与消毒策略） */
-function MarkdownFileView({ content, truncated, lang }: {
+/** markdown 渲染视图（与聊天共用插件链、消毒策略与媒体渲染） */
+function MarkdownFileView({ content, truncated, lang, path }: {
   content: string;
   truncated: boolean;
   lang: UiLanguage;
+  path: string;
 }) {
+  const { frontmatter, body } = useMemo(() => splitFrontmatter(content), [content]);
+  const docDir = useMemo(() => {
+    const normalized = path.replace(/\\/g, '/');
+    const cut = normalized.lastIndexOf('/');
+    return cut >= 0 ? normalized.slice(0, cut) : '';
+  }, [path]);
   return (
     <div className="h-full overflow-auto preview-scroll px-8 py-5">
-      <div className="prose max-w-3xl mx-auto select-text [overflow-wrap:anywhere]">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          rehypePlugins={rehypePlugins}
-          components={{ a: MarkdownFileLink }}
-        >
-          {content}
-        </ReactMarkdown>
+      <div className="mx-auto max-w-3xl select-text">
+        {frontmatter !== null && (
+          <pre className="mb-4 whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-border-light bg-surface-card-alt px-3.5 py-3 font-mono text-[11px] leading-relaxed text-content-secondary">
+            {frontmatter}
+          </pre>
+        )}
+        <MarkdownContent
+          text={body}
+          lang={lang}
+          docDir={docDir}
+          className="prose max-w-3xl select-text [overflow-wrap:anywhere]"
+        />
+        {truncated && (
+          <div className="mt-2 text-xs text-content-disabled">{t(lang, 'truncated_label')}</div>
+        )}
       </div>
-      {truncated && (
-        <div className="text-xs text-content-disabled mt-2 max-w-3xl mx-auto">{t(lang, 'truncated_label')}</div>
-      )}
     </div>
   );
 }

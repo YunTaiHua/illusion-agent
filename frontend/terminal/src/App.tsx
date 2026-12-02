@@ -412,9 +412,9 @@ function AppInner({config}: {config: FrontendConfig}): React.JSX.Element {
 		if (trimmed === '/plan') {
 			const currentMode = String(session.status.permission_mode ?? 'default');
 			if (currentMode === 'plan') {
-				session.sendRequest({type: 'submit_line', line: '/plan off'});
+				session.sendRequest({type: 'submit_line', line: '/permissions set default'});
 			} else {
-				session.sendRequest({type: 'submit_line', line: '/plan on'});
+				session.sendRequest({type: 'submit_line', line: '/permissions set plan'});
 			}
 			session.setBusy(true);
 			return true;

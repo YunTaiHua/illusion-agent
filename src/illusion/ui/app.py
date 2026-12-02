@@ -471,6 +471,7 @@ async def run_print_mode(
 
     # 检测 pending plan approval（上次 print 模式退出时遗留的待审批计划）
     pending_plan_approval: dict[str, Any] | None = None
+    approval_result: dict[str, Any] | None = None
     if restore_session_id:
         pending_plan_approval = load_pending_plan_approval(effective_cwd, restore_session_id)
         if pending_plan_approval:
@@ -601,6 +602,15 @@ async def run_print_mode(
         restore_session_id=effective_session_id,
     )
     await start_runtime(bundle)
+
+    # 计划被拒：恢复计划模式并注册计划文件，保证跨轮续写仍可创建/修改计划，
+    # 其余写入继续被拦截（批准路径按恢复模式正常执行）
+    if pending_plan_approval and approval_result is not None and not approval_result["approved"]:
+        from illusion.config.plan_file import get_plan_file_path
+
+        bundle.engine.permission_checker.enter_plan(
+            str(get_plan_file_path(effective_session_id))
+        )
 
     # 收集输出
     collected_text = ""

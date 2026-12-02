@@ -100,9 +100,6 @@ def build_replay_items(replay_messages: list[Any] | None) -> list[dict[str, Any]
     if not replay_messages:
         return []
     from illusion.engine.messages import ToolResultBlock, ToolUseBlock
-    from illusion.goal.prompts import is_goal_system_message
-    from illusion.services.session_reference import is_session_reference_snapshot
-    from illusion.tasks.types import is_task_notification
     items: list[dict[str, Any]] = []
     # 保存 tool_use_id -> tool_name 的映射
     tool_name_map: dict[str, str] = {}
@@ -110,8 +107,7 @@ def build_replay_items(replay_messages: list[Any] | None) -> list[dict[str, Any]
         if msg.role == "user":
             # 跳过后台任务完成通知、goal harness 注入消息与会话引用快照：
             # 仅注入 LLM，不参与前端重放渲染
-            if msg.text.strip() and not is_task_notification(msg.text) and not is_goal_system_message(msg.text) \
-                    and not is_session_reference_snapshot(msg.text):
+            if msg.is_user_submission:
                 items.append(user_replay_item(msg))
             for block in msg.content:
                 if isinstance(block, ToolResultBlock):
@@ -196,7 +192,7 @@ def build_turn_outline(replay_items: list[dict[str, Any]]) -> list[dict[str, Any
         if role == "user":
             entries.append({
                 "turn": len(entries) + 1,
-                "prompt": _clip_preview(str(item.get("text") or ""), _OUTLINE_PROMPT_LIMIT),
+                "prompt": _clip_preview(str(item.get("text") or ("[Image attachment]" if item.get("images") else "")), _OUTLINE_PROMPT_LIMIT),
                 "response": "",
             })
         elif role == "assistant" and entries:
@@ -331,8 +327,10 @@ class WebApiDispatcher:
             "web_request_file_tree": self.handle_web_request_file_tree,
             "web_request_git_status": self.handle_web_request_git_status,
             "web_read_file": self.handle_web_read_file,
+            "web_read_media": self.handle_web_read_media,
             "web_file_diff": self.handle_web_file_diff,
             "web_request_agent_tasks": self.handle_web_request_agent_tasks,
+            "web_stop_task": self.handle_web_stop_task,
             "web_request_session_files": self.handle_web_request_session_files,
             "web_read_session_file": self.handle_web_read_session_file,
             "web_request_file_mentions": self.handle_web_request_file_mentions,
@@ -847,12 +845,13 @@ class WebApiDispatcher:
         bundle = host._active_bundle() or host._bundle
         key = request.setting_key or ""
         value = request.setting_value
-        ok, error = await self._apply_setting(bundle, key, value)
+        ok, error = await self._apply_setting(bundle, key, value, session_id=request.session_id)
         if not ok:
             await self._emit(BackendEvent(type="error", message=error or f"设置 {key} 失败"))
             return
-        # 全局标量同步到所有工作区 bundle 的 app_state（语言等 UI 态）
-        if key in ("ui_language", "context_window", "effort", "permission_mode"):
+        # 全局标量同步到所有工作区 bundle 的 app_state（语言等 UI 态）；
+        # 计划模式为会话级覆盖，不向其他 bundle/会话广播
+        if key in ("ui_language", "context_window", "effort"):
             for ws_bundle in host._workspace_bundles():
                 if ws_bundle is not bundle:
                     try:
@@ -925,7 +924,9 @@ class WebApiDispatcher:
             if _ws_cwd_key(session.bundle.cwd) == bundle_key:
                 fn(session.engine)
 
-    async def _apply_setting(self, bundle: RuntimeBundle, key: str, value: Any) -> tuple[bool, str | None]:
+    async def _apply_setting(
+        self, bundle: RuntimeBundle, key: str, value: Any, *, session_id: str | None = None
+    ) -> tuple[bool, str | None]:
         """应用设置到 settings 与 app_state（A/B 通道共用）。
 
         复用各设置项的写入模式：settings.<field> = value → save_settings →
@@ -975,24 +976,55 @@ class WebApiDispatcher:
                         manager.config.proxy = settings.browser.proxy
                 return True, None
             if key == "permission_mode":
-                # PermissionMode 是枚举，必须整体赋值（.value 只读，不能直接设）
-                settings.permission.mode = PermissionMode(str(value))
-                _save_settings(settings)
-                bundle.app_state.set(permission_mode=settings.permission.mode.value)
-                # 更新所有会话引擎的权限检查器——引擎初始化时创建的 PermissionChecker
-                # 持有旧的 PermissionSettings 引用，必须重建并注入，否则计划模式等
-                # 权限限制不生效（多会话下仅更新初始引擎会绕过其他会话的权限限制）。
-                # 多工作区：沙箱限制按引擎所属工作区目录分别锚定
                 from illusion.permissions import PermissionChecker
 
-                def _rebuild_checker(e: Any) -> None:
-                    engine_cwd = getattr(e, "_cwd", None)
-                    anchor = str(engine_cwd) if engine_cwd else (settings.working_directory or bundle.cwd)
-                    checker = PermissionChecker(settings.permission)
-                    checker.sync_sandbox_restrictions(settings.sandbox, working_directory=anchor)
-                    e.set_permission_checker(checker)
+                mode = PermissionMode(str(value))
+                sessions = getattr(self._host, "_sessions", None)
+                target_session = sessions.get(session_id or "") if isinstance(sessions, dict) else None
+                target_engine = target_session.engine if target_session is not None else bundle.engine
+                if mode == PermissionMode.PLAN:
+                    # 计划模式是当前会话的覆盖：不写全局设置，只更新目标引擎，
+                    # 并注册该会话的计划文件，保证创建计划文档无需额外确认
+                    from illusion.config.plan_file import DEFAULT_SESSION_ID, get_plan_file_path
 
-                self._apply_engine_setting(_rebuild_checker)
+                    checker = PermissionChecker(settings.permission)
+                    engine_cwd = getattr(target_engine, "_cwd", None)
+                    anchor = str(engine_cwd) if engine_cwd else (settings.working_directory or bundle.cwd)
+                    checker.sync_sandbox_restrictions(settings.sandbox, working_directory=anchor)
+                    checker.enter_plan(str(get_plan_file_path(session_id or DEFAULT_SESSION_ID)))
+                    from illusion.config.plan_file import save_plan_state
+
+                    save_plan_state(bundle.cwd, session_id or DEFAULT_SESSION_ID, active=True,
+                                    pre_mode=checker.pre_plan_mode.value)
+                    target_engine.set_permission_checker(checker)
+                    if target_session is not None:
+                        target_session.bundle.app_state.set(permission_mode=mode.value)
+                    else:
+                        bundle.app_state.set(permission_mode=mode.value)
+                else:
+                    # PermissionMode 是枚举，必须整体赋值（.value 只读，不能直接设）
+                    settings.permission.mode = mode
+                    _save_settings(settings)
+
+                    def _rebuild_checker(e: Any) -> None:
+                        engine_cwd = getattr(e, "_cwd", None)
+                        anchor = str(engine_cwd) if engine_cwd else (settings.working_directory or bundle.cwd)
+                        checker = PermissionChecker(settings.permission)
+                        checker.sync_sandbox_restrictions(settings.sandbox, working_directory=anchor)
+                        e.set_permission_checker(checker)
+
+                    # 退出计划模式同样只作用于当前会话；其他模式沿用全局广播
+                    if target_session is not None:
+                        _rebuild_checker(target_engine)
+                        from illusion.config.plan_file import DEFAULT_SESSION_ID, save_plan_state
+
+                        save_plan_state(
+                            bundle.cwd, session_id or DEFAULT_SESSION_ID, active=False
+                        )
+                        target_session.bundle.app_state.set(permission_mode=mode.value)
+                    else:
+                        self._apply_engine_setting(_rebuild_checker)
+                        bundle.app_state.set(permission_mode=mode.value)
             elif key == "turns":
                 # turns: unlimited → None，否则 int；影响 engine.max_turns
                 turns_val: int | None
@@ -1266,6 +1298,63 @@ class WebApiDispatcher:
             web_file_content=payload,
         ))
 
+    @staticmethod
+    def _resolve_media_target(
+        cwd: str | Path, raw_path: str, doc_dir: str,
+    ) -> tuple[Path, list[Path]] | None:
+        """解析媒体路径并返回 (目标, 允许根)；相对 doc_dir 以工作区为基准。"""
+        workspace_root = Path(cwd).resolve()
+        doc_root: Path | None = None
+        if doc_dir:
+            doc_root = (
+                Path(doc_dir) if Path(doc_dir).is_absolute() else workspace_root / doc_dir
+            ).resolve()
+        target = (
+            Path(raw_path) if Path(raw_path).is_absolute()
+            else (doc_root or workspace_root) / raw_path
+        ).resolve()
+        return target, [workspace_root] + ([doc_root] if doc_root is not None else [])
+
+    async def handle_web_read_media(self, request: FrontendRequest) -> None:
+        """读取 Markdown 内嵌媒体资源，按 request_id 回推（不打开预览标签页）。
+
+        仅接受可渲染的图片/音视频扩展名。相对路径以文档目录（相对路径按
+        会话工作区解析）为基准，绝对路径直接使用；目标必须落在工作区或该
+        文档目录内，并解析真实路径以阻断符号链接越界。
+
+        doc_dir 由客户端提供，与 web_read_file 的任意绝对路径读取属于同一
+        信任级别（来源已打开文档），不能视为额外的隔离边界；这里仅保证
+        不超出“工作区 / 该文档目录”这两个根。
+        """
+        host = self._host
+        if host._bundle is None:
+            await self._emit(BackendEvent(type="web_media_content", request_id=request.request_id,
+                                          web_media_content={"path": request.path, "error": "not_ready"}))
+            return
+        bundle = self._resolve_resource_bundle(request)
+        raw_path = (request.path or "").strip().replace("\\", "/")
+        doc_dir = (request.doc_dir or "").strip().replace("\\", "/")
+        resolved = self._resolve_media_target(bundle.cwd, raw_path, doc_dir)
+        if resolved is None:
+            await self._emit(BackendEvent(type="web_media_content", request_id=request.request_id,
+                                          web_media_content={"path": request.path, "error": "invalid"}))
+            return
+        target, roots = resolved
+        suffix = target.suffix.lower()
+        inside = any(target == root or root in target.parents for root in roots)
+        if (
+            not inside
+            or suffix not in _IMAGE_EXTS | _VIDEO_EXTS | _AUDIO_EXTS
+            or not target.is_file()
+            or target.stat().st_size > _BINARY_PREVIEW_MAX_BYTES
+        ):
+            await self._emit(BackendEvent(type="web_media_content", request_id=request.request_id,
+                                          web_media_content={"path": request.path, "error": "invalid"}))
+            return
+        payload = await asyncio.to_thread(_read_file_payload, target, raw_path)
+        await self._emit(BackendEvent(type="web_media_content", request_id=request.request_id,
+                                      web_media_content={**payload, "path": request.path}))
+
     async def handle_web_file_diff(self, request: FrontendRequest) -> None:
         """读取单个文件相对 HEAD 的 diff 并推送 web_file_content 事件。
 
@@ -1327,9 +1416,51 @@ class WebApiDispatcher:
             await self._emit(BackendEvent(
                 type="web_agent_tasks", session_id=session_id, web_agent_tasks=[]))
             return
-        items = await asyncio.to_thread(_collect_agent_tasks, session.engine.messages)
+        from illusion.tasks.manager import get_task_manager
+        from illusion.tasks.types import task_status_text
+
+        history = await asyncio.to_thread(_collect_agent_tasks, session.engine.messages)
+        items = {str(item["id"]): item for item in reversed(history)}
+        for task in get_task_manager().list_tasks():
+            if task.metadata.get("owner_session_id") != session_id:
+                continue
+            for alias in (task.metadata.get("source_tool_use_id"), task.metadata.get("agent_id")):
+                if alias:
+                    items.pop(alias, None)
+            items[task.id] = {
+                "id": task.id, "title": task.metadata.get("name") or task.description or task.id,
+                "type": "task" if task.type == "local_bash" else "agent", "status": task.status,
+                "summary": task_status_text(task) if task.termination_reason else (task.result or task.description or "")[:160],
+                "can_stop": task.status in ("running", "pending"),
+                "execution": "background", "termination_reason": task.termination_reason,
+            }
+        ordered = sorted(items.values(), key=lambda item: not item.get("can_stop", False))
         await self._emit(BackendEvent(
-            type="web_agent_tasks", session_id=session_id, web_agent_tasks=items))
+            type="web_agent_tasks", session_id=session_id, web_agent_tasks=ordered))
+
+    async def handle_web_stop_task(self, request: FrontendRequest) -> None:
+        from illusion.tasks.manager import get_task_manager
+
+        session_id, task_id = request.session_id, request.task_id
+        session = self._host._sessions.get(session_id or "")
+        manager = get_task_manager()
+        task = manager.get_task(task_id or "")
+        error = None
+        if session is None or task is None or task.metadata.get("owner_session_id") != session_id:
+            error = "Task is not owned by this session"
+        else:
+            try:
+                if task.status in ("running", "pending"):
+                    await manager.stop_task(task.id, reason="user_stop")
+            except (OSError, RuntimeError, ValueError) as exc:
+                error = str(exc)
+        await self._emit(BackendEvent(
+            type="web_task_stopped", session_id=session_id, task_id=task_id,
+            request_id=request.request_id, error=error, success=error is None,
+        ))
+        if session is not None:
+            await self.handle_web_request_agent_tasks(request)
+        await self._emit(BackendEvent.tasks_snapshot(manager.list_tasks()))
 
     async def handle_web_request_session_files(self, request: FrontendRequest) -> None:
         """收集会话内变更工具修改的文件并推送 web_session_files 事件。
@@ -2740,6 +2871,8 @@ def _refresh_engine_prompts(bundles: list[RuntimeBundle]) -> None:
                 bundle.current_settings(),
                 cwd=bundle.cwd,
                 latest_user_prompt=latest or None,
+                permission_mode=bundle.engine.permission_checker.effective_mode,
+                plan_session_id=bundle.engine.session_id or None,
                 channel_hint=getattr(bundle, "channel_hint", None),
             )
             for ctx in getattr(bundle, "hook_additional_contexts", None) or []:
@@ -3322,12 +3455,15 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
             title = str(
                 inputs.get("description") or inputs.get("name") or inputs.get("subagent_type") or "agent"
             )
+            interrupted = text.strip() in {"Tool agent interrupted", "Agent was interrupted"}
             items.append({
                 "id": block.id,
                 "title": title,
                 "type": "agent",
-                "status": "failed" if result.is_error else "completed",
+                "status": "interrupted" if interrupted else ("failed" if result.is_error else "completed"),
                 "summary": " ".join(text.split())[:160],
+                "execution": "background" if inputs.get("run_in_background") else "foreground",
+                "termination_reason": "cancelled" if interrupted else None,
             })
 
     # 2. 后台任务通知（agent / bash / powershell 等）
@@ -3337,26 +3473,24 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
         for block in msg.content:
             if not isinstance(block, TextBlock):
                 continue
-            match = TASK_NOTIFICATION_RE.search(block.text)
-            if not match:
-                continue
-            task_id = match.group("task_id").strip()
-            task_name = (match.group("task_name") or "").strip()
-            # 类型段统一规范化为 PascalCase（旧通知可能是原始 subagent_type；
-            # agent_type_display 对已是驼峰的输入幂等），与 /agent 列表一致
-            if " · " in task_name:
-                name_part, _, type_part = task_name.rpartition(" · ")
-                task_name = f"{name_part} · {agent_type_display(type_part)}"
-            items.append({
-                "id": task_id,
-                "title": task_name or task_id,
-                "type": "agent" if _is_agent_id(task_id, task_name) else "task",
-                "status": match.group("status").strip(),
-                "summary": " ".join((match.group("summary") or "").split())[:160],
-            })
+            for match in TASK_NOTIFICATION_RE.finditer(block.text):
+                task_id = match.group("task_id").strip()
+                task_name = (match.group("task_name") or "").strip()
+                if " · " in task_name:
+                    name_part, _, type_part = task_name.rpartition(" · ")
+                    task_name = f"{name_part} · {agent_type_display(type_part)}"
+                items.append({
+                    "id": task_id,
+                    "title": task_name or task_id,
+                    "type": "agent" if _is_agent_id(task_id, task_name) else "task",
+                    "status": match.group("status").strip(),
+                    "summary": " ".join((match.group("result") or match.group("summary") or "").split())[:160],
+                    "execution": "background",
+                    "termination_reason": match.group("termination_reason"),
+                })
 
-    items.reverse()  # 最近的在最前
-    return items
+    latest = {str(item["id"]): item for item in items}
+    return list(reversed(latest.values()))
 
 
 # 会话内直接修改文件的工具（输入含 file_path/path 字段，路径可界定）

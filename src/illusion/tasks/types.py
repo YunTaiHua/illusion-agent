@@ -24,6 +24,9 @@ from typing import Any, Literal, cast
 TaskType = Literal["local_bash", "local_agent", "remote_agent", "in_process_teammate", "in_process_agent"]
 # 任务状态
 TaskStatus = Literal["pending", "running", "completed", "failed", "killed"]
+TaskTerminationReason = Literal[
+    "user_stop", "agent_stop", "session_closed", "cancelled", "timeout", "error", "nonzero_exit", "signal",
+]
 # 对外显示状态
 TaskDisplayStatus = Literal["pending", "in_progress", "completed", "failed", "killed"]
 
@@ -97,6 +100,31 @@ class TaskRecord:
     async_task: Any | None = None
     # 进程内 agent 的最终结果文本（任务完成后填充，供 task_output 读取）
     result: str | None = None
+    termination_reason: TaskTerminationReason | None = None
+    termination_detail: str | None = None
+    completion_notified: bool = False
+    completion_handled_by_callback: bool = False
+
+
+def task_status_text(task: TaskRecord) -> str:
+    """任务状态的文本快照，供工具结果与摘要共用。"""
+    lines = [f"Task ID: {task.id}", f"Type: {task.type}", f"Status: {task.status}"]
+    if task.termination_reason:
+        lines.append(f"Termination reason: {task.termination_reason}")
+        reasons = {
+            "user_stop": "Stopped by the user.",
+            "agent_stop": "Stopped by the assistant using task_stop.",
+            "session_closed": "Stopped because the owning session was closed.",
+            "cancelled": "Execution was cancelled unexpectedly.",
+            "timeout": "Execution timed out.",
+            "error": "Execution failed.",
+            "nonzero_exit": "The process exited with a non-zero exit code.",
+            "signal": "The process was terminated by a signal.",
+        }
+        lines.append(task.termination_detail or reasons[task.termination_reason])
+    if task.return_code is not None:
+        lines.append(f"Exit code: {task.return_code}")
+    return "\n".join(lines)
 
 
 # task-notification XML 解析正则（用于从 transcript 提取后台任务完成通知）
@@ -110,7 +138,9 @@ TASK_NOTIFICATION_RE = re.compile(
     r"<status>(?P<status>[^<]+)</status>\s*"
     r"<summary>(?P<summary>[^<]*)</summary>\s*"
     r"(?:<task-name>(?P<task_name>[^<]*)</task-name>\s*)?"
-    r"<result>(?P<result>.*?)</result>",
+    r"(?:<termination-reason>(?P<termination_reason>[^<]*)</termination-reason>\s*)?"
+    r"(?:<result>(?P<result>.*?)</result>\s*)?"
+    r"(?=<usage>|</task-notification>)",
     re.DOTALL,
 )
 

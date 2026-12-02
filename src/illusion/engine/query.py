@@ -384,7 +384,9 @@ class BackgroundAgentTracker:
     def __init__(self) -> None:
         self._wake_event: asyncio.Event = asyncio.Event()
         self._completions: list[BgAgentCompletion] = []
-        self._pending_count: int = 0
+        self._pending: set[str] = set()
+        self._settled: set[str] = set()
+        self._deferred_notifications: dict[str, BgAgentCompletion] = {}
         self._shutdown: bool = False
         # 强引用持有后台 task，防止 GC 在 task 完成前回收
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -393,13 +395,18 @@ class BackgroundAgentTracker:
         # 因长时间无活动而退出 busy（agent 仍在运行，下轮 handle_line 续接）。
         self._last_activity: float = time.monotonic()
 
+    @property
+    def _pending_count(self) -> int:
+        return len(self._pending)
+
     def register(self, agent_id: str) -> None:
         """注册一个待处理的后台代理。
 
         Args:
             agent_id: 代理 ID
         """
-        self._pending_count += 1
+        self._settled.discard(agent_id)
+        self._pending.add(agent_id)
         # 注册即视为一次活动，避免刚启动就被 idle 超时误判
         self._last_activity = time.monotonic()
 
@@ -449,32 +456,38 @@ class BackgroundAgentTracker:
             agent_id: 代理 ID
             notification_xml: 格式化的任务通知 XML
         """
-        if self._shutdown:
+        if self._shutdown or agent_id in self._settled:
             return
+        self._settled.add(agent_id)
+        self._pending.discard(agent_id)
         self._completions.append(
             BgAgentCompletion(agent_id=agent_id, notification_xml=notification_xml)
         )
-        # guard 防止 _pending_count 变负（重复 notify 场景）
-        self._pending_count = max(0, self._pending_count - 1)
         # 完成也是一次活动，刷新时间戳
         self._last_activity = time.monotonic()
         # 每次都 set wake_event：wait_for_completion 语义是"等待任意完成"，
         # 而非"等待全部完成"。drain 后 wake_event 会被 clear。
         self._wake_event.set()
 
-    def discard(self, agent_id: str) -> None:
-        """后台任务被用户停止（killed）时调用：递减 pending 计数但不注入通知。
-
-        与 notify_completed 的区别：killed 结果对 LLM 无意义（工具已被用户
-        主动停止），不追加 _completions，避免 has_completions() 变 True 触发
-        _auto_resume_bg 自动恢复、LLM 被无意义调用。
-
-        Args:
-            agent_id: 代理 ID（仅用于日志/计数对称，不存储）
-        """
+    def defer_notification(self, agent_id: str, notification_xml: str) -> None:
+        """保存手动终止结果但不自动唤醒；下一次主动查询时再投递给模型。"""
         if self._shutdown:
             return
-        self._pending_count = max(0, self._pending_count - 1)
+        self.discard(agent_id)
+        self._deferred_notifications[agent_id] = BgAgentCompletion(agent_id, notification_xml)
+
+    def drain_deferred(self) -> list[BgAgentCompletion]:
+        notifications = list(self._deferred_notifications.values())
+        self._deferred_notifications.clear()
+        return notifications
+
+    def discard(self, agent_id: str) -> None:
+        """移除目标任务的待处理计数及续跑通知，不影响其他任务。"""
+        if self._shutdown:
+            return
+        self._pending.discard(agent_id)
+        self._settled.add(agent_id)
+        self._completions = [item for item in self._completions if item.agent_id != agent_id]
         self._last_activity = time.monotonic()
 
     def has_pending(self) -> bool:
@@ -512,8 +525,10 @@ class BackgroundAgentTracker:
         Ctrl+X 停止所有任务后调用，防止已 kill 任务触发的 notify_completed
         导致 auto_resume_bg 错误恢复。
         """
+        self._settled.update(self._pending)
+        self._pending.clear()
         self._completions.clear()
-        self._pending_count = 0
+        self._deferred_notifications.clear()
         self._wake_event.clear()
 
     def shutdown(self) -> None:
@@ -784,6 +799,13 @@ async def run_query(
     turn_count = 0  # 轮次计数器
     while context.max_turns is None or turn_count < context.max_turns:
         turn_count += 1
+        tracker = context.bg_agent_tracker
+        if tracker is not None:
+            deferred = tracker.drain_deferred()
+            if deferred:
+                messages.append(ConversationMessage.from_user_text(
+                    "\n\n".join(item.notification_xml for item in deferred)
+                ))
 
         # --- 上下文警告检查 ---------------
         if not compact_state.warning_suppressed:
@@ -1457,6 +1479,7 @@ async def _execute_tool_call(
                 # 做能力守卫（无能力时明确报错而非注入媒体块）
                 "model_capabilities": context.capabilities,
                 **(context.tool_metadata or {}),
+                "tool_use_id": tool_use_id,
             },
             on_progress=_emit_progress if context.progress_queue is not None else None,
         ),

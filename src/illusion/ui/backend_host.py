@@ -804,7 +804,7 @@ class ReactBackendHost:
                 if event.tool_name in ("enter_plan_mode", "exit_plan_mode"):
                     assert self._bundle is not None
                     # 从设置中读取最新模式（app_state 可能尚未同步）
-                    raw_mode = self._bundle.current_settings().permission.mode.value
+                    raw_mode = self._bundle.engine.permission_checker.effective_mode.value
                     formatted_mode = format_permission_mode(raw_mode)
                     # 同步 app_state 以保持一致
                     self._bundle.app_state.set(permission_mode=raw_mode)
@@ -1645,25 +1645,25 @@ class ReactBackendHost:
                     "value": "default",
                     "label": "默认" if zh else "Default",
                     "description": "写入/执行前询问" if zh else "Ask before write/execute operations",
-                    "active": settings.permission.mode.value == "default",
+                    "active": self._bundle.engine.permission_checker.effective_mode.value == "default",
                 },
                 {
                     "value": "full_auto",
                     "label": "自动" if zh else "Auto",
                     "description": "自动允许所有工具（仍受沙箱限制）" if zh else "Allow all tools automatically (still sandboxed)",
-                    "active": settings.permission.mode.value == "full_auto",
+                    "active": self._bundle.engine.permission_checker.effective_mode.value == "full_auto",
                 },
                 {
                     "value": "yolo",
                     "label": "YOLO",
                     "description": "绕过沙箱完全运行" if zh else "Bypass sandbox and run fully",
-                    "active": settings.permission.mode.value == "yolo",
+                    "active": self._bundle.engine.permission_checker.effective_mode.value == "yolo",
                 },
                 {
                     "value": "plan",
                     "label": "计划模式" if zh else "Plan Mode",
                     "description": "阻止所有写入操作" if zh else "Block all write operations",
-                    "active": settings.permission.mode.value == "plan",
+                    "active": self._bundle.engine.permission_checker.effective_mode.value == "plan",
                 },
             ]
             await self._emit(
@@ -2038,7 +2038,7 @@ class ReactBackendHost:
                     task_id = match.group("task_id").strip()
                     task_name = (match.group("task_name") or "").strip()
                     summary_tag = match.group("summary").strip()
-                    result_text = match.group("result").strip()
+                    result_text = (match.group("result") or "").strip()
                     # 若 <result> 为空，从 tasks 目录的 .log 文件提取实际输出
                     if not result_text:
                         try:

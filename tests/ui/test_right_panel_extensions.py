@@ -309,6 +309,25 @@ class TestCollectAgentTasks:
         assert items[0]["status"] == "completed"
         assert "调研完成" in items[0]["summary"]
 
+    def test_interrupted_front_and_background_are_distinct_executions(self):
+        from illusion.engine.messages import TextBlock, ToolResultBlock, ToolUseBlock
+
+        notification = (
+            "<task-notification><task-id>a12345678</task-id><status>killed</status>"
+            "<summary>review</summary><termination-reason>user_stop</termination-reason>"
+            "<result>Stopped by the user</result></task-notification>"
+        )
+        messages = self._messages([
+            ("assistant", [ToolUseBlock(id="front", name="agent", input={"description": "review", "run_in_background": False})]),
+            ("user", [ToolResultBlock(tool_use_id="front", content="Tool agent interrupted", is_error=True)]),
+            ("user", [TextBlock(text=notification), TextBlock(text=notification)]),
+        ])
+        items = {item["id"]: item for item in _collect_agent_tasks(messages)}
+        assert len(items) == 2
+        assert items["front"]["execution"] == "foreground"
+        assert items["front"]["status"] == "interrupted"
+        assert items["a12345678"]["termination_reason"] == "user_stop"
+
     def test_front_agent_launch_notice_skipped(self):
         """前台 agent 的后台启动通知（非摘要）被跳过（与 /agent 过滤一致）"""
         from illusion.engine.messages import ToolResultBlock, ToolUseBlock
@@ -404,6 +423,45 @@ class TestCollectAgentTasks:
             "a00000002": "检查环境 · Explore",
             "a00000003": "写文档 · GeneralPurpose",
         }
+
+    @pytest.mark.asyncio
+    async def test_web_stop_uses_real_task_state_and_preserves_other_tasks(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from illusion.engine.query import BackgroundAgentTracker
+        from illusion.tasks.manager import get_task_manager
+        from illusion.ui.protocol import FrontendRequest
+        from illusion.ui.runtime import _on_task_complete
+        from illusion.ui.web.ws_web_api import WebApiDispatcher
+
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        manager = get_task_manager()
+        tracker = BackgroundAgentTracker()
+        first = manager.register_in_process_agent_task(description="review", cwd=tmp_path)
+        second = manager.register_in_process_agent_task(description="other", cwd=tmp_path)
+        for task in (first, second):
+            task.metadata["owner_session_id"] = "s1"
+            tracker.register(task.id)
+        first.metadata["source_tool_use_id"] = "same-call"
+        from illusion.engine.messages import ToolResultBlock, ToolUseBlock
+        messages = self._messages([
+            ("assistant", [ToolUseBlock(id="same-call", name="agent", input={"description": "review", "run_in_background": True})]),
+            ("user", [ToolResultBlock(tool_use_id="same-call", content="Tool agent interrupted", is_error=True)]),
+        ])
+        session = SimpleNamespace(engine=SimpleNamespace(messages=messages, _bg_agent_tracker=tracker))
+        host = SimpleNamespace(_bundle=object(), _active_session_id="s1", _sessions={"s1": session}, _emit=AsyncMock())
+        manager.on_task_complete = lambda task_id, task: _on_task_complete(task_id, task, tracker)
+        dispatcher = WebApiDispatcher(host)
+        await dispatcher.handle_web_stop_task(FrontendRequest(type="web_stop_task", session_id="s1", task_id=first.id))
+        events = [call.args[0] for call in host._emit.call_args_list]
+        stopped = next(event for event in events if event.type == "web_task_stopped")
+        assert stopped.success is True
+        assert first.status == "killed"
+        assert first.termination_reason == "user_stop"
+        assert second.status == "running"
+        tasks = next(event.web_agent_tasks for event in events if event.type == "web_agent_tasks")
+        assert {task["id"] for task in tasks} == {first.id, second.id}
+        assert not tracker.has_completions()
 
     def test_empty(self):
         """空会话返回空列表"""

@@ -15,8 +15,6 @@ PowerShell 命令执行工具
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import logging
 import os
 import shutil
 from pathlib import Path
@@ -33,16 +31,8 @@ from illusion.tools.shell_common import (
 )
 from illusion.utils.shell import create_argv_subprocess
 
-logger = logging.getLogger(__name__)
-
 # PowerShell 版本类型
 PowerShellEdition = Literal["core", "desktop"]
-
-
-def _append_chunk(output_file: Path, chunk: bytes) -> None:
-    """将字节块追加写入输出文件（在线程池中执行以避免阻塞事件循环）。"""
-    with output_file.open("ab") as handle:
-        handle.write(chunk)
 
 
 # ---------------------------------------------------------------------------
@@ -360,105 +350,17 @@ class PowerShellTool(BaseTool[PowerShellToolInput]):
 
         # 后台运行模式：注册到 BackgroundTaskManager，返回 task_id
         if arguments.run_in_background:
-            import time as _time
-
-            from illusion.config.paths import get_tasks_dir
-            from illusion.tasks.manager import _task_id, get_task_manager
-            from illusion.tasks.types import TaskRecord
+            from illusion.tasks.manager import get_task_manager
 
             manager = get_task_manager()
-            task_id = _task_id("local_bash")  # powershell 也归入 local_bash 类型
-
-            record = TaskRecord(
-                id=task_id,
-                type="local_bash",
-                status="running",
-                description=arguments.command[:80] if arguments.command else "powershell background",
-                cwd=str(cwd.resolve()),
-                output_file=get_tasks_dir() / f"{task_id}.log",
-                command=arguments.command,
-                created_at=_time.time(),
-                started_at=_time.time(),
+            record = await manager.register_shell_process(
+                process, command=arguments.command, cwd=cwd,
+                description=arguments.command[:80] or "powershell background",
             )
-            await asyncio.to_thread(record.output_file.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(record.output_file.write_text, "", encoding="utf-8")
-            # stamp 归属会话 ID（Web 多会话模式下按上下文路由完成通知）
-            from illusion.tasks.manager import current_task_session_owner
-            owner_sid = current_task_session_owner()
-            if owner_sid:
-                record.metadata["owner_session_id"] = owner_sid
-            manager._tasks[task_id] = record
-            manager._output_locks[task_id] = asyncio.Lock()
-            # 注册 process，使 stop_task 能找到并终止（否则 stop 直接返回，无法打断）
-            manager._processes[task_id] = process
-            # 注册到 bg_agent_tracker，使完成时能自动通知 LLM
-            tracker = context.metadata.get("bg_agent_tracker") if context.metadata else None
+            task_id = record.id
+            tracker = context.metadata.get("bg_agent_tracker")
             if tracker is not None:
                 tracker.register(task_id)
-
-            async def _background_wait() -> None:
-                """后台等待进程完成，累积输出到 task output_file。"""
-                try:
-                    assert process.stdout is not None
-                    assert process.stderr is not None
-                    while True:
-                        chunk = await process.stdout.read(4096)
-                        if not chunk:
-                            break
-                        # 锁保护共享输出文件，I/O 委托给线程池避免阻塞事件循环
-                        async with manager._output_locks[task_id]:
-                            await asyncio.to_thread(_append_chunk, record.output_file, chunk)
-                    # stderr 也累积到 output_file（与 manager._copy_output 一致）
-                    stderr_data = await process.stderr.read()
-                    if stderr_data:
-                        async with manager._output_locks[task_id]:
-                            await asyncio.to_thread(_append_chunk, record.output_file, stderr_data)
-                    return_code = await process.wait()
-                    record.return_code = return_code
-                    # 已被 stop_task 标记为 killed 时不覆盖（与 manager._watch_process 一致）
-                    if record.status != "killed":
-                        record.status = "completed" if return_code == 0 else "failed"
-                    record.ended_at = _time.time()
-                    # 通知 on_task_complete 回调
-                    if manager.on_task_complete is not None:
-                        try:
-                            manager.on_task_complete(task_id, record)
-                        except (OSError, RuntimeError, ValueError, KeyError):
-                            logger.warning("[powershell_tool] on_task_complete callback failed for %s", task_id, exc_info=True)
-                    # 清理注册（与 manager._watch_process 一致）
-                    manager._processes.pop(task_id, None)
-                    manager._waiters.pop(task_id, None)
-                except asyncio.CancelledError:
-                    # task_stop 取消时，终止整个进程树
-                    from illusion.utils.shell import terminate_process_tree
-                    await terminate_process_tree(process)
-                    record.status = "killed"
-                    record.ended_at = _time.time()
-                    manager._processes.pop(task_id, None)
-                    manager._waiters.pop(task_id, None)
-                    # 递减 tracker 计数（被停止的任务不注入通知）
-                    if tracker is not None:
-                        tracker.discard(task_id)
-                    raise
-                except (OSError, RuntimeError):
-                    logger.exception("[powershell_tool] Background task %s failed", task_id)
-                    record.status = "failed"
-                    record.ended_at = _time.time()
-                    manager._processes.pop(task_id, None)
-                    manager._waiters.pop(task_id, None)
-                finally:
-                    # 关闭 subprocess transport，避免 Windows 上管道句柄泄漏
-                    # （stop_task 杀进程后 process.wait() 可能不返回，transport
-                    #   不会自动关闭，_background_wait 被 cancel 时泄漏）
-                    transport = getattr(process, "_transport", None)
-                    if transport is not None:
-                        with contextlib.suppress(Exception):
-                            transport.close()
-
-            bg_async_task = asyncio.create_task(_background_wait(), name=f"ps-bg-{task_id}")
-            record.async_task = bg_async_task
-            # 注册 watcher，使 stop_task 杀进程后能等待 _background_wait 完成
-            manager._waiters[task_id] = bg_async_task
 
             return ToolResult(
                 output=(

@@ -281,6 +281,8 @@ class TaskNotification:
     usage: dict[str, int] | None = None
     """使用统计信息。"""
 
+    termination_reason: str | None = None
+
 
 # 使用统计字段名
 _USAGE_FIELDS = ("total_tokens", "tool_uses", "duration_ms")
@@ -296,6 +298,8 @@ def format_task_notification(n: TaskNotification) -> str:
     ]
     if n.task_name:
         parts.append(f"<task-name>{n.task_name}</task-name>")
+    if n.termination_reason:
+        parts.append(f"<termination-reason>{n.termination_reason}</termination-reason>")
     # 仅在 result 非空时输出 <result> 标签
     if n.result:
         parts.append(f"<result>{n.result}</result>")
@@ -338,6 +342,7 @@ def parse_task_notification(xml: str) -> TaskNotification:
         task_name=task_name,
         result=result,
         usage=usage,
+        termination_reason=_extract("termination-reason"),
     )
 
 

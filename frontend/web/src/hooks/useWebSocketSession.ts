@@ -28,6 +28,7 @@ import type {
   AgentCatalog,
   AgentModelOption,
   AgentTaskItem,
+  ImageAttachment,
   BackendEvent,
   FileContentPayload,
   FileTreeNode,
@@ -533,6 +534,9 @@ export interface WebSocketSessionState {
   openFileDiff: (path: string) => void;
   /** 拉取智能体与后台任务（web_request_agent_tasks，随活跃会话） */
   requestAgentTasks: () => void;
+  stopAgentTask: (taskId: string) => void;
+  /** 读取 Markdown 内嵌媒体（相对文档目录解析） */
+  readMedia: (path: string, docDir?: string) => Promise<{ mime: string; data: string } | null>;
   /** 查看智能体/任务摘要（复用 /agent 指令，结果在预览面板展示） */
   viewAgentSummary: (id: string) => void;
   /** 拉取会话内修改文件列表（web_request_session_files，随活跃会话） */
@@ -585,7 +589,7 @@ export interface WebSocketSessionState {
   clearModal: () => void;
   setBusyTrue: () => void;
   /** 乐观提交用户文本：立即渲染 user 消息（后端回执按文本去重），杜绝消息被吞/卡住 */
-  optimisticSubmit: (line: string) => void;
+  optimisticSubmit: (line: string, images?: ImageAttachment[]) => void;
   requestSelectCommand: (command: string) => void;
   setEffortValue: (value: string) => void;
   setModelValue: (value: string) => void;
@@ -608,7 +612,7 @@ export interface WebSocketSessionState {
   /** 注册版本更新提醒回调（update_available 事件触发，参数为最新版本号） */
   setOnUpdateAvailable: (fn: ((latestVersion: string) => void) | null) => void;
   /** 注册 rewind 回填回调（session_rewind 事件触发，参数为被回退的 user 消息） */
-  setOnRewindRestored: (fn: ((text: string) => void) | null) => void;
+  setOnRewindRestored: (fn: ((text: string, images: ImageAttachment[]) => void) | null) => void;
   /** 注册 toast 通知回调（toast 事件触发：监管判定 / 音效 / 系统级通知透传由 App 决策） */
   setOnToast: (fn: ((payload: ToastPayload) => void) | null) => void;
 }
@@ -683,6 +687,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const [sessionFiles, setSessionFiles] = useState<SessionFileItem[]>([]);
   /** 会话文件拉取中（区块加载态） */
   const [sessionFilesLoading, setSessionFilesLoading] = useState(false);
+  const mediaRequestsRef = useRef(new Map<string, (value: { mime: string; data: string } | null) => void>());
   // @ 提及补全：响应直通订阅方（PromptInput 持有缓存），不设状态避免整页重渲染
   const fileMentionListenersRef = useRef<Set<(r: { requestId: string; query: string; candidates: FileMentionCandidate[] }) => void>>(new Set());
   const subscribeFileMentions = useCallback((cb: (r: { requestId: string; query: string; candidates: FileMentionCandidate[] }) => void): (() => void) => {
@@ -825,7 +830,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const onSelectRequestRef = useRef<((payload: SelectRequestPayload) => void) | null>(null);
   const onCommandResultRef = useRef<((text: string, type: string, requestId?: string) => void) | null>(null);
   /** rewind 被回退的 user 消息回调（App 注册，回填输入框） */
-  const onRewindRestoredRef = useRef<((text: string) => void) | null>(null);
+  const onRewindRestoredRef = useRef<((text: string, images: ImageAttachment[]) => void) | null>(null);
   const onUpdateAvailableRef = useRef<((latestVersion: string) => void) | null>(null);
   /** toast 事件回调（App 注册：监管判定 + 音效 + 系统级通知透传） */
   const onToastRef = useRef<((payload: ToastPayload) => void) | null>(null);
@@ -838,7 +843,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
 
   const setOnSelectRequest = useCallback((fn: ((payload: SelectRequestPayload) => void) | null) => { onSelectRequestRef.current = fn; }, []);
   const setOnCommandResult = useCallback((fn: ((text: string, type: string) => void) | null) => { onCommandResultRef.current = fn; }, []);
-  const setOnRewindRestored = useCallback((fn: ((text: string) => void) | null) => { onRewindRestoredRef.current = fn; }, []);
+  const setOnRewindRestored = useCallback((fn: ((text: string, images: ImageAttachment[]) => void) | null) => { onRewindRestoredRef.current = fn; }, []);
   const setOnUpdateAvailable = useCallback((fn: ((latestVersion: string) => void) | null) => { onUpdateAvailableRef.current = fn; }, []);
   const setOnToast = useCallback((fn: ((payload: ToastPayload) => void) | null) => { onToastRef.current = fn; }, []);
 
@@ -1098,14 +1103,14 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
    *
    * @param line - 用户输入的原始文本
    */
-  const optimisticSubmit = useCallback((line: string): void => {
+  const optimisticSubmit = useCallback((line: string, images: ImageAttachment[] = []): void => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
     const trimmed = line.trim();
     // 文本通道的真实用户消息一律乐观渲染（含以 / 开头的非命令文本）；
     // 命令由通道 1 分发（web_query/apply_select_command），不会走到这里
-    if (!trimmed) return;
-    const item: TranscriptItem = { role: 'user', text: trimmed };
+    if (!trimmed && !images.length) return;
+    const item: TranscriptItem = { role: 'user', text: trimmed, images };
     optimisticUserRef.current[sid] = item;
     pushLiveUser(sid, item);
   }, [pushLiveUser]);
@@ -1557,9 +1562,26 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     setActivePreviewKey(null);
   }, [applyPreviewTabs]);
 
+  /** 读取 Markdown 内嵌媒体（相对文档目录解析，不打开预览标签页） */
+  const readMedia = useCallback((path: string, docDir?: string): Promise<{ mime: string; data: string } | null> => {
+    return new Promise((resolve) => {
+      const requestId = genRequestId('media');
+      mediaRequestsRef.current.set(requestId, resolve);
+      sendRequest({ type: 'web_read_media', path, doc_dir: docDir, request_id: requestId });
+      window.setTimeout(() => {
+        if (mediaRequestsRef.current.delete(requestId)) resolve(null);
+      }, 15000);
+    });
+  }, [sendRequest]);
+
   /** 拉取智能体与后台任务（随活跃会话；切会话后由统一刷新触发重拉） */
   const requestAgentTasks = useCallback((): void => {
     sendRequest({ type: 'web_request_agent_tasks' });
+  }, [sendRequest]);
+
+  /** 终止单个后台任务；回执由 web_task_stopped 事件结算 */
+  const stopAgentTask = useCallback((taskId: string): void => {
+    sendRequest({ type: 'web_stop_task', task_id: taskId, request_id: genRequestId('task') });
   }, [sendRequest]);
 
   /** 拉取会话内修改文件列表（随活跃会话；显式绑定会话，切会话后由统一刷新重拉） */
@@ -1912,7 +1934,15 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         // 一致，统一由绑定会话的 web_resources 驱动，避免被全局快照拉回旧目录状态。
         return;
       }
-      if (evt.type === 'tasks_snapshot') { setTasks(evt.tasks ?? []); return; }
+      if (evt.type === 'tasks_snapshot') {
+        setTasks(evt.tasks ?? []);
+        if (evt.tasks?.some(task =>
+          task.metadata?.owner_session_id === activeSessionIdRef.current &&
+          (task.status === 'in_progress' || task.status === 'pending'))) {
+          requestAgentTasks();
+        }
+        return;
+      }
       if (evt.type === 'update_available' && evt.latest_version) {
         onUpdateAvailableRef.current?.(evt.latest_version);
         return;
@@ -1992,11 +2022,12 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           if (suppressTranscriptRef.current) return;
           // 同文回执确认乐观项，补回本次实际激活的资源快照。按对象替换以区分历史重复文本。
           const optimistic = optimisticUserRef.current[sid];
-          if (optimistic && evt.item.role === 'user' && evt.item.text === optimistic.text) {
+          if (optimistic && evt.item.role === 'user' && evt.item.text === optimistic.text
+            && JSON.stringify(evt.item.images?.map(image => image.id) ?? []) === JSON.stringify(optimistic.images?.map(image => image.id) ?? [])) {
             optimisticUserRef.current[sid] = null;
             const index = view.items.indexOf(optimistic);
             if (index >= 0) {
-              if (evt.item.slash_references != null) {
+              if (evt.item.slash_references != null || evt.item.images?.length) {
                 const items = view.items.slice();
                 items[index] = evt.item;
                 patchView(sid, { items });
@@ -2285,17 +2316,28 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         }
 
         // rewind 被回退的 user 消息：回填输入框（转录已由 replace_transcript 刷新）
-        if (evt.type === 'session_rewind' && evt.restored_text) {
+        if (evt.type === 'session_rewind' && evt.restored_text != null) {
           optimisticUserRef.current[sid] = null;
-          if (sid === activeSessionIdRef.current) onRewindRestoredRef.current?.(evt.restored_text);
+          if (sid === activeSessionIdRef.current) onRewindRestoredRef.current?.(evt.restored_text, evt.restored_images ?? []);
           return;
         }
 
         // 会话级错误 → 转录
         if (evt.type === 'error') {
-          if (evt.session_id && evt.message === 'Session is busy' && submittedLinesRef.current[sid]) {
+          const pendingSubmit = submittedLinesRef.current[sid] ?? 0;
+          const optimistic = optimisticUserRef.current[sid];
+          // 提交被后端拒绝（如图片签名/大小校验失败）：回滚乐观消息与 busy，
+          // 否则输入框卡在停止态。正常流错误在回执后 optimistic 已清空，不会命中。
+          if (evt.session_id && evt.message !== 'Session is busy' && optimistic && pendingSubmit > 0) {
             const remaining = --submittedLinesRef.current[sid]!;
-            const optimistic = optimisticUserRef.current[sid];
+            delete optimisticUserRef.current[sid];
+            patchView(sid, {
+              items: view.items.filter(i => i !== optimistic),
+              liveTurnStartIndex: null,
+              busy: remaining ? 'line' : false,
+            });
+          } else if (evt.session_id && evt.message === 'Session is busy' && pendingSubmit) {
+            const remaining = --submittedLinesRef.current[sid]!;
             if (optimistic) {
               delete optimisticUserRef.current[sid];
               patchView(sid, { items: view.items.filter((i) => i !== optimistic), liveTurnStartIndex: null,
@@ -2477,6 +2519,22 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         const sid = evt.session_id;
         if (!sid || !activeSessionIdRef.current || sid === activeSessionIdRef.current) {
           setAgentTasks((evt.web_agent_tasks as AgentTaskItem[]) ?? []);
+        }
+        return;
+      }
+      if (evt.type === 'web_task_stopped') {
+        if (evt.error) onCommandResultRef.current?.(evt.error, 'error');
+        return;
+      }
+      if (evt.type === 'web_media_content') {
+        const requestId = evt.request_id;
+        const resolver = requestId ? mediaRequestsRef.current.get(requestId) : undefined;
+        if (resolver && requestId) {
+          mediaRequestsRef.current.delete(requestId);
+          const payload = evt.web_media_content;
+          resolver(payload && !payload.error && payload.data_b64
+            ? { mime: payload.mime ?? 'application/octet-stream', data: payload.data_b64 }
+            : null);
         }
         return;
       }
@@ -2768,7 +2826,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       activePreviewTab: previewTabs.find((tb) => tb.key === activePreviewKey) ?? null,
       activatePreviewTab, closePreviewTab, closeOtherPreviewTabs, closeAllPreviewTabs, switchPreviewTabKind,
       requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
-      requestAgentTasks, viewAgentSummary, requestSessionFiles, openSessionFile,
+      requestAgentTasks, stopAgentTask, viewAgentSummary, requestSessionFiles, openSessionFile, readMedia,
       ready, firstLogin, showThinking,
       swarmTeammates, swarmNotifications, bgAgentLabel, connected, connectionError,
       bootstrapping,
@@ -2829,7 +2887,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     previewTabs, activePreviewKey,
     activatePreviewTab, closePreviewTab, closeOtherPreviewTabs, closeAllPreviewTabs, switchPreviewTabKind,
     requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
-    requestAgentTasks, viewAgentSummary, requestSessionFiles, openSessionFile,
+    requestAgentTasks, stopAgentTask, viewAgentSummary, requestSessionFiles, openSessionFile, readMedia,
     ready, firstLogin, showThinking, swarmTeammates, swarmNotifications,
     bgAgentLabel, connected, connectionError, sessionViews, sessionList, activeSessionId,
     workspaces, resourcesCwd, awaitingNewSession,

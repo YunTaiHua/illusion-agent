@@ -118,7 +118,9 @@ class PermissionChecker:
         Args:
             settings: 权限设置对象
         """
-        self._settings = settings
+        # 会话级快照：引擎持有的检查器不再共享可变 settings 对象，
+        # 计划模式等会话级覆盖不会经全局配置泄漏到其他会话
+        self._settings = settings.model_copy(deep=True)
         # 进入计划模式前的权限模式，用于退出时恢复
         self._pre_plan_mode: PermissionMode | None = None
         # 当前计划文件路径（plan mode 下豁免写入限制）
@@ -167,11 +169,43 @@ class PermissionChecker:
         self._settings.mode = mode
 
     def restore_mode(self) -> None:
-        """恢复到进入计划模式之前的权限模式，并清理计划文件路径。"""
-        if self._pre_plan_mode is not None:
-            self._settings.mode = self._pre_plan_mode
-            self._pre_plan_mode = None
+        """退出计划模式并清理计划文件路径。
+
+        没有记录到前置模式时（例如以 PLAN 启动或检查器被重建）回退到
+        DEFAULT，绝不能停留在 PLAN——否则批准后变更工具仍被拦截。
+        """
+        target = self._pre_plan_mode if self._pre_plan_mode is not None else PermissionMode.DEFAULT
+        if target == PermissionMode.PLAN:
+            target = PermissionMode.DEFAULT
+        self._settings.mode = target
+        self._pre_plan_mode = None
         self._plan_file_path = None
+
+    def reset_mode(self, mode: PermissionMode) -> None:
+        """直接设定基础模式并清除计划前置记录（用于恢复持久化状态）。"""
+        self._settings.mode = mode
+        self._pre_plan_mode = None
+
+    def enter_plan(self, plan_file: str) -> None:
+        """进入计划模式并注册可写计划文件（幂等）。
+
+        先记录当前真实非 PLAN 模式，再切换；重复进入不会覆盖最初的前置模式。
+        """
+        if self._settings.mode != PermissionMode.PLAN:
+            self.set_mode(PermissionMode.PLAN)
+        elif self._pre_plan_mode is None:
+            self._pre_plan_mode = PermissionMode.DEFAULT
+        self.set_plan_file(plan_file)
+
+    @property
+    def effective_mode(self) -> PermissionMode:
+        """引擎实际生效的权限模式（会话级覆盖优先）。"""
+        return self._settings.mode
+
+    @property
+    def pre_plan_mode(self) -> PermissionMode:
+        """进入计划模式前的模式（未进入时为 DEFAULT）。"""
+        return self._pre_plan_mode or PermissionMode.DEFAULT
 
     def set_plan_file(self, file_path: str) -> None:
         """设置当前计划文件路径，使其在 plan mode 下可写。

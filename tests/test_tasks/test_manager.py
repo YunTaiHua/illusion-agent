@@ -331,3 +331,76 @@ def test_cleanup_old_task_logs_keeps_recent(monkeypatch, tmp_path):
     BackgroundTaskManager()
 
     assert log.exists()
+
+
+@pytest.mark.asyncio
+async def test_stopping_agent_emits_one_terminal_callback(tmp_path, monkeypatch):
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    manager = BackgroundTaskManager()
+    calls = []
+    manager.on_task_complete = lambda task_id, task: calls.append((task_id, task.status, task.termination_reason))
+    record = manager.register_in_process_agent_task(description="review", cwd=tmp_path)
+    started = asyncio.Event()
+
+    async def run():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            manager.finish_task(record.id, status="failed", reason="cancelled")
+            raise
+
+    execution = asyncio.create_task(run())
+    manager.bind_agent_task(record.id, execution, lambda task: None)
+    await started.wait()
+    await manager.stop_task(record.id)
+    await manager.stop_task(record.id)
+    assert calls == [(record.id, "killed", "user_stop")]
+
+
+@pytest.mark.asyncio
+async def test_agent_cancelled_before_first_schedule_is_finalized(tmp_path, monkeypatch):
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    manager = BackgroundTaskManager()
+    record = manager.register_in_process_agent_task(description="review", cwd=tmp_path)
+    execution = asyncio.create_task(asyncio.Event().wait())
+    calls = []
+    manager.bind_agent_task(record.id, execution, lambda task: calls.append(task.status))
+    await manager.stop_task(record.id)
+    assert record.status == "killed"
+    assert record.termination_reason == "user_stop"
+    assert calls == ["killed"]
+
+
+@pytest.mark.asyncio
+async def test_process_stderr_is_drained_while_stdout_is_open(tmp_path, monkeypatch):
+    import shlex
+    import sys
+
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    manager = BackgroundTaskManager()
+    script = "import sys; sys.stderr.write('x' * 200000); sys.stderr.flush(); print('done')"
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    record = await manager.create_shell_task(command=command, description="stderr", cwd=tmp_path)
+    await asyncio.wait_for(manager._waiters[record.id], 10)
+    assert record.status == "completed"
+    assert "done" in manager.read_task_output(record.id)
+
+
+@pytest.mark.asyncio
+async def test_restart_notifies_tracker_reregistration(tmp_path, monkeypatch):
+    """续聊重启后必须重新登记 tracker，否则新一代完成通知被 _settled 吞掉。"""
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    manager = BackgroundTaskManager()
+    restarted: list[str] = []
+    manager.on_task_restart = lambda task_id, task: restarted.append(task_id)
+    record = await manager.create_agent_task(
+        prompt="first", description="agent", cwd=tmp_path,
+        command="while read line; do echo got:$line; break; done",
+    )
+    await asyncio.wait_for(manager._waiters[record.id], timeout=5)
+    await manager.write_to_task(record.id, "second")
+    await asyncio.wait_for(manager._waiters[record.id], timeout=5)
+    assert restarted == [record.id]
+    assert record.completion_notified is True
+    assert record.completion_handled_by_callback is False

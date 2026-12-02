@@ -12,23 +12,15 @@
  */
 
 import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import {
   parsePromptWebElementContexts,
   type WebElementContextComposerAttachment,
 } from "../lib/webElementContext";
 import { GlobeIcon } from "./icons";
-import remarkGfm from "remark-gfm";
-import remarkSuperscript from "../remarkSuperscript";
+import ImageAttachments from "./ImageAttachments";
 import { TranscriptMentions } from "../utils/mention";
-import rehypeHighlight from "rehype-highlight";
-import rehypeRaw from "rehype-raw";
-import rehypeSanitize, {
-  defaultSchema,
-  type Options as SanitizeOptions,
-} from "rehype-sanitize";
-import type { PluggableList } from "unified";
-import "highlight.js/styles/github.css";
+import MarkdownContent from "./MarkdownContent";
+import remarkSuperscript from "../remarkSuperscript";
 import { t, type UiLanguage } from "../i18n";
 import { useSmoothReveal } from "../hooks/useSmoothReveal";
 import { toolDisplayName } from "../utils/toolDisplayName";
@@ -43,278 +35,6 @@ import {
   RegenerateIcon,
   RewindIcon,
 } from "./icons";
-
-/**
- * HTML 消毒 schema（防 XSS）
- *
- * 基于 rehype-sanitize 默认白名单：
- * - 过滤 script/style/iframe 及全部 on* 事件属性（如 <img onerror=...>）
- * - 额外允许 className（rehype-highlight 注入的语言类与 hljs 高亮 span 需要）
- * - img src 额外允许 data: 协议（兼容 base64 内联图片）
- *
- * 导出供文件预览的 markdown 渲染（FileRichPreview）复用同一消毒策略。
- */
-export const sanitizeSchema: SanitizeOptions = {
-  ...defaultSchema,
-  attributes: {
-    ...defaultSchema.attributes,
-    "*": [...(defaultSchema.attributes?.["*"] ?? []), "className"],
-  },
-  protocols: {
-    ...defaultSchema.protocols,
-    src: [...(defaultSchema.protocols?.src ?? []), "data"],
-  },
-};
-
-/** 所有 markdown 渲染共用的 rehype 插件链：代码高亮 → 原始 HTML → 消毒
- *  （导出供文件预览 markdown 渲染复用，见 FileRichPreview） */
-export const rehypePlugins: PluggableList = [
-  rehypeHighlight,
-  rehypeRaw,
-  [rehypeSanitize, sanitizeSchema],
-];
-
-/** 行内代码内容为纯 URL 时渲染为可点击链接 */
-const URL_PATTERN = /^https?:\/\/[^\s<>()`"']+$/;
-
-/** 提取 code 文本中的有效 URL（去除尾部标点），无效返回 undefined */
-function codeUrl(text: string): string | undefined {
-  const href = text.trim().replace(/[),.;!?]+$/, "");
-  if (!URL_PATTERN.test(href)) return undefined;
-  try {
-    return new URL(href).toString();
-  } catch {
-    return undefined;
-  }
-}
-
-/** 从 rehype-highlight 注入的 className 中提取语言名 */
-function extractLanguage(props: Record<string, unknown>): string | undefined {
-  const className = (props.className as string) || "";
-  const match = className.match(/language-(\w+)/);
-  return match?.[1];
-}
-
-/** 递归提取 React children 中的纯文本 */
-function extractText(children: React.ReactNode): string {
-  return React.Children.toArray(children)
-    .map((c) => {
-      if (typeof c === "string") return c;
-      if (typeof c === "number") return String(c);
-      if (
-        React.isValidElement(c) &&
-        (c.props as { children?: React.ReactNode }).children
-      ) {
-        return extractText((c.props as { children: React.ReactNode }).children);
-      }
-      return "";
-    })
-    .join("");
-}
-
-/** 去除代码块尾部空行，返回处理后的 children */
-function trimCodeTrailingLines(children: React.ReactNode): React.ReactNode {
-  return React.Children.map(children, (child) => {
-    if (!React.isValidElement(child)) return child;
-    const el = child as React.ReactElement<{ children?: React.ReactNode }>;
-    if (typeof el.type === "string" && el.type === "code") {
-      const arr = React.Children.toArray(el.props.children);
-      while (arr.length > 0) {
-        const last = arr[arr.length - 1];
-        if (typeof last === "string" && last.trim() === "") arr.pop();
-        else break;
-      }
-      if (arr.length > 0) {
-        const last = arr[arr.length - 1];
-        if (typeof last === "string" && /\n+$/.test(last)) {
-          arr[arr.length - 1] = last.replace(/\n+$/, "");
-        }
-      }
-      return React.cloneElement(el, undefined, ...arr);
-    }
-    return el;
-  });
-}
-
-/**
- * URL 转换（react-markdown 的 urlTransform）
- *
- * 默认只放行安全协议（http/https/mailto 等），data: 会被过滤成空导致
- * base64 内联图片无法显示；这里额外放行图片 src 的 data: 协议，
- * 其余 URL 沿用默认安全校验（javascript: 等仍被拦截）。
- */
-const urlTransform = (url: string, key: string): string => {
-  if (key === "src" && url.startsWith("data:")) return url;
-  return defaultUrlTransform(url);
-};
-
-/** 复制按钮的 SVG 图标 */
-function CodeCopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const handleCopy = () => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  };
-  return (
-    <button
-      className={`code-copy-btn${copied ? " copied" : ""}`}
-      onClick={handleCopy}
-      title="复制"
-    >
-      <span className="copy-icon">
-        <svg
-          viewBox="0 0 20 20"
-          fill="none"
-          stroke="currentColor"
-          strokeLinecap="round"
-        >
-          <path d="M6.2513 6.24935V2.91602H17.0846V13.7493H13.7513M13.7513 6.24935V17.0827H2.91797V6.24935H13.7513Z" />
-        </svg>
-      </span>
-      <span className="copy-check">
-        <svg
-          viewBox="0 0 20 20"
-          fill="none"
-          stroke="currentColor"
-          strokeLinecap="square"
-        >
-          <path d="M5 11.9657L8.37838 14.7529L15 5.83398" />
-        </svg>
-      </span>
-    </button>
-  );
-}
-
-/** 图片文件 URL 判定（含 query/hash 后缀，如 https://x.com/a.png?raw=1） */
-const IMAGE_URL_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)(\?.*)?(#.*)?$/i;
-
-/**
- * 自定义 markdown 组件
- *
- * - pre：代码块顶栏（语言名 + 复制按钮）
- * - img：点击在应用内打开图片预览（不跳转外部浏览器，避免桌面端被困）
- * - a：图片链接在应用内预览；外部链接新标签打开并强制 rel="noopener noreferrer"
- *   防 tabnabbing（反向劫持），web 端不离开应用、桌面端由 setWindowOpenHandler 接管
- * - code：行内代码内容为纯 URL 时渲染为可点击链接
- */
-const mdComponents = {
-  // GFM 表格：固有最小宽度可能超过窄容器（文件预览挤占聊天区后），
-  // 包一层横向滚动容器让表格在自己内部滚动，不把聊天容器撑出横向滚动条
-  table: ({ children, ...rest }: React.ComponentPropsWithoutRef<"table">) => (
-    <div className="overflow-x-auto">
-      <table {...rest}>{children}</table>
-    </div>
-  ),
-  pre: ({ children, ...rest }: React.ComponentPropsWithoutRef<"pre">) => {
-    const codeChild = children as
-      | React.ReactElement<{ className?: string; children?: React.ReactNode }>
-      | undefined;
-    const lang =
-      extractLanguage((codeChild?.props as Record<string, unknown>) || {}) ||
-      "text";
-    const rawText = extractText(codeChild?.props?.children ?? children);
-    return (
-      <div className="code-block-wrap">
-        <div className="code-block-header">
-          <span className="code-lang-label">{lang}</span>
-          <CodeCopyButton text={rawText} />
-        </div>
-        <pre {...rest}>{trimCodeTrailingLines(children)}</pre>
-      </div>
-    );
-  },
-  img: ({ src, alt, ...rest }: React.ComponentPropsWithoutRef<"img">) => {
-    // 加载失败（如无效 src）时显示美化占位，保留用户对损坏图片的感知
-    const [failed, setFailed] = useState(false);
-    if (failed) {
-      return (
-        <span
-          className="inline-flex items-center gap-1.5 text-xs text-content-disabled bg-surface-card-alt border border-dashed border-border-medium rounded-md px-2 py-1 my-1 select-none"
-          title={src}
-        >
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <rect x="3" y="3" width="18" height="18" rx="2" />
-            <circle cx="8.5" cy="8.5" r="1.5" />
-            <path d="M21 15l-5-5L5 21" />
-          </svg>
-          {alt || "图片加载失败"}
-        </span>
-      );
-    }
-    return (
-      <img
-        {...rest}
-        src={src}
-        alt={alt}
-        loading="lazy"
-        onClick={() => src && openImagePreview(src)}
-        onError={() => setFailed(true)}
-        className="cursor-zoom-in max-w-full h-auto rounded"
-      />
-    );
-  },
-  a: ({ href, children, ...rest }: React.ComponentPropsWithoutRef<"a">) => {
-    const isExternal = !!href && /^https?:\/\//i.test(href);
-    return (
-      <a
-        {...rest}
-        href={href}
-        {...(isExternal
-          ? { target: "_blank", rel: "noopener noreferrer" }
-          : {})}
-        onClick={(e) => {
-          // 图片链接在应用内预览（桌面端不会被外链拦截器重定向到系统浏览器）
-          if (href && IMAGE_URL_RE.test(href)) {
-            e.preventDefault();
-            openImagePreview(href);
-          }
-        }}
-      >
-        {children}
-      </a>
-    );
-  },
-  code: ({
-    children,
-    className,
-    ...rest
-  }: React.ComponentPropsWithoutRef<"code">) => {
-    // 块级代码（rehype-highlight 注入 language-xxx）不处理；
-    // 行内代码内容为纯 URL 时渲染为可点击链接
-    const isBlock = !!className?.includes("language-");
-    if (!isBlock) {
-      const url = codeUrl(extractText(children));
-      if (url) {
-        return (
-          <a
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="break-all"
-          >
-            {children}
-          </a>
-        );
-      }
-    }
-    return (
-      <code className={className} {...rest}>
-        {children}
-      </code>
-    );
-  },
-};
 
 /**
  * MessageBubble 组件属性接口
@@ -503,6 +223,7 @@ function MessageBubble({
               <TranscriptMentions text={visibleContent} references={item.slash_references} />
             </div>
           )}
+          <ImageAttachments images={item.images ?? []} lang={lang ?? "zh-CN"} />
           {webElementContexts.length > 0 && (
             <WebElementContextCards contexts={webElementContexts} />
           )}
@@ -530,14 +251,11 @@ function MessageBubble({
         {/* overflow-wrap:anywhere：长路径/无空格长 token 在窄容器（文件预览挤占后）
             强制折行，避免把聊天容器撑出横向滚动条（滚动条交叉处出现角块） */}
         <div className="text-content-primary text-sm prose max-w-full select-text [overflow-wrap:anywhere]">
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm, remarkSuperscript]}
-            rehypePlugins={rehypePlugins}
-            urlTransform={urlTransform}
-            components={mdComponents}
-          >
-            {item.text}
-          </ReactMarkdown>
+          <MarkdownContent
+            text={item.text}
+            lang={lang ?? "zh-CN"}
+            remarkPlugins={[remarkSuperscript]}
+          />
         </div>
         {footer}
         {showActions && (
@@ -937,14 +655,11 @@ export const ThinkingBlock = memo(function ThinkingBlock({
           <div onContextMenu={handleContentContextMenu} className="relative">
             <div className="text-sm text-content-secondary leading-relaxed select-text mt-1 opacity-80">
               <div className="prose prose-sm max-w-full [overflow-wrap:anywhere]">
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm, remarkSuperscript]}
-                  rehypePlugins={rehypePlugins}
-                  urlTransform={urlTransform}
-                  components={mdComponents}
-                >
-                  {streaming ? stabilizeStreamingMarkdown(text) : text}
-                </ReactMarkdown>
+                <MarkdownContent
+                  text={streaming ? stabilizeStreamingMarkdown(text) : text}
+                  lang={lang}
+                  remarkPlugins={[remarkSuperscript]}
+                />
               </div>
             </div>
           </div>
@@ -1041,6 +756,39 @@ export const PendingToolBubble = memo(function PendingToolBubble({
           <ProgressMessages messages={progressMessages} />
         </div>
       )}
+    </div>
+  );
+});
+
+/**
+ * 执行被中断的工具行
+ *
+ * 工具已开始但未产生结果（用户停止、异常取消）时仍留在对话流中，
+ * 避免历史记录里整次调用凭空消失。
+ */
+export const InterruptedToolBubble = memo(function InterruptedToolBubble({
+  item,
+  lang,
+}: {
+  item: TranscriptItem;
+  lang: UiLanguage;
+}) {
+  const toolName = item.tool_name ?? "tool";
+  const displayName =
+    toolName === "agent" && item.tool_input
+      ? getAgentDisplayName(item.tool_input)
+      : toolDisplayName(toolName);
+  const summary = item.tool_input ? summarizeInput(toolName, item.tool_input) : "";
+  return (
+    <div data-tool-row className="py-1">
+      <div className="flex items-start text-base text-content-secondary">
+        <span className="mt-2 ml-[3px] mr-[9px] inline-block h-2 w-2 shrink-0 rounded-full bg-content-disabled" />
+        <span className="min-w-0 flex-1 break-all">
+          <span className="text-content-secondary">{displayName}</span>
+          {summary && <span className="text-sm text-content-disabled">（{summary}）</span>}
+        </span>
+        <span className="shrink-0 text-[10px] text-content-secondary">{t(lang, "tool_interrupted")}</span>
+      </div>
     </div>
   );
 });
@@ -1192,18 +940,17 @@ function stabilizeStreamingMarkdown(md: string): string {
 /** 流式正文 Markdown：仅在已揭示前缀变化时重解析（text 完整值涨了但揭示未追上时不触发） */
 const StreamMarkdownBody = memo(function StreamMarkdownBody({
   text,
+  lang = "zh-CN",
 }: {
   text: string;
+  lang?: UiLanguage;
 }) {
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkSuperscript]}
-      rehypePlugins={rehypePlugins}
-      urlTransform={urlTransform}
-      components={mdComponents}
-    >
-      {stabilizeStreamingMarkdown(text)}
-    </ReactMarkdown>
+    <MarkdownContent
+      text={stabilizeStreamingMarkdown(text)}
+      lang={lang}
+      remarkPlugins={[remarkSuperscript]}
+    />
   );
 });
 
@@ -1261,9 +1008,11 @@ export function StreamingReasoning({
  */
 export function StreamingBuffer({
   text,
+  lang,
   onTextVisibleChange,
 }: {
   text: string;
+  lang?: UiLanguage;
   onTextVisibleChange: (visible: boolean) => void;
 }) {
   const reducedMotion = usePrefersReducedMotion();
@@ -1278,7 +1027,7 @@ export function StreamingBuffer({
   return (
     <div className="py-1">
       <div className="text-content-primary text-sm prose max-w-full select-text [overflow-wrap:anywhere]">
-        <StreamMarkdownBody text={smoothText} />
+        <StreamMarkdownBody text={smoothText} lang={lang} />
       </div>
     </div>
   );

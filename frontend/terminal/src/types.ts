@@ -59,6 +59,7 @@ export type TranscriptItem = {
 	role: 'system' | 'user' | 'assistant' | 'assistant_streaming' | 'tool' | 'tool_result' | 'log' | 'plan';
 	/** 消息文本内容 */
 	text: string;
+	images?: Array<{ id: string; filename: string; mime: string; data: string; size: number }>;
 	/** 工具名称（仅在 role 为 'tool' 或 'tool_result' 时存在） */
 	tool_name?: string;
 	/** 工具输入参数（仅在 role 为 'tool' 时存在） */

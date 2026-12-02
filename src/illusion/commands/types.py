@@ -12,9 +12,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from illusion.engine.query_engine import QueryEngine
-
 if TYPE_CHECKING:
+    from illusion.engine.query_engine import QueryEngine
     from illusion.state import AppStateStore
     from illusion.tools.base import ToolRegistry
 
@@ -44,6 +43,7 @@ class CommandResult:
     restored_session_id: str | None = None  # 恢复的会话ID
     refresh_state: bool = False  # 命令处理后是否刷新 app_state（sync_app_state）
     rewind_restored_text: str | None = None  # rewind 被回退的最后一条 user 消息（供前端回填输入框）
+    rewind_restored_images: list[dict[str, Any]] | None = None
     drive_goal: bool = False  # 命令后立即驱动 goal 轮次（/goal 创建 / resume 后）
 
 

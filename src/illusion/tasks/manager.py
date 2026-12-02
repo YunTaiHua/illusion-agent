@@ -43,7 +43,14 @@ from typing import Any
 from uuid import uuid4
 
 from illusion.config.paths import get_tasks_dir
-from illusion.tasks.types import TaskRecord, TaskStatus, TaskType, to_task_internal_status
+from illusion.tasks.types import (
+    TaskRecord,
+    TaskStatus,
+    TaskTerminationReason,
+    TaskType,
+    task_status_text,
+    to_task_internal_status,
+)
 from illusion.utils.log_cleanup import cleanup_old_files
 from illusion.utils.shell import create_shell_subprocess, terminate_process_tree
 
@@ -84,8 +91,11 @@ class BackgroundTaskManager:
         self._output_locks: dict[str, asyncio.Lock] = {}
         self._input_locks: dict[str, asyncio.Lock] = {}
         self._generations: dict[str, int] = {}
+        self._completion_callbacks: dict[str, Callable[[TaskRecord], None]] = {}
         # 子进程退出时回调，用于通知 bg_agent_tracker（由 runtime.py 注册）
         self.on_task_complete: Callable[[str, TaskRecord], None] | None = None
+        # agent 任务续聊重启后重新登记 tracker（否则 _settled 会吞掉新完成通知）
+        self.on_task_restart: Callable[[str, TaskRecord], None] | None = None
         # 清理超过 TTL 的旧 task log
         self._cleanup_old_task_logs()
 
@@ -251,32 +261,81 @@ class BackgroundTaskManager:
         task = self._require_task(task_id)
         task.result = result
 
-    def complete_in_process_agent(
+    def finish_task(
         self,
         task_id: str,
         *,
-        success: bool,
+        status: TaskStatus,
         result: str | None = None,
+        reason: TaskTerminationReason | None = None,
+        detail: str | None = None,
+        return_code: int | None = None,
     ) -> TaskRecord:
-        """标记进程内 agent 任务完成。
-
-        由 _run_background 协程在退出时调用，更新状态、记录 result、
-        触发 on_task_complete 回调。
-        """
+        """落定任务终态，同一执行代次只发布一次完成通知。"""
         task = self._require_task(task_id)
-        task.status = "completed" if success else "failed"
-        task.ended_at = time.time()
+        if task.completion_notified:
+            return task
+        if task.termination_reason not in {"user_stop", "agent_stop", "session_closed"}:
+            task.status = status
+            task.termination_reason = reason
+            task.termination_detail = detail
+        task.ended_at = task.ended_at or time.time()
+        task.return_code = return_code if return_code is not None else task.return_code
         if result is not None:
             task.result = result
         task.async_task = None
-
-        # 通知 on_task_complete 回调（若已注册）
+        task.completion_notified = True
+        callback = self._completion_callbacks.pop(task_id, None)
+        task.completion_handled_by_callback = callback is not None
+        if callback is not None:
+            try:
+                callback(task)
+            except Exception:
+                logger.exception("Task %s completion handler failed", task_id)
         if self.on_task_complete is not None:
             try:
                 self.on_task_complete(task_id, task)
             except Exception:
                 logger.exception("[manager] on_task_complete callback failed for %s", task_id)
         return task
+
+    def complete_in_process_agent(
+        self,
+        task_id: str,
+        *,
+        success: bool,
+        result: str | None = None,
+        reason: TaskTerminationReason | None = None,
+        detail: str | None = None,
+    ) -> TaskRecord:
+        """进程内 agent 完成的兼容入口（统一转发 finish_task）。"""
+        return self.finish_task(
+            task_id, status="completed" if success else "failed", result=result,
+            reason=reason or (None if success else "error"), detail=detail,
+        )
+
+    def bind_agent_task(
+        self, task_id: str, execution: asyncio.Task[None],
+        on_complete: Callable[[TaskRecord], None],
+    ) -> None:
+        """取消发生在协程首次调度前时也必须落定终态。"""
+        self._require_task(task_id).async_task = execution
+        self._completion_callbacks[task_id] = on_complete
+
+        def _done(future: asyncio.Task[None]) -> None:
+            task = self._require_task(task_id)
+            if task.completion_notified:
+                return
+            if future.cancelled():
+                self.finish_task(task_id, status="failed", reason="cancelled")
+            else:
+                error = future.exception()
+                self.finish_task(
+                    task_id, status="failed", reason="error",
+                    detail=str(error) if error else "Agent execution ended without a final result.",
+                )
+
+        execution.add_done_callback(_done)
 
     def get_task(self, task_id: str) -> TaskRecord | None:
         """返回一个任务记录。"""
@@ -308,8 +367,18 @@ class BackgroundTaskManager:
         """更新用于协调和 UI 显示的可变任务元数据。"""
         task = self._require_task(task_id)
 
-        # 处理删除
+        # 处理删除：同时回收进程/等待者/回调，避免运行中的任务被删记录后泄漏
         if status == "deleted":
+            self._completion_callbacks.pop(task_id, None)
+            process = self._processes.pop(task_id, None)
+            waiter = self._waiters.pop(task_id, None)
+            if process is not None and process.returncode is None:
+                asyncio.create_task(terminate_process_tree(process))
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+            self._output_locks.pop(task_id, None)
+            self._input_locks.pop(task_id, None)
+            self._generations.pop(task_id, None)
             self._tasks.pop(task_id, None)
             return task
 
@@ -349,74 +418,37 @@ class BackgroundTaskManager:
             task.comments.append(comments)
         return task
 
-    async def stop_task(self, task_id: str) -> TaskRecord:
-        """终止运行中的任务。
-
-        支持两类任务：
-        - 子进程任务（local_bash / local_agent / remote_agent）：terminate -> kill
-        - 进程内异步任务（in_process_agent）：asyncio.Task.cancel()
-
-        对已自然结束的任务（completed/failed/killed）直接返回当前状态，
-        不抛异常，让调用方根据 task.status 区分"已停止"和"已结束"。
-        """
+    async def stop_task(
+        self, task_id: str, *, reason: TaskTerminationReason = "user_stop",
+    ) -> TaskRecord:
+        """终止一个任务，先记录取消来源，防止退出回调误判成执行失败。"""
         task = self._require_task(task_id)
-
-        # 已结束的任务直接返回（保留原有状态，让工具提示"already finished"）
         if task.status in {"completed", "failed", "killed"}:
             return task
-
-        # 进程内异步任务：通过 asyncio.Task.cancel() 终止
-        if task.type == "in_process_agent":
-            async_task = task.async_task
-            if async_task is not None and not async_task.done():
-                async_task.cancel()
-                try:
-                    await asyncio.wait_for(async_task, timeout=3)
-                except (TimeoutError, asyncio.CancelledError) as exc:
-                    logger.debug("清理异步任务失败: %s", exc)
-            task.async_task = None
-            task.status = "killed"
-            task.ended_at = time.time()
-            # 通知 on_task_complete 回调
-            if self.on_task_complete is not None:
-                try:
-                    self.on_task_complete(task_id, task)
-                except Exception:
-                    logger.exception("[manager] on_task_complete callback failed for %s", task_id)
-            return task
-
-        # 子进程任务：终止整个进程树（terminate -> kill）
-        # 仅 terminate shell 父进程无法终止其派生的子进程（如 bash 内的
-        # python/powershell），必须按平台杀进程树：
-        #   - Windows: taskkill /T /F（遍历父进程 ID 树）
-        #   - POSIX: killpg（后台任务以独立进程组启动）
         process = self._processes.get(task_id)
-        if process is None:
-            # 进程已不在 _processes 中，可能已自然结束但 watcher 还没更新状态。
-            # 直接返回当前 task，让工具提示"already finished"而非报错。
-            return task
-
-        # 先标记 killed：watcher/_background_wait 完成时看到 killed 不会
-        # 覆盖为 completed/failed，保证 on_task_complete 能识别"用户停止"
+        if process is not None and process.returncode is not None:
+            return_code = process.returncode
+            return self.finish_task(
+                task_id, status="completed" if return_code == 0 else "failed",
+                reason=("signal" if return_code < 0 else "nonzero_exit") if return_code else None,
+                return_code=return_code,
+            )
         task.status = "killed"
+        task.termination_reason = reason
         task.ended_at = time.time()
-
-        await terminate_process_tree(process)
-
-        # cancel watcher（manager 的 _watch_process / 工具的 _background_wait）：
-        # 进程被 taskkill 强杀后，Windows 上 process.wait()/stdout.read() 可能
-        # 长时间不返回（ProactorEventLoop 句柄机制），不 cancel 会导致等待超时
-        # 拖慢 stop。cancel 后协程走 CancelledError 分支完成清理。
-        waiter = self._waiters.get(task_id)
-        if waiter is not None and not waiter.done():
-            waiter.cancel()
-            with contextlib.suppress(asyncio.CancelledError, TimeoutError, Exception):
-                await asyncio.wait_for(waiter, timeout=3)
-
-        # 清理注册（watcher 的 CancelledError 分支不负责 pop）
+        if task.type == "in_process_agent":
+            execution = task.async_task
+        else:
+            if process is not None:
+                await terminate_process_tree(process)
+            execution = self._waiters.get(task_id)
+        if execution is not None and not execution.done():
+            execution.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(execution, timeout=3)
         self._processes.pop(task_id, None)
         self._waiters.pop(task_id, None)
-        return task
+        return self.finish_task(task_id, status="killed", reason=reason)
 
     async def write_to_task(self, task_id: str, data: str) -> None:
         """向任务 stdin 写入一行，需要时自动恢复本地 agent。"""
@@ -444,71 +476,123 @@ class BackgroundTaskManager:
         """
         task = self._require_task(task_id)
 
-        # 进程内 agent 优先返回内存 result（最终 assistant 文本）
         if task.type == "in_process_agent" and task.result:
-            return task.result
-
-        content = task.output_file.read_text(encoding="utf-8", errors="replace")
-        if len(content) > max_bytes:
-            return content[-max_bytes:]
-        return content
+            return task.result.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
+        try:
+            with task.output_file.open("rb") as handle:
+                handle.seek(0, 2)
+                handle.seek(max(0, handle.tell() - max_bytes))
+                return handle.read(max_bytes).decode("utf-8", errors="ignore")
+        except FileNotFoundError:
+            return ""
 
     async def _watch_process(
-        self,
-        task_id: str,
-        process: asyncio.subprocess.Process,
-        generation: int,
+        self, task_id: str, process: asyncio.subprocess.Process, generation: int,
     ) -> None:
-        """监视子进程直到完成。"""
-        reader = asyncio.create_task(self._copy_output(task_id, process))
+        """并发消费输出管道，所有退出路径统一落定状态和通知。"""
+        readers = [asyncio.create_task(self._copy_output(task_id, stream))
+                   for stream in (process.stdout, process.stderr) if stream is not None]
+        def owns_task() -> bool:
+            return task_id in self._tasks and self._generations.get(task_id) == generation
+
         try:
+            await asyncio.gather(*readers)
             return_code = await process.wait()
+            if owns_task():
+                reason: TaskTerminationReason | None = None
+                if return_code:
+                    reason = "signal" if return_code < 0 else "nonzero_exit"
+                self.finish_task(
+                    task_id, status="completed" if return_code == 0 else "failed",
+                    reason=reason, return_code=return_code,
+                )
         except asyncio.CancelledError:
-            # 取消时终止整个进程树，避免孤儿进程
-            await terminate_process_tree(process)
-            reader.cancel()
             with contextlib.suppress(Exception):
-                await reader
-            # 清理注册 + 关闭 transport（stop_task 取消 watcher 时调用）
-            self._processes.pop(task_id, None)
-            self._waiters.pop(task_id, None)
+                await terminate_process_tree(process)
+            if owns_task():
+                self.finish_task(task_id, status="failed", reason="cancelled")
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            await terminate_process_tree(process)
+            if owns_task():
+                self.finish_task(task_id, status="failed", reason="error", detail=str(exc))
+        finally:
+            for reader in readers:
+                if not reader.done():
+                    reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+            if owns_task():
+                self._processes.pop(task_id, None)
+                self._waiters.pop(task_id, None)
             transport = getattr(process, "_transport", None)
             if transport is not None:
-                with contextlib.suppress(Exception):
-                    transport.close()
-            raise
-        await reader
+                transport.close()
 
-        current_generation = self._generations.get(task_id)
-        if current_generation != generation:
-            return
-
-        task = self._tasks[task_id]
-        task.return_code = return_code
-        if task.status != "killed":
-            task.status = "completed" if return_code == 0 else "failed"
-        task.ended_at = time.time()
-        self._processes.pop(task_id, None)
-        self._waiters.pop(task_id, None)
-
-        # 通知 on_task_complete 回调（若已注册）
-        if self.on_task_complete is not None:
-            try:
-                self.on_task_complete(task_id, task)
-            except Exception:
-                logger.exception("[manager] on_task_complete callback failed for %s", task_id)
-
-    async def _copy_output(self, task_id: str, process: asyncio.subprocess.Process) -> None:
-        """将进程输出复制到任务输出文件。"""
-        if process.stdout is None:
-            return
+    async def _copy_output(self, task_id: str, stream: asyncio.StreamReader) -> None:
         while True:
-            chunk = await process.stdout.read(4096)
+            chunk = await stream.read(4096)
             if not chunk:
                 return
-            async with self._output_locks[task_id]:
-                with self._tasks[task_id].output_file.open("ab") as handle:
-                    handle.write(chunk)
+            task = self._tasks.get(task_id)
+            lock = self._output_locks.get(task_id)
+            if task is None or lock is None:
+                return
+            async with lock:
+                await asyncio.to_thread(self._append_output, task.output_file, chunk)
+
+    @staticmethod
+    def _append_output(path: Path, chunk: bytes) -> None:
+        with path.open("ab") as handle:
+            handle.write(chunk)
+
+    async def register_shell_process(
+        self, process: asyncio.subprocess.Process, *, command: str,
+        description: str, cwd: str | Path,
+    ) -> TaskRecord:
+        """接管已启动的后台 shell 进程：建记录、stamp 归属、并发消费输出。"""
+        task_id = _task_id("local_bash")
+        output_path = get_tasks_dir() / f"{task_id}.log"
+        try:
+            await asyncio.to_thread(output_path.write_bytes, b"")
+        except BaseException:
+            await terminate_process_tree(process)
+            raise
+        record = TaskRecord(
+            id=task_id, type="local_bash", status="running", description=description,
+            cwd=str(Path(cwd).resolve()), output_file=output_path, command=command,
+            created_at=time.time(), started_at=time.time(),
+        )
+        self._stamp_owner_session(record)
+        self._tasks[task_id] = record
+        self._output_locks[task_id] = asyncio.Lock()
+        self._input_locks[task_id] = asyncio.Lock()
+        self._processes[task_id] = process
+        self._generations[task_id] = 1
+        record.async_task = asyncio.create_task(self._watch_process(task_id, process, 1))
+        self._waiters[task_id] = record.async_task
+        return record
+
+    def task_output_report(self, task_id: str, *, max_bytes: int = 12000) -> dict[str, Any]:
+        """状态与已捕获内容始终同时返回；读取失败不吞掉任务状态。"""
+        task = self._require_task(task_id)
+        try:
+            output = self.read_task_output(task_id, max_bytes=max_bytes)
+        except OSError as exc:
+            output = f"Unable to read captured output: {exc}"
+        if not output:
+            if task.status == "running":
+                output = "Task is still running. No output has been captured yet."
+            elif task.status == "pending":
+                output = "Task has not started yet."
+            else:
+                output = "No output was captured."
+        return {
+            "task_id": task.id, "task_type": task.type, "status": task.status,
+            "running": task.status == "running", "exit_code": task.return_code,
+            "termination_reason": task.termination_reason,
+            "termination_detail": task.termination_detail,
+            "output": output, "status_text": task_status_text(task),
+        }
 
     def _require_task(self, task_id: str) -> TaskRecord:
         """返回任务记录，不存在则抛出异常。"""
@@ -566,7 +650,17 @@ class BackgroundTaskManager:
         task.started_at = time.time()
         task.ended_at = None
         task.return_code = None
-        return await self._start_process(task.id)
+        task.termination_reason = None
+        task.termination_detail = None
+        task.completion_notified = False
+        task.completion_handled_by_callback = False
+        process = await self._start_process(task.id)
+        if self.on_task_restart is not None:
+            try:
+                self.on_task_restart(task.id, task)
+            except Exception:
+                logger.exception("[manager] on_task_restart callback failed for %s", task.id)
+        return process
 
 
 # 按任务目录隔离的任务管理器缓存
