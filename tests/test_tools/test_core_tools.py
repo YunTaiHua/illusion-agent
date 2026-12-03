@@ -16,6 +16,7 @@ from illusion.tools.base import ToolExecutionContext
 from illusion.tools.bash_tool import BashTool, BashToolInput
 from illusion.tools.config_tool import ConfigTool, ConfigToolInput
 from illusion.tools.enter_worktree_tool import EnterWorktreeTool, EnterWorktreeToolInput
+from illusion.tools.exit_worktree_tool import ExitWorktreeTool, ExitWorktreeToolInput
 from illusion.tools.file_edit_tool import FileEditTool, FileEditToolInput
 from illusion.tools.file_read_tool import FileReadTool, FileReadToolInput
 from illusion.tools.file_write_tool import FileWriteTool, FileWriteToolInput
@@ -269,17 +270,23 @@ def _setup_git_repo(cwd: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_worktree_tools(tmp_path: Path):
+    """进入工作树后执行 remove 退出，应回到原目录并删除干净工作树。"""
     await asyncio.to_thread(_setup_git_repo, tmp_path)
 
+    context = ToolExecutionContext(cwd=tmp_path, metadata={"session_id": "sess-1"})
     enter_result = await EnterWorktreeTool().execute(
-        EnterWorktreeToolInput(branch="feature/demo"),
-        ToolExecutionContext(cwd=tmp_path),
+        EnterWorktreeToolInput(name="feature-demo"),
+        context,
     )
     assert enter_result.is_error is False
     worktree_path = Path(enter_result.output.split("Path: ", 1)[1].strip())
     assert worktree_path.exists()
 
-    assert worktree_path.exists()
+    exit_result = await ExitWorktreeTool().execute(
+        ExitWorktreeToolInput(action="remove"), context
+    )
+    assert exit_result.is_error is False
+    assert not worktree_path.exists()
 
 
 @pytest.mark.asyncio
@@ -400,8 +407,9 @@ def test_default_registry_matches_claude_tool_shape():
     names = {tool.name for tool in registry.list_tools()}
 
     assert "powershell" in names
-    assert "team_create" in names
-    assert "team_delete" in names
+    # 未建立的团队协作链路不再注册为工具
+    assert "team_create" not in names
+    assert "team_delete" not in names
 
     # 新的统一 cron 工具
     assert "cron" in names

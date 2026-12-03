@@ -46,8 +46,6 @@ from illusion.tools.skill_tool import SkillTool
 from illusion.tools.sleep_tool import SleepTool
 from illusion.tools.task_output_tool import TaskOutputTool
 from illusion.tools.task_stop_tool import TaskStopTool
-from illusion.tools.team_create_tool import TeamCreateTool
-from illusion.tools.team_delete_tool import TeamDeleteTool
 from illusion.tools.todo_write_tool import TodoWriteTool
 from illusion.tools.web_fetch_tool import WebFetchTool
 from illusion.tools.web_search_tool import WebSearchTool
@@ -102,8 +100,6 @@ def create_default_tool_registry(
         TaskOutputTool(),
         AgentTool(cwd),
         SendMessageTool(),
-        TeamCreateTool(),
-        TeamDeleteTool(),
     ]
     if goal_enabled:
         # goal 工具（get_goal/create_goal/update_goal）

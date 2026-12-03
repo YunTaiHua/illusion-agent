@@ -55,10 +55,11 @@ illusion-agent/
 - **命令执行**: `bash`, `powershell`
 - **搜索**: `glob`, `grep`, `web_fetch`, `web_search`
 - **任务管理**: `task_output`, `task_stop`
-- **Agent 协作**: `agent`, `send_message`, `team_create`, `team_delete`
+- **Agent 协作**: `agent`, `send_message`
 - **模式切换**: `enter_plan_mode`, `exit_plan_mode`
   - `exit_plan_mode` 会触发计划审批：终端/Web 弹出审批卡片，print 模式跨轮次审批（退出码 2），渠道端发送计划内容并等待回复
 - **会话控制**: `enter_worktree`, `exit_worktree`, `todo_write`, `sleep`
+  - 工作树按会话记录所有权，`exit_worktree` 只能处理本会话进入的工作树；`keep` 之后可用 `enter_worktree` 按同一名称重新进入并接管所有权（同一工作树不允许两个会话同时使用）。默认保留，仅当没有未提交/未跟踪文件且 HEAD 未变时才自动回收，有产出的工作树会连同路径、分支与原因一起上报
 - **配置与调试**: `config`, `lsp`, `mcp_auth`, `skill`
 - **MCP 资源**: `list_mcp_resources`, `read_mcp_resource`
 - **交互**: `ask_user_question`

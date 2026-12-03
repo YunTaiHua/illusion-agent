@@ -218,6 +218,31 @@ class PermissionChecker:
         from pathlib import Path
         self._plan_file_path = str(Path(file_path).expanduser().resolve())
 
+    def for_working_directory(self, cwd: Path | str) -> PermissionChecker:
+        """按新的执行目录派生一份独立检查器。
+
+        执行目录切换后，沙箱白名单中的相对路径（默认 "."）需要锚定到新目录；
+        显式 deny 规则与会话权限模式必须延续，不能因为换目录而放宽。会话级
+        已放行路径不继承——它属于原目录，换目录后应重新确认。
+
+        Args:
+            cwd: 新的执行目录。
+
+        Returns:
+            PermissionChecker: 独立的检查器副本（不修改原实例）。
+        """
+        import copy
+
+        from illusion.config.settings import load_settings
+
+        checker = copy.deepcopy(self)
+        checker.sync_sandbox_restrictions(load_settings().sandbox, working_directory=cwd)
+        # 原上下文的拒绝路径仍然有效，不因切换执行目录而获得绕过。
+        checker._sandbox_deny_write = list(dict.fromkeys(self._sandbox_deny_write + checker._sandbox_deny_write))
+        checker._sandbox_deny_read = list(dict.fromkeys(self._sandbox_deny_read + checker._sandbox_deny_read))
+        checker._session_allowed_paths.clear()
+        return checker
+
     def sync_sandbox_restrictions(
         self,
         sandbox_settings: Any,

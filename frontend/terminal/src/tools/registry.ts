@@ -107,8 +107,6 @@ function ensureInitialized(): void {
 	register(createGenericTool('ask_user_question', 'AskUserQuestion'));
 	register(createGenericTool('sleep', 'Sleep'));
 	register(createGenericTool('send_message', 'SendMessage'));
-	register(createGenericTool('team_create', 'TeamCreate'));
-	register(createGenericTool('team_delete', 'TeamDelete'));
 	register(createGenericTool('mcp_auth', 'McpAuth'));
 
 	// Goal 工具（get_goal / create_goal / update_goal）

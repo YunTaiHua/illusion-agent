@@ -9,14 +9,20 @@
  * 滚动结构：单一滚动容器承载行号列（sticky left）与代码，纵向滚动时
  * 行号与内容同步翻动，横向滚动时行号列固定可见。
  *
+ * 加载结构：FilePreviewBody 是预览加载层的唯一持有者。读取载荷、等待
+ * 渲染器代码块、渲染文档与准备媒体共用同一个覆盖层；子视图通过
+ * onRenderState 上报就绪/失败，旧载荷的迟到结果不会提前揭开新载荷的
+ * 加载层。
+ *
  * @module FileViewerModal
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import hljs from 'highlight.js/lib/common';
 import { t, type UiLanguage } from '../i18n';
 import { FileIcon as FileGlyphIcon } from './icons';
 import { FileViewModeToggle, RichFileView, resolveRichKind } from './FileRichPreview';
+import PreviewLoading, { type PreviewRenderReporter, type PreviewRenderState } from './PreviewLoading';
 import type { FileContentPayload } from '../types/protocol';
 
 /** 本地化会话文件预览错误码：后端下发错误码（如 session_not_found），
@@ -145,6 +151,10 @@ export default function FileViewerModal({ lang, payload, loading, onClose, rootD
  * 二进制（图片/音视频/pdf/docx/pptx）按 base64 载荷路由到富文本渲染。
  * 弹窗与右栏停靠列共用，填充父容器（父级需提供确定高度并自带
  * 滚动条间隙内边距）。
+ *
+ * 加载层由本组件独占：reading（读取载荷）或 awaitingRenderer（需要异步
+ * 渲染的富文本尚未就绪）期间，内容对用户不可见、覆盖层显示统一加载指示；
+ * 载荷切换会递增渲染代次，只接受同代次的就绪/失败上报。
  */
 export function FilePreviewBody({ lang, payload, loading, viewMode = 'preview' }: {
   /** 当前 UI 语言 */
@@ -156,13 +166,101 @@ export function FilePreviewBody({ lang, payload, loading, viewMode = 'preview' }
   /** md/svg 双视图当前模式（默认渲染视图；由宿主头部按钮区切换） */
   viewMode?: 'preview' | 'source';
 }) {
+  const kind = resolveRichKind(payload);
+  // 读取载荷：载荷还没到（或只有占位路径），父层只需等待读取。
+  const reading = loading && !payload.error && payload.binary === undefined;
+  // 需要异步渲染的富文本：载荷已到，但子视图尚未完成解析与首屏渲染。
+  const awaitingRenderer = !reading && !payload.error && !!payload.data_b64
+    && (kind === 'docx' || kind === 'pptx' || kind === 'video' || kind === 'audio' || kind === 'pdf');
+  // 渲染代次随载荷切换递增；即使切回同一份载荷，也不能沿用上一代的就绪结果。
+  const [rendered, setRendered] = useState<{ payload: FileContentPayload; revision: number; state: PreviewRenderState }>(() => ({
+    payload, revision: 0, state: 'loading',
+  }));
+  if (rendered.payload !== payload) {
+    setRendered({ payload, revision: rendered.revision + 1, state: 'loading' });
+  }
+  const revision = rendered.revision;
+  const onRenderState = useCallback<PreviewRenderReporter>((state) => {
+    // 即使切回同一份载荷，也必须匹配本次渲染代次，不能被旧任务提前揭幕。
+    setRendered((current) => current.payload === payload && current.revision === revision && current.state !== state
+      ? { ...current, state } : current);
+  }, [payload, revision]);
+  const pending = reading || (awaitingRenderer && (rendered.payload !== payload || rendered.state === 'loading'));
+  // 画布类视图用浅灰背板承接加载层，其余用卡片底色，避免加载时闪白。
+  const canvas = kind === 'docx' || kind === 'pptx' || kind === 'video';
+
+  return (
+    <div className="relative h-full min-h-0" aria-busy={pending}>
+      {/* 内容始终挂载（渲染需要真实布局尺寸），未就绪时隐藏但保留占位高度 */}
+      <div className="h-full min-h-0" aria-hidden={pending || undefined} style={{ visibility: pending ? 'hidden' : 'visible' }}>
+        {!reading && (
+          <PreviewRenderBoundary key={revision} lang={lang} onRenderState={onRenderState}>
+            <FilePreviewContent lang={lang} payload={payload} viewMode={viewMode} onRenderState={onRenderState} />
+          </PreviewRenderBoundary>
+        )}
+      </div>
+      {/* 唯一加载层：覆盖内容区，内存与视觉都只保留一个指示节点 */}
+      {pending && (
+        <div className={`absolute inset-0 z-10 ${canvas ? 'rich-canvas' : 'bg-surface-card'}`}>
+          <PreviewLoading lang={lang} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 预览渲染错误边界
+ *
+ * 富文本渲染器是命令式 DOM 操作，异常可能直接抛在渲染阶段；这里把错误
+ * 收敛成一条可见提示，并向父层上报 error，避免加载层永远不消失。
+ */
+class PreviewRenderBoundary extends Component<{
+  children: ReactNode;
+  lang: UiLanguage;
+  onRenderState: PreviewRenderReporter;
+}, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(): void {
+    this.props.onRenderState('error');
+  }
+
+  render(): ReactNode {
+    return this.state.error ? (
+      <div className="h-full flex items-center justify-center text-sm text-danger px-6 text-center" role="alert">
+        {t(this.props.lang, 'file_preview_office_error')}: {this.state.error.message}
+      </div>
+    ) : this.props.children;
+  }
+}
+
+/**
+ * 预览内容分发
+ *
+ * 只负责按载荷选择视图（错误 / diff / 源码 / 富文本 / 代码），本身不渲染
+ * 加载态；需要异步准备资源的视图会拿到 onRenderState 并上报状态。
+ *
+ * @param lang - 当前 UI 语言
+ * @param payload - 预览载荷
+ * @param viewMode - md/svg 的渲染或源码视图
+ * @param onRenderState - 子视图渲染状态上报
+ * @returns 对应内容视图
+ */
+function FilePreviewContent({ lang, payload, viewMode, onRenderState }: {
+  lang: UiLanguage;
+  payload: FileContentPayload;
+  viewMode: 'preview' | 'source';
+  onRenderState: PreviewRenderReporter;
+}) {
   const content = payload.content ?? '';
   const isDiff = payload.kind === 'diff';
   const richKind = resolveRichKind(payload);
 
-  if (loading && !payload.error && payload.binary === undefined) {
-    return <div className="h-full flex items-center justify-center text-sm text-content-secondary">{t(lang, 'loading')}</div>;
-  }
   if (payload.error) {
     // 文件已删除/不存在：美化空态（图标 + 标题 + 路径 + 提示），替代裸错误文案；
     // file_not_found（按路径打开但路径无对应文件）标题区分于"已被删除"
@@ -199,7 +297,7 @@ export function FilePreviewBody({ lang, payload, loading, viewMode = 'preview' }
   // 富文本渲染路由（按 resolveRichKind 判定；JSX 元素恒非 null，
   // 不可用元素本身做判据）；非富文本回落代码高亮视图
   if (richKind) {
-    return <RichFileView lang={lang} payload={payload} />;
+    return <RichFileView lang={lang} payload={payload} onRenderState={onRenderState} />;
   }
 
   return <CodeView content={content} path={payload.path} truncated={payload.truncated === true} truncatedLabel={t(lang, 'truncated_label')} />;

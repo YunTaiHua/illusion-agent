@@ -19,10 +19,10 @@ import asyncio
 import logging
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from illusion.state import AppStateStore
 from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,6 @@ class AgentToolInput(BaseModel):
         model: 可选的模型覆盖
         run_in_background: 是否在后台运行
         name: 代理名称，用于通过 SendMessage 寻址
-        team_name: 团队名称（保留字段）
         mode: 权限模式覆盖
         isolation: 隔离模式（'worktree'）
         cwd: 工作目录覆盖
@@ -62,17 +61,13 @@ class AgentToolInput(BaseModel):
         default=None,
         description="Name for the spawned agent. Makes it addressable via SendMessage",
     )
-    team_name: str | None = Field(
-        default=None,
-        description="Team name for spawning (reserved)",
-    )
     mode: str | None = Field(
         default=None,
         description="Permission mode override for the agent",
     )
-    isolation: str | None = Field(
+    isolation: Literal["worktree"] | None = Field(
         default=None,
-        description='Isolation mode. "worktree" creates a temporary git worktree',
+        description='Create an isolated Git worktree. Changed files and commits are preserved and reported.',
     )
     cwd: str | None = Field(
         default=None,
@@ -142,7 +137,7 @@ class AgentTool(BaseTool[AgentToolInput]):
             "- The agent's outputs should generally be trusted",
             "- Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent",
             "- If the user specifies that they want you to run agents \"in parallel\", you MUST send a single message with multiple Agent tool use content blocks.",
-            "- Use `isolation=\"worktree\"` to run the agent in an isolated git worktree directory. This prevents the agent from affecting the main workspace. The worktree is automatically cleaned up when the agent completes.",
+            "- Use `isolation=\"worktree\"` to run the agent in an isolated git worktree directory. This prevents the agent from affecting the main workspace. Only clean worktrees with their original HEAD are automatically removed. Changed files and commits are preserved, with the path and branch reported in the result.",
             "",
             "## Writing the prompt",
             "",
@@ -206,22 +201,23 @@ class AgentTool(BaseTool[AgentToolInput]):
             # subagent_type 省略时，默认使用 general-purpose 代理定义
             agent_def = get_agent_definition("general-purpose", cwd=cwd)
 
-        # ------------------------------------------------------------------
-        # 处理 worktree 隔离
-        # ------------------------------------------------------------------
+        parent_registry = context.metadata.get("tool_registry")
+        if parent_registry is None:
+            return ToolResult(output="Tool registry not available in execution context", is_error=True)
         worktree_manager = None
         worktree_info = None
-        isolation = arguments.isolation
+        # 隔离模式可由本次调用显式指定，也可来自代理定义的默认声明。
+        isolation = arguments.isolation or (agent_def.isolation if agent_def else None)
 
         if isolation == "worktree":
             from illusion.swarm.worktree import WorktreeManager, validate_worktree_slug
 
             worktree_manager = WorktreeManager()
 
-            # 生成唯一的 worktree slug
+            # 生成唯一的 worktree slug：同名工作树可能已被其他子代理占用。
             slug_name = arguments.name or arguments.subagent_type or "agent"
             slug_name = slug_name.replace(" ", "-").lower()
-            slug = f"{slug_name}-{uuid.uuid4().hex[:8]}"
+            slug = f"{slug_name[:48]}-{uuid.uuid4().hex[:8]}"
             try:
                 validate_worktree_slug(slug)
             except ValueError:
@@ -230,9 +226,12 @@ class AgentTool(BaseTool[AgentToolInput]):
                 slug = _re.sub(r"[^a-zA-Z0-9._-]", "-", slug).strip("-") or "agent-worktree"
 
             try:
+                # 所有者标记为 agent:<slug>，与子代理任务的生命周期绑定。
                 worktree_info = await worktree_manager.create_worktree(
                     repo_path=Path(cwd),
                     slug=slug,
+                    agent_id=slug,
+                    owner_id=f"agent:{slug}",
                 )
                 cwd = str(worktree_info.path)
                 logger.info(
@@ -252,15 +251,8 @@ class AgentTool(BaseTool[AgentToolInput]):
             agent_definition=agent_def,
             model=arguments.model,
             permission_mode=arguments.mode,
+            worktree=worktree_info.to_dict() if worktree_info is not None else None,
         )
-
-        # 获取父级工具注册表
-        parent_registry = context.metadata.get("tool_registry")
-        if parent_registry is None:
-            return ToolResult(
-                output="Tool registry not available in execution context",
-                is_error=True,
-            )
 
         # 获取查询引擎（用于进程内执行）
         query_engine = context.metadata.get("query_engine")
@@ -311,33 +303,18 @@ class AgentTool(BaseTool[AgentToolInput]):
         else:
             query_context = None
 
-        app_state_store = context.metadata.get("app_state_store")
-        in_team_context = False
-        if isinstance(app_state_store, AppStateStore):
-            team_context = app_state_store.get().team_context
-            if isinstance(team_context, dict) and team_context.get("teamName"):
-                in_team_context = True
+        async def _finish_worktree() -> str:
+            """收尾子代理工作树。
 
-        has_parent_queue = context.metadata.get("parent_message_queue") is not None
-        effective_run_in_background = arguments.run_in_background
-
-        # 团队上下文中后台模式的通知链路可能不可用，仅记录日志提醒
-        if effective_run_in_background and in_team_context and not has_parent_queue:
-            logger.info(
-                "[AgentTool] Background agent in team context without parent queue; "
-                "completion notification will not be delivered to caller"
-            )
-
-        # 辅助函数：清理 worktree
-        async def _cleanup_worktree() -> None:
+            干净且没有新增提交时直接回收；否则保留目录与分支，返回一段
+            可读说明（路径、分支、保留原因），由调用方拼进工具结果，避免
+            产出随执行结束被静默丢弃。
+            """
             if worktree_info is not None and worktree_manager is not None:
-                try:
-                    await worktree_manager.remove_worktree(worktree_info.slug)
-                    logger.info("[AgentTool] Cleaned up worktree: %s", worktree_info.slug)
-                except Exception:
-                    logger.exception("[AgentTool] Failed to cleanup worktree: %s", worktree_info.slug)
+                return await worktree_manager.finish_worktree(worktree_info)
+            return ""
 
-        if effective_run_in_background:
+        if arguments.run_in_background:
             # 异步模式：后台执行
             # 获取后台代理追踪器
             bg_tracker = context.metadata.get("bg_agent_tracker")
@@ -439,21 +416,25 @@ class AgentTool(BaseTool[AgentToolInput]):
                             reason = "timeout" if result.error and "timed out" in result.error.lower() else "error"
                         elif result.notification and result.notification.status == "killed":
                             reason = "cancelled"
+                        # 保留的工作树信息追加到结果，随任务通知回传给调用方。
+                        note = await _finish_worktree()
                         manager.complete_in_process_agent(
                             agent_id, success=result.success and reason is None,
-                            result=result.result_text, reason=reason, detail=result.error,
+                            result="\n\n".join(part for part in (result.result_text, note) if part),
+                            reason=reason, detail=result.error,
                         )
                     except asyncio.CancelledError:
-                        manager.finish_task(agent_id, status="failed", reason="cancelled")
+                        note = await _finish_worktree()
+                        manager.finish_task(agent_id, status="failed", reason="cancelled", result=note or None)
                         raise
                     except Exception as exc:
                         logger.exception("[AgentTool] Background agent %s failed", agent_id)
+                        note = await _finish_worktree()
                         manager.complete_in_process_agent(
-                            agent_id, success=False, reason="error", detail=str(exc),
+                            agent_id, success=False, reason="error", detail=str(exc), result=note or None,
                         )
                     finally:
                         _unregister_agent(agent_id)
-                        await _cleanup_worktree()
 
                 bg_async_task = asyncio.create_task(_run_background(), name=f"agent-{agent_id}")
                 manager.bind_agent_task(agent_id, bg_async_task, _on_complete)
@@ -467,17 +448,11 @@ class AgentTool(BaseTool[AgentToolInput]):
                     ),
                 )
             else:
-                # 子进程后台执行 - worktree 清理由 WorktreeManager.cleanup_stale 负责
-                if worktree_info is not None:
-                    logger.info(
-                        "[AgentTool] Worktree %s will persist for subprocess agent; "
-                        "cleanup deferred to stale worktree cleanup",
-                        worktree_info.slug,
-                    )
+                # 子进程退出时由任务管理器检查并报告工作树产出。
                 result = await run_agent_subprocess(config)
                 if not result.success:
-                    await _cleanup_worktree()
-                    return ToolResult(output=result.error or "Failed to spawn agent", is_error=True)
+                    note = await _finish_worktree()
+                    return ToolResult(output="\n\n".join(part for part in (result.error or "Failed to spawn agent", note) if part), is_error=True)
                 return ToolResult(
                     output=(
                         f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).\n"
@@ -487,29 +462,22 @@ class AgentTool(BaseTool[AgentToolInput]):
                     ),
                 )
         else:
-            # 同步模式：前台执行
+            if query_context is None:
+                result = await run_agent_subprocess(config)
+                if not result.success:
+                    note = await _finish_worktree()
+                    return ToolResult(output=f"{result.error or 'Failed to spawn agent'}\n\n{note}".strip(), is_error=True)
+                return ToolResult(output=f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).")
             try:
-                if query_context is not None:
-                    # 进程内同步执行，传入 on_progress 回调以流式上报子代理工具调用进度。
-                    # 仅前台模式传递；后台模式由 task manager 负责状态追踪。
-                    result = await run_agent_in_process(
-                        config,
-                        query_context,
-                        parent_registry,
-                        on_progress=context.on_progress,
-                    )
-
-                    if not result.success:
-                        return ToolResult(output=result.error or "Agent execution failed", is_error=True)
-
-                    return ToolResult(output=result.result_text)
-                else:
-                    # 子进程同步执行（不常见，但支持）
-                    result = await run_agent_subprocess(config)
-                    if not result.success:
-                        return ToolResult(output=result.error or "Failed to spawn agent", is_error=True)
-                    return ToolResult(
-                        output=f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).",
-                    )
-            finally:
-                await _cleanup_worktree()
+                result = await run_agent_in_process(config, query_context, parent_registry, on_progress=context.on_progress)
+            except asyncio.CancelledError:
+                note = await _finish_worktree()
+                if note:
+                    logger.warning("%s", note)
+                raise
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                note = await _finish_worktree()
+                return ToolResult(output=f"Agent execution failed: {exc}\n\n{note}".strip(), is_error=True)
+            note = await _finish_worktree()
+            output = result.result_text if result.success else result.error or "Agent execution failed"
+            return ToolResult(output="\n\n".join(part for part in (output, note) if part), is_error=not result.success)

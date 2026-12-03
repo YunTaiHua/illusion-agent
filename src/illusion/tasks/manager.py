@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import shlex
 import time
@@ -137,8 +138,18 @@ class BackgroundTaskManager:
         description: str,
         cwd: str | Path,
         task_type: TaskType = "local_bash",
+        worktree: dict[str, Any] | None = None,
     ) -> TaskRecord:
-        """启动后台 shell 命令。"""
+        """启动后台 shell 命令。
+
+        Args:
+            command: 要执行的命令。
+            description: 任务描述。
+            cwd: 执行目录。
+            task_type: 任务类型（决定 ID 前缀与恢复策略）。
+            worktree: 子代理工作树所有权记录；任务结束时据此回收或保留，
+                不传表示该任务不持有工作树。
+        """
         task_id = _task_id(task_type)
         output_path = get_tasks_dir() / f"{task_id}.log"
         record = TaskRecord(
@@ -157,6 +168,8 @@ class BackgroundTaskManager:
         self._tasks[task_id] = record
         self._output_locks[task_id] = asyncio.Lock()
         self._input_locks[task_id] = asyncio.Lock()
+        if worktree is not None:
+            record.metadata["worktree"] = json.dumps(worktree)
         await self._start_process(task_id)
         return record
 
@@ -170,6 +183,7 @@ class BackgroundTaskManager:
         model: str | None = None,
         api_key: str | None = None,
         command: str | None = None,
+        worktree: dict[str, Any] | None = None,
     ) -> TaskRecord:
         """作为子进程启动本地 agent 任务。"""
         if command is None:
@@ -184,6 +198,7 @@ class BackgroundTaskManager:
             description=description,
             cwd=cwd,
             task_type=task_type,
+            worktree=worktree,
         )
         updated = replace(record, prompt=prompt)
         if task_type != "local_agent":
@@ -486,6 +501,28 @@ class BackgroundTaskManager:
         except FileNotFoundError:
             return ""
 
+    async def _finish_worktree(self, task_id: str) -> None:
+        """任务结束时收尾其持有的工作树。
+
+        干净且 HEAD 未变则回收；否则保留目录并把原因追加到输出日志与任务
+        结果，供完成通知带回调用方。记录缺失或校验失败时同样保留并说明，
+        不把“无法确认安全”当成“可以删除”。
+        """
+        task = self._require_task(task_id)
+        raw = task.metadata.pop("worktree", None)
+        if raw is None:
+            return
+        from illusion.swarm.worktree import WorktreeInfo, WorktreeManager
+
+        try:
+            info = WorktreeInfo.from_dict(json.loads(raw))
+            note = await WorktreeManager(info.path.parent).finish_worktree(info)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            note = f"Worktree preserved at {task.cwd}: unable to verify cleanup ({exc})"
+        if note:
+            await asyncio.to_thread(self._append_output, task.output_file, f"\n\n{note}\n".encode())
+            task.result = "\n\n".join(part for part in (task.result, note) if part)
+
     async def _watch_process(
         self, task_id: str, process: asyncio.subprocess.Process, generation: int,
     ) -> None:
@@ -502,6 +539,7 @@ class BackgroundTaskManager:
                 reason: TaskTerminationReason | None = None
                 if return_code:
                     reason = "signal" if return_code < 0 else "nonzero_exit"
+                await self._finish_worktree(task_id)
                 self.finish_task(
                     task_id, status="completed" if return_code == 0 else "failed",
                     reason=reason, return_code=return_code,
@@ -510,11 +548,13 @@ class BackgroundTaskManager:
             with contextlib.suppress(Exception):
                 await terminate_process_tree(process)
             if owns_task():
+                await self._finish_worktree(task_id)
                 self.finish_task(task_id, status="failed", reason="cancelled")
             raise
         except (OSError, RuntimeError, ValueError) as exc:
             await terminate_process_tree(process)
             if owns_task():
+                await self._finish_worktree(task_id)
                 self.finish_task(task_id, status="failed", reason="error", detail=str(exc))
         finally:
             for reader in readers:

@@ -43,8 +43,6 @@ _MUTATING_TOOLS_SOURCE: frozenset[str] = frozenset(
         "todo_write",
         "task_output",
         "agent",
-        "team_create",
-        "team_delete",
         "enter_plan_mode",
         "exit_plan_mode",
         "enter_worktree",
@@ -304,6 +302,10 @@ def classify_tool_risk(
             dangerous_powershell=dangerous_powershell,
             read_only_commands=read_only_commands,
         )
+
+    # 删除工作树会同时删除目录与分支，按高危处理（keep 已声明为只读）。
+    if tool_name == "exit_worktree" and not is_read_only:
+        return RiskLevel.HIGH
 
     # 只读工具 → LOW
     if is_read_only:

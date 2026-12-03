@@ -46,52 +46,6 @@ def _context(tmp_path: Path, store: AppStateStore) -> ToolExecutionContext:
 
 
 @pytest.mark.asyncio
-async def test_agent_tool_forces_foreground_for_team_lead(tmp_path: Path, monkeypatch):
-    store = AppStateStore(
-        AppState(
-            model="demo-model",
-            permission_mode="default",
-            team_context={"teamName": "demo-team"},
-        )
-    )
-    context = _context(tmp_path, store)
-    calls: dict[str, bool] = {}
-
-    async def _fake_run_agent_in_process(
-        config,
-        query_context,
-        parent_registry,
-        *,
-        is_async: bool = False,
-        existing_context=None,
-        **kwargs,
-    ):
-        del config, query_context, parent_registry, existing_context, kwargs
-        calls["is_async"] = is_async
-        return AgentResult(agent_id="agent-test", success=True, result_text="agent done")
-
-    monkeypatch.setattr(
-        "illusion.swarm.agent_executor.run_agent_in_process",
-        _fake_run_agent_in_process,
-    )
-
-    result = await AgentTool().execute(
-        AgentToolInput(
-            description="run teammate task",
-            prompt="Do a short task and return.",
-            run_in_background=True,
-        ),
-        context,
-    )
-
-    assert result.is_error is False
-    assert "launched in background" in result.output
-
-    await asyncio.sleep(0)
-    assert calls["is_async"] is True
-
-
-@pytest.mark.asyncio
 async def test_agent_tool_keeps_background_outside_team_mode(tmp_path: Path, monkeypatch):
     store = AppStateStore(AppState(model="demo-model", permission_mode="default"))
     context = _context(tmp_path, store)

@@ -382,6 +382,10 @@ class AgentSpawnConfig:
     color: str | None = None
     """UI 颜色。"""
 
+    # 由 AgentTool 在派发子代理时写入；子进程任务结束时据此收尾工作树。
+    worktree: dict[str, Any] | None = None
+    """子进程退出前需要安全收尾的工作树所有权记录。"""
+
 
 # ---------------------------------------------------------------------------
 # 代理执行结果
@@ -426,6 +430,9 @@ _AGENT_DISALLOWED_TOOLS = frozenset({
     "agent",  # 禁止递归派发
     "enter_plan_mode",
     "exit_plan_mode",
+    # 工作树由父会话管理：子代理进入/退出会改变父会话的目录归属。
+    "enter_worktree",
+    "exit_worktree",
     "ask_user_question",
     "task_stop",
     # goal 属根会话（goal 工具拒绝子代理权威），同时杜绝验证者递归
@@ -683,8 +690,13 @@ async def run_agent_in_process(
             model = query_context.model
             capabilities = query_context.capabilities
 
-    # 使用父级的权限检查器（agent 继承父级权限设置）
     permission_checker = query_context.permission_checker
+    # 子代理在独立工作树中执行时，沙箱相对路径要锚定到它自己的目录；
+    # 显式 deny 规则与会话权限模式在派生时保留。
+    if ctx.cwd.resolve() != query_context.cwd.resolve():
+        permission_checker = permission_checker.for_working_directory(ctx.cwd)
+    # 提示词明确写出实际执行目录，避免子代理沿用父会话的相对路径假设。
+    system_prompt += f"\n\nExecution directory: {ctx.cwd}. Resolve relative file paths in this directory."
 
     # 创建代理专用的 QueryContext（继承父级的权限和问答回调）
     # 继承 on_before_tool_execute：子 agent 修改文件时也需触发 track_edit
@@ -1058,6 +1070,7 @@ async def run_agent_subprocess(
             task_type="local_agent",
             model=config.model,
             command=command,
+            worktree=config.worktree,
         )
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         logger.error("[agent_executor] Failed to spawn subprocess agent %s: %s", agent_id, exc)

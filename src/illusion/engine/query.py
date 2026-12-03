@@ -713,6 +713,11 @@ class QueryContext:
     # 每 5s 刷新父级 last_activity，使 idle 从"最后活动"起算。主对话/Web
     # 无 idle 概念，保持 None 则心跳退化为无操作。
     activity_refresher: Callable[[], None] | None = None
+    # 执行目录切换回调（enter/exit_worktree）：参数为当前上下文、新目录、
+    # 会话持有状态（None 表示已离开工作树）。由引擎重建系统提示词、权限
+    # 检查器、工具注册表与钩子，并把状态同步回本上下文；不传时仅更新
+    # 上下文的 cwd 并追加一段最小提示词说明。
+    on_cwd_changed: Callable[[QueryContext, Path, dict[str, Any] | None], Awaitable[None]] | None = None
     # 压缩完成时的消息数快照。query_engine 重建 checkpoint 时据此判断
     # 压缩后是否还有后续 API 调用：若 last_api_usage_message_count
     # >= compacted_message_count，则 last_usage 是压缩后的真实值，应保留；
@@ -1087,10 +1092,20 @@ async def run_query(
 
                 # 并发执行所有工具调用，每个工具完成后立即发送完成事件
                 tool_results_list = [None] * len(tool_calls)
-                tasks = [
-                    asyncio.ensure_future(_safe_run(i, tc))
-                    for i, tc in enumerate(tool_calls)
-                ]
+
+                async def _ordered(idx: int, tc: ToolUseBlock, previous: asyncio.Task[Any] | None) -> tuple[int, ToolResultBlock, list[Any], dict[str, Any]]:
+                    """等待前一个工具结束后再执行，用于需要串行的批次。"""
+                    if previous is not None:
+                        await previous
+                    return await _safe_run(idx, tc)
+
+                tasks: list[asyncio.Task[tuple[int, ToolResultBlock, list[Any], dict[str, Any]]]] = []
+                # 目录切换工具会改变后续工具的 cwd；同批次出现时改为串行，
+                # 保证后面的工具在切换后的目录执行，其余批次保持并发。
+                directory_change = any(tc.name in {"enter_worktree", "exit_worktree"} for tc in tool_calls)
+                for i, tc in enumerate(tool_calls):
+                    previous = tasks[-1] if directory_change and tasks else None
+                    tasks.append(asyncio.ensure_future(_ordered(i, tc, previous)))
                 try:
                     for coro in asyncio.as_completed(tasks):
                         idx, result, hook_ctxs, tool_meta = await coro
@@ -1475,6 +1490,7 @@ async def _execute_tool_call(
                 "plan_approval_prompt": context.plan_approval_prompt,
                 "permission_checker": context.permission_checker,
                 "file_state_cache": context.file_state_cache,
+                "hook_executor": context.hook_executor,
                 # 当前模型媒体能力：媒体类工具（read_file 等）据此
                 # 做能力守卫（无能力时明确报错而非注入媒体块）
                 "model_capabilities": context.capabilities,
@@ -1484,9 +1500,24 @@ async def _execute_tool_call(
             on_progress=_emit_progress if context.progress_queue is not None else None,
         ),
     )
-    # 处理工具请求的 CWD 切换（如 enter_worktree）
-    if result.metadata.get("new_cwd"):
-        context.cwd = Path(result.metadata["new_cwd"])
+    if result.metadata.get("new_cwd") and not result.is_error:
+        # 工具请求切换执行目录：先更新上下文，再通知引擎重建与目录相关的
+        # 提示词、权限检查器、工具注册表与钩子。读文件去重缓存按目录隔离，
+        # 必须清空，否则新目录中的同名文件会命中旧的“已读”标记。
+        context.cwd = Path(result.metadata["new_cwd"]).resolve()
+        if context.file_state_cache is not None:
+            context.file_state_cache.clear()
+        state = result.metadata.get("worktree_session")
+        if context.tool_metadata is not None:
+            if state is None:
+                context.tool_metadata.pop("worktree_session", None)
+            else:
+                context.tool_metadata["worktree_session"] = state
+        if context.on_cwd_changed is not None:
+            await context.on_cwd_changed(context, context.cwd, state)
+        else:
+            # 无引擎回调时至少把新目录写进提示词，供后续轮次感知。
+            context.system_prompt += f"\nExecution directory: {context.cwd}"
     tool_result = ToolResultBlock(
         tool_use_id=tool_use_id,
         content=_build_tool_result_content(result.output, result.metadata),

@@ -1313,27 +1313,15 @@ pre code.hljs,
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
 
-/* docx 渲染宿主：docx-preview 生成 .docx-wrapper 文档页（白底圆角卡片），
-   深色模式下翻转页面底色与文字色保持可读。
-   覆盖库默认的 flex 居中（align-items:center）：页面宽超过预览列时居中
-   会让内容两侧同时溢出且左侧永远滚动不到（左版被截断）；改为块级布局
-   + fit-content：容器够宽时文档页居中，不够宽时左对齐、右侧完整可滚 */
-.docx-preview-host .docx-wrapper {
-  background: transparent;
-  padding: 0;
-  display: block;
-  width: fit-content;
-  margin: 0 auto;
+/* 纸张保留文档配色；自然宽度参与等比缩放，混合页幅在同一轴线上居中。 */
+.docx-preview-host [data-office-docx-pages] {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
 }
-.docx-preview-host .docx-wrapper > section.docx {
+.docx-preview-host [data-office-docx-pages] > section {
+  flex-shrink: 0;
+  margin-bottom: 0;
   box-shadow: 0 1px 8px rgb(0 0 0 / 0.12);
-  margin-bottom: 16px;
-  border-radius: 8px;
-}
-:root.dark .docx-preview-host .docx-wrapper > section.docx {
-  background: var(--bg-card, #1e1f22);
-  color: var(--text-primary, #e2e4e9);
-}
-:root.dark .docx-preview-host .docx-wrapper > section.docx p {
-  color: var(--text-primary, #e2e4e9);
 }

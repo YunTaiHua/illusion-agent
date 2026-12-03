@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -183,6 +184,10 @@ class QueryEngine:
         self._tool_registry = tool_registry  # 工具注册表
         self._permission_checker = permission_checker  # 权限检查器
         self._cwd = Path(cwd).resolve()  # 当前工作目录
+        # 会话所属工作区目录（不随 worktree 切换变化），用于会话切换时复位。
+        self._workspace_cwd = self._cwd
+        # 已尝试恢复工作树目录的会话标识，避免每轮重复读盘校验。
+        self._worktree_restore_session = ""
         self._model = model  # 模型名称
         self._system_prompt = system_prompt  # 系统提示词
         self._max_tokens = max_tokens  # 最大令牌数
@@ -442,8 +447,13 @@ class QueryEngine:
         if self._goal_manager is not None:
             self._goal_manager.reset()
         # 同步 tool_metadata 中的 session_id，供工具上下文
-        # （skill_tool / team_create_tool 等经 query.py 展开）读取
+        # （skill_tool 等经 query.py 展开）读取
         self._tool_metadata["session_id"] = store.session_id
+        # 会话切换后不沿用上一会话的执行目录与工作树状态；下次执行前由
+        # restore_worktree_directory 按新会话记录决定是否恢复。
+        self._tool_metadata.pop("worktree_session", None)
+        self._cwd = self._workspace_cwd
+        self._worktree_restore_session = ""
 
     @property
     def session_id(self) -> str:
@@ -495,6 +505,10 @@ class QueryEngine:
         self._file_history = None
         self._file_state_cache.clear()
         self._session_id = ""
+        # 新会话从工作区根目录开始，不继承上一会话的工作树位置。
+        self._cwd = self._workspace_cwd
+        self._tool_metadata.pop("worktree_session", None)
+        self._worktree_restore_session = ""
         self._checkpoint_store = None
         self._dream_checked = False
         self._memory_extract_state = None
@@ -849,6 +863,121 @@ class QueryEngine:
         except Exception:
             logger.exception("Auto title scheduling failed")
 
+    async def _change_execution_directory(self, cwd: Path, worktree: dict[str, Any] | None) -> None:
+        """切换本会话的执行目录，并重建所有依赖 cwd 的会话状态。
+
+        会话所属工作区、会话存储目录不变；只改变工具工作的目录。需要同步的
+        内容包括：读文件去重缓存、权限检查器（相对路径锚点与沙箱白名单）、
+        工具注册表（agent 工具的目录感知描述）、系统提示词、项目级插件与
+        钩子，以及会话持有的工作树状态。
+
+        Args:
+            cwd: 新的执行目录。
+            worktree: 会话持有状态；None 表示已离开工作树，同时删除会话目录
+                中的 ``worktree.json``，避免下次恢复时回到旧工作树。
+        """
+        import copy
+        import json
+
+        from illusion.config.settings import load_settings
+        from illusion.hooks.loader import load_hook_registry
+        from illusion.plugins.loader import load_plugins
+        from illusion.prompts import build_runtime_system_prompt
+        from illusion.tools.agent_tool import AgentTool
+        from illusion.utils.atomic_write import atomic_write_text
+
+        old = self._cwd
+        self._cwd = cwd.resolve()
+        self._file_state_cache.clear()
+        # 权限检查器按新目录重建：沙箱的相对路径白名单（如 "."）要锚定到
+        # 新目录；显式 deny 规则与会话权限模式在克隆时保留。
+        self._permission_checker = self._permission_checker.for_working_directory(self._cwd)
+        settings = load_settings()
+        # 注册表和钩子执行器不可就地修改：同工作区的其他会话可能共享它们。
+        registry = ToolRegistry()
+        for tool in self._tool_registry.list_tools():
+            registry.register(AgentTool(str(self._cwd)) if tool.name == "agent" else tool)
+        self._tool_registry = registry
+        if self._hook_executor is not None:
+            # 钩子执行器同样复制一份，只改本会话副本的 cwd 与注册表。
+            executor = copy.copy(self._hook_executor)
+            executor._context = copy.copy(executor._context)
+            executor._context.cwd = self._cwd
+            executor._context.session_id = self._session_id
+            executor.update_registry(load_hook_registry(settings, load_plugins(settings, str(self._cwd)), str(self._cwd)))
+            self._hook_executor = executor
+        last_user = next((m.text for m in reversed(self._messages) if m.role == "user" and m.text.strip()), None)
+        self._system_prompt = build_runtime_system_prompt(
+            settings, cwd=str(self._cwd), latest_user_prompt=last_user,
+            permission_mode=self._permission_checker.effective_mode, plan_session_id=self._session_id or None,
+        )
+        if worktree is None:
+            self._tool_metadata.pop("worktree_session", None)
+        else:
+            self._tool_metadata["worktree_session"] = worktree
+        # 持久化会话的工作树位置；恢复会话时据此回到同一目录。
+        store = self._checkpoint_store
+        if store is not None:
+            path = store.session_dir / "worktree.json"
+            if worktree is None:
+                await asyncio.to_thread(path.unlink, missing_ok=True)
+            else:
+                await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+                await asyncio.to_thread(atomic_write_text, path, json.dumps(worktree))
+        self._worktree_restore_session = self._session_id
+        if self._hook_executor is not None:
+            # 目录切换事件：外部钩子可据此刷新自己的项目级状态。
+            await self._hook_executor.execute(HookEvent.CWD_CHANGED, {"cwd": str(self._cwd), "old_cwd": str(old)})
+
+    async def restore_worktree_directory(self) -> None:
+        """恢复会话上次所在的工作树目录（每个会话只尝试一次）。
+
+        恢复前重新校验所有权记录、占用者、git 注册关系与分支；任一项不通过
+        都保持在工作区目录并记录告警，绝不擅自接管或删除。无记录时直接返回。
+        """
+        import json
+
+        from illusion.swarm.worktree import (
+            WorktreeInfo,
+            WorktreeManager,
+            mark_worktree_active,
+            worktree_holder,
+        )
+
+        store = self._checkpoint_store
+        if store is None or self._worktree_restore_session == self._session_id:
+            return
+        self._worktree_restore_session = self._session_id
+        path = store.session_dir / "worktree.json"
+        try:
+            raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        except FileNotFoundError:
+            return
+        try:
+            info = WorktreeInfo.from_dict(json.loads(raw))
+            if info.owner_id != self._session_id:
+                raise ValueError("Worktree belongs to another session")
+            holder = worktree_holder(info.path)
+            if holder is not None and holder != info.owner_id:
+                raise ValueError(f"Worktree is in use by session {holder}")
+            await WorktreeManager(info.path.parent).verify(info)
+            mark_worktree_active(info.path, info.owner_id)
+            await self._change_execution_directory(info.path, info.to_dict())
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            logger.warning("Cannot restore managed worktree; preserving the recorded directory", exc_info=True)
+
+    async def _on_execution_directory_changed(self, context: QueryContext, cwd: Path, state: dict[str, Any] | None) -> None:
+        """工具切换执行目录后的回调：重建状态并把新引用同步回当前上下文。
+
+        查询上下文在构建时持有提示词、检查器与注册表的快照；这里把重建后的
+        引用写回，保证同一轮后续工具调用立即使用新目录对应的规则。
+        """
+        await self._change_execution_directory(cwd, state)
+        context.tool_registry = self._tool_registry
+        context.permission_checker = self._permission_checker
+        context.system_prompt = self._system_prompt
+        context.hook_executor = self._hook_executor
+
     def _build_query_context(self, *, max_turns: int | None = None) -> QueryContext:
         """以引擎当前状态构建 QueryContext（三条执行路径共享）。"""
         return QueryContext(
@@ -879,6 +1008,7 @@ class QueryEngine:
             last_api_usage=self._last_api_usage,
             last_api_usage_message_count=self._last_api_usage_message_count,
             on_before_tool_execute=self.on_before_tool_execute,
+            on_cwd_changed=self._on_execution_directory_changed,
             file_state_cache=self._file_state_cache,
             # 当前模型媒体能力（惰性求值：查询开始时解析一次，跟随 /model set
             # 与 settings 变更；请求与工具层据此决定媒体块处理）

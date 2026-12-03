@@ -115,32 +115,16 @@ def test_powershell_tool_no_sync_file_open_in_lock():
     assert 'with record.output_file.open("ab")' not in src
 
 
-def test_enter_worktree_uses_create_subprocess_exec():
-    """EnterWorktreeTool 应使用 asyncio.create_subprocess_exec 而非 subprocess.run。
+def test_worktree_git_operations_use_create_subprocess_exec():
+    """受管工作树的 Git 操作应走异步子进程，不阻塞事件循环。"""
+    from illusion.swarm import worktree as worktree_module
 
-    实现通过 ``_create_git_subprocess`` 助手调用 ``asyncio.create_subprocess_exec``，
-    因此检查整个模块源码而非单个方法。
-    """
-    src = inspect.getsource(enter_worktree_tool)
+    src = inspect.getsource(worktree_module)
     assert "create_subprocess_exec" in src
     assert "subprocess.run" not in src
-    # _git_output 与 _create_git_subprocess 均应为 async 函数
-    assert inspect.iscoroutinefunction(enter_worktree_tool._git_output)
-    assert inspect.iscoroutinefunction(enter_worktree_tool._create_git_subprocess)
-
-
-def test_exit_worktree_uses_create_subprocess_exec():
-    """ExitWorktreeTool 应使用 asyncio.create_subprocess_exec 而非 subprocess.run。
-
-    实现通过 ``_create_git_subprocess`` 助手调用 ``asyncio.create_subprocess_exec``，
-    因此检查整个模块源码而非单个方法。
-    """
-    src = inspect.getsource(exit_worktree_tool)
-    assert "create_subprocess_exec" in src
-    assert "subprocess.run" not in src
-    # _git_output 与 _create_git_subprocess 均应为 async 函数
-    assert inspect.iscoroutinefunction(exit_worktree_tool._git_output)
-    assert inspect.iscoroutinefunction(exit_worktree_tool._create_git_subprocess)
+    assert inspect.iscoroutinefunction(worktree_module.git_output)
+    assert inspect.iscoroutinefunction(worktree_module.WorktreeManager.create_worktree)
+    assert inspect.iscoroutinefunction(worktree_module.WorktreeManager.remove_worktree)
 
 
 def test_ripgrep_ensure_ripgrep_uses_to_thread():
@@ -283,21 +267,21 @@ async def test_worktree_tools_end_to_end(tmp_path: Path):
     # 准备一个真实的 git 仓库
     await asyncio.to_thread(_setup_git_repo, tmp_path)
 
+    context = ToolExecutionContext(cwd=tmp_path, metadata={"session_id": "sess-1"})
     enter_result = await EnterWorktreeTool().execute(
-        EnterWorktreeToolInput(name="feature-async"),
-        ToolExecutionContext(cwd=tmp_path),
+        EnterWorktreeToolInput(name="feature-async"), context
     )
     assert enter_result.is_error is False
     worktree_path = Path(enter_result.output.split("Path: ", 1)[1].strip())
     assert worktree_path.exists()
 
-    # 进入工作树后退出（remove 模式）
+    # 退出时以工作树为当前目录，仍能回到原始目录并删除干净工作树
     exit_result = await ExitWorktreeTool().execute(
-        ExitWorktreeToolInput(action="remove"),
-        ToolExecutionContext(cwd=worktree_path),
+        ExitWorktreeToolInput(action="remove"), context
     )
-    assert exit_result.is_error is False
+    assert exit_result.is_error is False, exit_result.output
     assert not worktree_path.exists()
+    assert exit_result.metadata["new_cwd"] == str(tmp_path)
 
 
 # ---------------------------------------------------------------------------

@@ -81,8 +81,6 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   ask_user_question: 'AskUserQuestion',
   sleep: 'Sleep',
   send_message: 'SendMessage',
-  team_create: 'TeamCreate',
-  team_delete: 'TeamDelete',
   mcp_auth: 'McpAuth',
 
   // 渠道媒体工具（当前渠道内发/收文件）

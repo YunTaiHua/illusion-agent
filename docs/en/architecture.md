@@ -53,10 +53,11 @@ Provides base tools, covering:
 - **Command Execution**: `bash`, `powershell`
 - **Search**: `glob`, `grep`, `web_fetch`, `web_search`
 - **Task Management**: `task_output`, `task_stop`
-- **Agent Collaboration**: `agent`, `send_message`, `team_create`, `team_delete`
+- **Agent Collaboration**: `agent`, `send_message`
 - **Mode Switching**: `enter_plan_mode`, `exit_plan_mode`
   - `exit_plan_mode` triggers plan approval: terminal/Web shows an approval card, print mode uses cross-turn approval (exit code 2), channel sends plan content and waits for reply
 - **Session Control**: `enter_worktree`, `exit_worktree`, `todo_write`, `sleep`
+  - Worktrees are owned by the session that entered them, and `exit_worktree` only operates on that worktree; after `keep`, `enter_worktree` can re-enter it by name and take ownership (a worktree is never shared by two sessions at once). They are preserved by default; only a worktree with no uncommitted/untracked files and an unchanged HEAD is reclaimed automatically, and retained work is reported with its path, branch and reason
 - **Config & Debug**: `config`, `lsp`, `mcp_auth`, `skill`
 - **MCP Resources**: `list_mcp_resources`, `read_mcp_resource`
 - **Interaction**: `ask_user_question`

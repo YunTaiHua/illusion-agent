@@ -89,13 +89,14 @@ def test_get_tasks_dir_default(tmp_path: Path, monkeypatch):
     assert tasks_dir.is_dir()
 
 
-def test_get_tasks_dir_with_task_list_id(tmp_path: Path, monkeypatch):
+def test_get_tasks_dir_ignores_legacy_team_environment(tmp_path: Path, monkeypatch):
+    """旧版的进程级任务列表环境变量不再改变任务目录。"""
     monkeypatch.delenv("ILLUSION_CONFIG_DIR", raising=False)
     monkeypatch.delenv("ILLUSION_DATA_DIR", raising=False)
     monkeypatch.setenv("ILLUSION_TASK_LIST_ID", "Team Alpha/01")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     tasks_dir = get_tasks_dir()
-    assert tasks_dir == tmp_path / ".illusion" / "data" / "tasks" / "Team-Alpha-01"
+    assert tasks_dir == tmp_path / ".illusion" / "data" / "tasks"
     assert tasks_dir.is_dir()
 
 

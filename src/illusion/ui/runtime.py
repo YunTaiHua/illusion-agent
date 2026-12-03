@@ -150,12 +150,15 @@ class RuntimeBundle:
         return load_settings().merge_cli_overrides(**self.settings_overrides)
 
     def current_plugins(self) -> list[LoadedPlugin]:
-        """返回当前工作树的可见插件。"""
-        return load_plugins(self.current_settings(), self.cwd)
+        """返回当前工作树的可见插件。
+
+        以会话的实际执行目录为准：进入工作树后，项目级插件发现应基于新目录。
+        """
+        return load_plugins(self.current_settings(), str(self.engine.cwd))
 
     def hook_summary(self) -> str:
-        """返回当前钩子摘要。"""
-        return load_hook_registry(self.current_settings(), self.current_plugins(), self.cwd).summary()
+        """返回当前钩子摘要（同样按实际执行目录解析项目级钩子）。"""
+        return load_hook_registry(self.current_settings(), self.current_plugins(), str(self.engine.cwd)).summary()
 
     def plugin_summary(self) -> str:
         """返回当前插件摘要。"""
@@ -954,9 +957,6 @@ async def close_runtime(bundle: RuntimeBundle) -> None:
     Args:
         bundle: 运行时数据 bundle
     """
-    from illusion.swarm.team_helpers import cleanup_session_teams
-
-    await cleanup_session_teams()
     # 关闭内置浏览器（browser-use 插件启用时持有；幂等）。
     # TUI 斜杠命令热切换的 manager 存于引擎元数据（bundle 字段为空），一并兜底
     metadata_manager = getattr(
@@ -1204,6 +1204,10 @@ def _rebuild_api_client(bundle: RuntimeBundle, settings: Settings) -> None:
     bundle.api_client = new_client
     bundle.engine.set_api_client(new_client)
     bundle.hook_executor._context.api_client = new_client
+    # 切换执行目录后引擎持有独立的钩子执行器副本，需同步新客户端。
+    engine_executor = bundle.engine._hook_executor
+    if engine_executor is not None:
+        engine_executor.update_context(api_client=new_client)
 
 
 def _update_session_meta(bundle: RuntimeBundle) -> None:
@@ -1336,10 +1340,13 @@ async def handle_line(
     Returns:
         bool: 是否继续会话
     """
-    # 更新钩子注册表（如果不是外部 API 客户端）
-    if not bundle.external_api_client:
-        bundle.hook_executor.update_registry(
-            load_hook_registry(bundle.current_settings(), bundle.current_plugins(), bundle.cwd)
+    # 恢复会话可能带有工作树位置：先按记录校验并切回，再构建提示词。
+    await bundle.engine.restore_worktree_directory()
+    # 执行目录切换后的钩子是会话独立实例，不修改共享 bundle。
+    executor = bundle.engine._hook_executor
+    if not bundle.external_api_client and executor is not None:
+        executor.update_registry(
+            load_hook_registry(bundle.current_settings(), bundle.current_plugins(), str(bundle.engine.cwd))
         )
 
     # 解析命令
@@ -1421,7 +1428,7 @@ async def handle_line(
             bundle.engine.set_max_turns(settings.max_turns)
             system_prompt = build_runtime_system_prompt(
                 settings,
-                cwd=bundle.cwd,
+                cwd=str(bundle.engine.cwd),
                 latest_user_prompt=_last_user_text(bundle.engine.messages),
                 channel_hint=bundle.channel_hint,
                 permission_mode=bundle.engine.permission_checker.effective_mode,
@@ -1463,7 +1470,7 @@ async def handle_line(
     from illusion.commands.slash_skills import prepare_slash_submission
 
     submission = prepare_slash_submission(
-        line[:slash_input_end], bundle.cwd,
+        line[:slash_input_end], str(bundle.engine.cwd),
         reserved_names=(cmd.name for cmd in bundle.commands.list_commands()),
     )
     if user_submission_emitter is not None:
@@ -1474,7 +1481,7 @@ async def handle_line(
     settings = bundle.current_settings()
     bundle.engine.set_max_turns(settings.max_turns)
     system_prompt = build_runtime_system_prompt(
-        settings, cwd=bundle.cwd, latest_user_prompt=line, channel_hint=bundle.channel_hint,
+        settings, cwd=str(bundle.engine.cwd), latest_user_prompt=line, channel_hint=bundle.channel_hint,
         permission_mode=bundle.engine.permission_checker.effective_mode,
         plan_session_id=bundle.engine.session_id or None,
     )
@@ -1562,11 +1569,14 @@ async def handle_background_completions(
     # 直接返回，避免发起无意义的 LLM 调用
     if tracker is None or not tracker.has_completions():
         return True
+    # 后台任务可能在会话离开工作树后才完成：按会话记录恢复执行目录，
+    # 保证续接的那一轮仍在同一目录下继续。
+    await bundle.engine.restore_worktree_directory()
     settings = bundle.current_settings()
     bundle.engine.set_max_turns(settings.max_turns)
     system_prompt = build_runtime_system_prompt(
         settings,
-        cwd=bundle.cwd,
+        cwd=str(bundle.engine.cwd),
         latest_user_prompt=_last_user_text(bundle.engine.messages),
         channel_hint=bundle.channel_hint,
         permission_mode=bundle.engine.permission_checker.effective_mode,

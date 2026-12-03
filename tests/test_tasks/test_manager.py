@@ -120,9 +120,9 @@ async def test_stop_in_process_agent_already_completed(tmp_path: Path, monkeypat
     assert result.status == "completed"
 
 
-def test_get_task_manager_keeps_managers_per_task_list(tmp_path: Path, monkeypatch):
+def test_get_task_manager_keeps_managers_per_data_directory(tmp_path: Path, monkeypatch):
+    """任务管理器按数据目录隔离；切换目录后看不到另一目录的任务。"""
     monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.delenv("ILLUSION_TASK_LIST_ID", raising=False)
 
     default_manager = get_task_manager()
     default_task = default_manager.create_pending_task(
@@ -130,12 +130,12 @@ def test_get_task_manager_keeps_managers_per_task_list(tmp_path: Path, monkeypat
         description="default task",
     )
 
-    monkeypatch.setenv("ILLUSION_TASK_LIST_ID", "team-alpha")
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "other-data"))
     team_manager = get_task_manager()
     assert team_manager is not default_manager
     assert team_manager.get_task(default_task.id) is None
 
-    monkeypatch.delenv("ILLUSION_TASK_LIST_ID", raising=False)
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
     restored_default_manager = get_task_manager()
     assert restored_default_manager is default_manager
     assert restored_default_manager.get_task(default_task.id) is not None

@@ -37,7 +37,6 @@ class AppState:
         mcp_failed: 失败的MCP服务器数量
         show_thinking: 是否显示思考过程
         phase: 会话阶段 (idle/thinking/tool_executing)
-        team_context: 当前会话的团队上下文（若已创建团队）
         max_tokens: 最大输出令牌数
         input_tokens: 累积 API input tokens（非缓存）
         output_tokens: 累积 API output tokens
@@ -64,7 +63,6 @@ class AppState:
     context_cache_creation: int = 0  # 最后一次 API 调用的缓存写入 tokens
     context_input: int = 0  # 最后一次 API 调用的非缓存输入 tokens
     context_output: int = 0  # 最后一次 API 调用的输出 tokens
-    team_context: dict[str, object] | None = None  # 团队上下文
     max_tokens: int = 16384  # 最大输出令牌数
     input_tokens: int = 0  # 累积 API input tokens（非缓存）
     output_tokens: int = 0  # 累积 API output tokens

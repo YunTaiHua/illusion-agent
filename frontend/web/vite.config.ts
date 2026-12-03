@@ -29,6 +29,8 @@ function manualChunks(id: string): string | undefined {
   if (/[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'react-vendor';
   // highlight.js 语言高亮库体积大且几乎零依赖，可安全独立拆包
   if (id.includes('highlight.js') || id.includes('lowlight')) return 'highlight';
+  // Office 解析依赖仅在打开文档时加载，避免拖大聊天界面首屏。
+  if (/[\\/](?:@aiden0z|echarts|zrender|docx-preview|jszip|pako|lie|immediate|setimmediate)[\\/]/.test(id)) return 'office-vendor';
   // 其余第三方依赖统一归入 vendor chunk
   return 'vendor';
 }
