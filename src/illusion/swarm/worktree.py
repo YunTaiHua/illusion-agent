@@ -31,41 +31,86 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+from uuid import uuid4
 
 from illusion.utils.atomic_write import atomic_write_text
 
 _VALID_SEGMENT = re.compile(r"^[a-zA-Z0-9._-]+$")
 _MAX_SLUG_LENGTH = 64
 
-# 进程内活跃占用表：同一工作树不允许被两个会话同时使用。
-# 只记录本进程内正在使用的工作树，进程退出即清空，不需要额外的持久化。
+# lease 位于工作树之外，不污染产出。持有的 OS 锁在进程退出时自动释放；
+# 锁文件不删除，避免删除后重建 inode 产生两个互不相斥的锁。
 _ACTIVE_WORKTREES: dict[str, str] = {}
+_LEASE_HANDLES: dict[str, BinaryIO] = {}
+_LEASE_GUARD = threading.RLock()
+_LEASE_BYTE_COUNT = 1
+_SLUG_RANDOM_LENGTH = 8
 
 
 def _active_key(path: Path) -> str:
-    """返回占用表的规范化键（解析为绝对路径，避免大小写/相对路径差异）。"""
-    return str(path.resolve())
+    """按本平台大小写与真实路径规范化占用键。"""
+    return os.path.normcase(str(path.resolve()))
 
 
-def mark_worktree_active(path: Path, owner_id: str) -> None:
-    """标记工作树被某会话/代理占用。"""
-    _ACTIVE_WORKTREES[_active_key(path)] = owner_id
+def _lock_handle(handle: BinaryIO) -> None:
+    """非阻塞获取独占 OS 锁，不可用时拒绝操作而非降级成无锁。"""
+    handle.seek(0)
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, _LEASE_BYTE_COUNT)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def mark_worktree_active(path: Path, owner_id: str, *, reuse: bool = False) -> None:
+    """原子获取路径 lease；只有持有者自身收尾可复用，接管一律互斥。"""
+    if not owner_id:
+        raise ValueError("A session or agent ID is required to own a worktree")
+    key = _active_key(path)
+    with _LEASE_GUARD:
+        holder = _ACTIVE_WORKTREES.get(key)
+        if holder is not None:
+            if holder != owner_id or not reuse:
+                raise ValueError(f"Worktree is in use by session {holder}")
+            return
+        lock_path = path.parent / ".leases" / f"{path.name}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+b")
+        try:
+            _lock_handle(handle)
+        except OSError as exc:
+            handle.close()
+            raise ValueError(f"Worktree is in use by another process or cannot be locked: {path}") from exc
+        _ACTIVE_WORKTREES[key] = owner_id
+        _LEASE_HANDLES[key] = handle
 
 
 def release_worktree(path: Path, owner_id: str) -> None:
-    """释放占用；仅当占用者与被释放者一致时生效。"""
+    """仅释放匹配 owner 的 lease；关闭句柄让 OS 解锁，保留工作树。"""
     key = _active_key(path)
-    if _ACTIVE_WORKTREES.get(key) == owner_id:
-        _ACTIVE_WORKTREES.pop(key, None)
+    with _LEASE_GUARD:
+        if _ACTIVE_WORKTREES.get(key) == owner_id:
+            _ACTIVE_WORKTREES.pop(key, None)
+            _LEASE_HANDLES.pop(key).close()
 
 
 def worktree_holder(path: Path) -> str | None:
-    """返回当前占用该工作树的会话/代理标识。"""
-    return _ACTIVE_WORKTREES.get(_active_key(path))
+    """返回本进程的占用者；跨进程竞争由获取 lease 时的 OS 锁判定。"""
+    with _LEASE_GUARD:
+        return _ACTIVE_WORKTREES.get(_active_key(path))
+
+
+def generate_worktree_slug(name: str = "wt") -> str:
+    """按统一 slug 上限生成唯一标识，清理展示名称而不改写代理名称。"""
+    suffix = uuid4().hex[:_SLUG_RANDOM_LENGTH]
+    prefix = re.sub(r"[^a-zA-Z0-9._-]", "-", name).strip(".-") or "wt"
+    return validate_worktree_slug(f"{prefix[:_MAX_SLUG_LENGTH - len(suffix) - 1]}-{suffix}")
 
 
 def inside_worktree(cwd: Path) -> bool:
@@ -82,7 +127,7 @@ def validate_worktree_slug(slug: str) -> str:
     if not slug:
         raise ValueError("Worktree slug must not be empty")
     if len(slug) > _MAX_SLUG_LENGTH:
-        raise ValueError("Worktree slug must be 64 characters or fewer")
+        raise ValueError(f"Worktree slug must be {_MAX_SLUG_LENGTH} characters or fewer")
     if slug.startswith(("/", "\\")):
         raise ValueError("Worktree slug must not be an absolute path")
     if any(part in (".", "..") or not _VALID_SEGMENT.fullmatch(part) for part in slug.split("/")):
@@ -139,7 +184,7 @@ class WorktreeInfo:
         """从所有权记录还原元数据；字段缺失或标识非法时抛 ValueError。"""
         return cls(
             slug=validate_worktree_slug(str(data["slug"])),
-            path=Path(data["path"]).resolve(),
+            path=Path(data["path"]),
             branch=str(data["branch"]),
             original_path=Path(data["original_path"]).resolve(),
             created_at=float(data["created_at"]),
@@ -217,6 +262,18 @@ class WorktreeManager:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    async def _write_record(self, info: WorktreeInfo) -> None:
+        """写入完成才允许释放 lease；取消等待不能让后台线程迟到覆盖新 owner。"""
+        write = asyncio.create_task(asyncio.to_thread(
+            atomic_write_text, self._record_path(info.slug), json.dumps(info.to_dict()),
+        ))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await write
+            raise
+
     async def create_worktree(
         self, repo_path: Path, slug: str, branch: str | None = None,
         agent_id: str | None = None, *, owner_id: str = "",
@@ -248,43 +305,60 @@ class WorktreeManager:
         if path.exists() or record.exists():
             raise ValueError(f"Worktree already exists: {path}")
         branch_name = branch or _worktree_branch(slug)
-        # 先校验分支名再创建：git 的失败信息不如这里明确，且避免留下半成品。
-        await git_output(root, "check-ref-format", "--branch", branch_name)
-        await git_output(root, "worktree", "add", "-b", branch_name, str(path), "HEAD")
-        info = WorktreeInfo(slug, path, branch_name, original, time.time(), agent_id,
-                            base_commit, root, owner_id or agent_id or "")
-        # 元数据位于工作树之外，不会把刚创建的工作树变成脏目录。
+        owner = owner_id or agent_id or generate_worktree_slug("owner")
+        mark_worktree_active(path, owner)
         try:
-            await asyncio.to_thread(atomic_write_text, record, json.dumps(info.to_dict()))
-        except OSError:
-            # 创建成功但记录失败时保留目录，不以破坏性回滚掩盖失败。
-            raise RuntimeError(f"Worktree created at {path}, but ownership could not be recorded") from None
-        mark_worktree_active(path, info.owner_id)
-        return info
+            # 获取 lease 后重新检查，覆盖并发 create 的检查/创建窗口。
+            if path.exists() or record.exists():
+                raise ValueError(f"Worktree already exists: {path}")
+            await git_output(root, "check-ref-format", "--branch", branch_name)
+            await git_output(root, "worktree", "add", "-b", branch_name, str(path), base_commit)
+            info = WorktreeInfo(slug, path, branch_name, original, time.time(), agent_id,
+                                base_commit, root, owner)
+            try:
+                await self._write_record(info)
+            except OSError:
+                raise RuntimeError(f"Worktree created at {path}, but ownership could not be recorded") from None
+            return info
+        except BaseException:
+            release_worktree(path, owner)
+            raise
 
-    async def attach_worktree(self, slug: str, owner_id: str) -> WorktreeInfo:
-        """重新进入已保留的工作树，并把所有权移交给当前会话/代理。"""
-        if not owner_id:
-            raise ValueError("A session ID is required to enter a worktree")
-        info = await self.get_worktree(slug)
-        await self.verify(info)
-        holder = worktree_holder(info.path)
-        if holder is not None and holder != owner_id:
-            raise ValueError(
-                f"Worktree is in use by session {holder}; leave it there before entering again"
-            )
-        updated = replace(info, owner_id=owner_id)
-        await asyncio.to_thread(
-            atomic_write_text, self._record_path(slug), json.dumps(updated.to_dict())
-        )
-        mark_worktree_active(updated.path, owner_id)
-        return updated
+    async def attach_worktree(
+        self, slug: str, owner_id: str, *, original_path: Path | None = None,
+    ) -> WorktreeInfo:
+        """先获取独占 lease，再校验记录并移交所有权及本次返回目录。"""
+        path = self.path_for(slug)
+        already_owned = worktree_holder(path) == owner_id
+        mark_worktree_active(path, owner_id)
+        try:
+            info = await self.get_worktree(slug)
+            await self.verify(info)
+            original = original_path.resolve() if original_path is not None else info.original_path
+            if not original.is_dir() or original == info.path or original.is_relative_to(info.path):
+                raise ValueError("Worktree return directory must be an existing directory outside the worktree")
+            updated = replace(info, owner_id=owner_id, original_path=original)
+            await self._write_record(updated)
+            return updated
+        except BaseException:
+            if not already_owned:
+                release_worktree(path, owner_id)
+            raise
 
     async def detach_worktree(self, slug: str, owner_id: str) -> None:
-        """离开时释放占用；工作树与所有权记录保持不变。"""
-        info = await self.find_worktree(slug)
-        if info is not None:
-            release_worktree(info.path, owner_id)
+        """离开时释放匹配 owner 的 lease，不改写持久记录与产出。"""
+        release_worktree(self.path_for(slug), owner_id)
+
+    async def restore_worktree(self, info: WorktreeInfo) -> None:
+        """恢复持久记录对应的运行时占用，不修改原始返回目录。"""
+        already_owned = worktree_holder(info.path) == info.owner_id
+        mark_worktree_active(info.path, info.owner_id)
+        try:
+            await self.verify(info)
+        except BaseException:
+            if not already_owned:
+                release_worktree(info.path, info.owner_id)
+            raise
 
     async def get_worktree(self, slug: str) -> WorktreeInfo:
         """读取并校验所有权记录。
@@ -297,10 +371,13 @@ class WorktreeManager:
             ValueError: 记录与预期路径不符，或指向非隔离目录。
         """
         path = self._record_path(slug)
+        if path.is_symlink():
+            raise ValueError("Worktree ownership record must not be a symbolic link")
         raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
         info = WorktreeInfo.from_dict(json.loads(raw))
         expected = (path.parent / _flatten_slug(slug)).resolve()
-        if info.path != expected or info.path.is_symlink() or info.repo_path is None:
+        if (not info.path.is_absolute() or info.slug != slug or info.path != expected
+                or info.path.is_symlink() or info.repo_path is None):
             raise ValueError("Worktree ownership record does not match its path")
         if info.path == info.repo_path or info.path == info.original_path:
             raise ValueError("Worktree path is not an isolated directory")
@@ -323,6 +400,11 @@ class WorktreeManager:
         )
         if not registered:
             raise ValueError("Directory is not a registered worktree of this repository")
+        common = await git_output(info.path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        recorded_common = await git_output(info.repo_path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if _active_key(Path(common)) != _active_key(Path(recorded_common)):
+            raise ValueError("Worktree repository identity changed")
+        await git_output(info.path, "rev-parse", "--verify", "--end-of-options", f"{info.base_commit}^{{commit}}")
         actual_branch = await git_output(info.path, "symbolic-ref", "--quiet", "--short", "HEAD")
         if actual_branch != info.branch:
             raise ValueError("Worktree branch changed; preserving the directory")
@@ -361,23 +443,33 @@ class WorktreeManager:
         Raises:
             ValueError: 所有者不匹配、校验失败或存在需要保留的产出。
         """
-        info = await self.get_worktree(slug)
-        if owner_id is not None and info.owner_id != owner_id:
-            raise ValueError("Worktree belongs to a different session or agent")
-        await self.verify(info)
-        if not discard_changes:
-            reason = await self.retention_reason(info)
-            if reason:
-                raise ValueError(f"Worktree has retained work ({reason}). Use keep, or confirm discard_changes=true.")
-        args = ["worktree", "remove"]
-        if discard_changes:
-            args.append("--force")
-        await git_output(info.repo_path or info.original_path, *args, str(info.path))
-        # 基准提交未变才使用安全分支删除；显式丢弃才允许删除新增提交。
-        delete_flag = "-D" if discard_changes else "-d"
-        await git_output(info.repo_path or info.original_path, "branch", delete_flag, info.branch)
-        release_worktree(info.path, info.owner_id)
-        await asyncio.to_thread(self._record_path(slug).unlink)
+        path = self.path_for(slug)
+        lease_owner = owner_id or generate_worktree_slug("cleanup")
+        already_owned = worktree_holder(path) == lease_owner
+        mark_worktree_active(path, lease_owner, reuse=True)
+        try:
+            # 记录必须在获取 lease 后读取，否则可能沿用并发接管前的 owner。
+            info = await self.get_worktree(slug)
+            if owner_id is not None and info.owner_id != owner_id:
+                raise ValueError("Worktree belongs to a different session or agent")
+            await self.verify(info)
+            if not discard_changes:
+                reason = await self.retention_reason(info)
+                if reason:
+                    raise ValueError(f"Worktree has retained work ({reason}). Use keep, or confirm discard_changes=true.")
+            args = ["worktree", "remove"]
+            if discard_changes:
+                args.append("--force")
+            await git_output(info.repo_path or info.original_path, *args, str(info.path))
+            # 基准提交未变才使用安全分支删除；显式丢弃才允许删除新增提交。
+            delete_flag = "-D" if discard_changes else "-d"
+            await git_output(info.repo_path or info.original_path, "branch", delete_flag, info.branch)
+            await asyncio.to_thread(self._record_path(slug).unlink)
+        except BaseException:
+            if not already_owned:
+                release_worktree(path, lease_owner)
+            raise
+        release_worktree(path, lease_owner)
         return True
 
     async def finish_worktree(self, info: WorktreeInfo) -> str:
@@ -387,10 +479,11 @@ class WorktreeManager:
             if reason is None:
                 await self.remove_worktree(info.slug, owner_id=info.owner_id)
                 return ""
-        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             reason = f"could not verify safe cleanup: {exc}"
-        # 执行体已结束，保留的工作树交还给用户，允许其他会话按名称重新进入。
-        release_worktree(info.path, info.owner_id)
+        finally:
+            # 执行体结束后始终交还 lease；校验失败仅保留目录，不留下永久占用。
+            release_worktree(info.path, info.owner_id)
         return f"Worktree preserved at {info.path}\nBranch: {info.branch}\nReason: {reason}"
 
     async def list_worktrees(self) -> list[WorktreeInfo]:

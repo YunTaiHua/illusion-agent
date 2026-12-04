@@ -17,18 +17,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import uuid
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BeforeValidator, Field
 
-from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
+from illusion.coordinator.agent_definitions import AgentIsolation
+from illusion.permissions.modes import PermissionMode
+from illusion.swarm.worktree import WorktreeInfo, WorktreeManager, generate_worktree_slug
+from illusion.tools.base import BaseTool, ToolExecutionContext, ToolInput, ToolResult
 
 logger = logging.getLogger(__name__)
 
 
-class AgentToolInput(BaseModel):
+def _permission_mode(value: object) -> PermissionMode | None:
+    """使用实际权限枚举校验模式；JSON null 表示继承，字符串不得占位。"""
+    return None if value is None else PermissionMode(value)
+
+
+class AgentToolInput(ToolInput):
     """代理工具输入参数。
 
     属性：
@@ -51,7 +59,7 @@ class AgentToolInput(BaseModel):
     )
     model: str | None = Field(
         default=None,
-        description="Optional model override for this agent",
+        description='Configured model reference env_N.model_M, or inherit. Omit or use JSON null to inherit; "null" is not a model reference.',
     )
     run_in_background: bool = Field(
         default=False,
@@ -61,18 +69,36 @@ class AgentToolInput(BaseModel):
         default=None,
         description="Name for the spawned agent. Makes it addressable via SendMessage",
     )
-    mode: str | None = Field(
+    mode: Annotated[PermissionMode | None, BeforeValidator(_permission_mode)] = Field(
         default=None,
-        description="Permission mode override for the agent",
+        description="Permission mode for the agent (default/plan/full_auto/yolo); omit or use JSON null to inherit",
     )
-    isolation: Literal["worktree"] | None = Field(
+    isolation: AgentIsolation | None = Field(
         default=None,
-        description='Create an isolated Git worktree. Changed files and commits are preserved and reported.',
+        description='Use "worktree" for an isolated Git worktree. Omit or use JSON null for the definition default; the string "null" is invalid. Outputs are preserved.',
     )
     cwd: str | None = Field(
         default=None,
-        description="Absolute path to run the agent in",
+        description="Existing working directory, absolute or relative to the current tool context. Omit or use JSON null to inherit.",
     )
+
+
+@dataclass
+class _WorktreeOwnership:
+    """派发期间持有隔离资源；成功交接后由后台执行体或任务管理器收尾。"""
+
+    info: WorktreeInfo | None = None
+    manager: WorktreeManager | None = None
+    transferred: bool = False
+    _cleanup: asyncio.Task[str] | None = field(default=None, init=False)
+
+    async def finish(self) -> str:
+        """启动且只启动一次收尾；等待者取消不取消实际资源清理。"""
+        if self.info is None or self.manager is None:
+            return ""
+        if self._cleanup is None:
+            self._cleanup = asyncio.create_task(self.manager.finish_worktree(self.info))
+        return await asyncio.shield(self._cleanup)
 
 
 class AgentTool(BaseTool[AgentToolInput]):
@@ -157,11 +183,30 @@ class AgentTool(BaseTool[AgentToolInput]):
     input_model = AgentToolInput
 
     async def execute(self, arguments: AgentToolInput, context: ToolExecutionContext) -> ToolResult:
-        """执行代理工具。
+        """保护派发前后所有失败窗口，清理尚未成功交接的隔离资源。"""
+        ownership = _WorktreeOwnership()
+        note = ""
+        try:
+            try:
+                result = await self._dispatch(arguments, context, ownership)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                result = ToolResult(output=f"Agent execution failed: {exc}", is_error=True)
+        finally:
+            if not ownership.transferred:
+                note = await ownership.finish()
+        if note and note not in result.output:
+            return ToolResult(output=f"{result.output}\n\n{note}", is_error=result.is_error, metadata=result.metadata)
+        return result
+
+    async def _dispatch(
+        self, arguments: AgentToolInput, context: ToolExecutionContext, ownership: _WorktreeOwnership,
+    ) -> ToolResult:
+        """校验参数后构造代理，并按前台、后台或子进程路径交接资源。
 
         Args:
             arguments: 工具输入参数。
             context: 工具执行上下文。
+            ownership: 本次创建的隔离资源和收尾责任。
 
         Returns:
             ToolResult: 工具执行结果。
@@ -180,8 +225,18 @@ class AgentTool(BaseTool[AgentToolInput]):
             run_agent_subprocess,
         )
 
-        # 确定工作目录：代理定义的项目/插件发现也必须基于目标 cwd
-        cwd = arguments.cwd or str(context.cwd)
+        # 所有显式参数在创建隔离目录或后台任务前校验，避免失败后留下资源。
+        cwd_path = Path(arguments.cwd).expanduser() if arguments.cwd is not None else context.cwd
+        cwd_path = (cwd_path if cwd_path.is_absolute() else context.cwd / cwd_path).resolve()
+        if not await asyncio.to_thread(cwd_path.is_dir):
+            return ToolResult(output=f"Agent working directory not found: {cwd_path}", is_error=True)
+        if arguments.model is not None:
+            from illusion.config.settings import load_settings
+            settings = await asyncio.to_thread(load_settings)
+            _, model_name, ref = settings.resolve_agent_model_spec(arguments.model)
+            if ref is not None and model_name is None:
+                return ToolResult(output='Invalid agent model: use a configured env_N.model_M reference, inherit, or JSON null; strings are literal values.', is_error=True)
+        cwd = str(cwd_path)
 
         # 解析代理定义
         agent_def = None
@@ -204,26 +259,32 @@ class AgentTool(BaseTool[AgentToolInput]):
         parent_registry = context.metadata.get("tool_registry")
         if parent_registry is None:
             return ToolResult(output="Tool registry not available in execution context", is_error=True)
+        if agent_def is None:
+            return ToolResult(output="The default general-purpose agent is unavailable or disabled.", is_error=True)
+        from illusion.permissions.checker import PermissionChecker
+        parent_checker = context.metadata.get("permission_checker")
+        if parent_checker is None:
+            engine = context.metadata.get("query_engine")
+            parent_checker = getattr(engine, "_permission_checker", None)
+        parent_mode = parent_checker.effective_mode if isinstance(parent_checker, PermissionChecker) else None
+        requested_mode = arguments.mode
+        if requested_mode is None and agent_def.permission_mode is not None:
+            try:
+                requested_mode = PermissionMode(agent_def.permission_mode)
+            except ValueError:
+                return ToolResult(output=f"Invalid agent definition permission mode: {agent_def.permission_mode}", is_error=True)
+        if parent_mode == PermissionMode.PLAN and requested_mode not in (None, PermissionMode.PLAN):
+            return ToolResult(output="An agent cannot leave the parent's plan permission mode.", is_error=True)
+        effective_mode = requested_mode or parent_mode
         worktree_manager = None
         worktree_info = None
-        # 隔离模式可由本次调用显式指定，也可来自代理定义的默认声明。
-        isolation = arguments.isolation or (agent_def.isolation if agent_def else None)
+        isolation = arguments.isolation if arguments.isolation is not None else agent_def.isolation
+        if isolation not in (None, "worktree"):
+            return ToolResult(output=f"Unsupported agent isolation mode: {isolation}", is_error=True)
 
         if isolation == "worktree":
-            from illusion.swarm.worktree import WorktreeManager, validate_worktree_slug
-
             worktree_manager = WorktreeManager()
-
-            # 生成唯一的 worktree slug：同名工作树可能已被其他子代理占用。
-            slug_name = arguments.name or arguments.subagent_type or "agent"
-            slug_name = slug_name.replace(" ", "-").lower()
-            slug = f"{slug_name[:48]}-{uuid.uuid4().hex[:8]}"
-            try:
-                validate_worktree_slug(slug)
-            except ValueError:
-                # 降级：清理非兼容字符
-                import re as _re
-                slug = _re.sub(r"[^a-zA-Z0-9._-]", "-", slug).strip("-") or "agent-worktree"
+            slug = generate_worktree_slug(arguments.name or arguments.subagent_type or "agent")
 
             try:
                 # 所有者标记为 agent:<slug>，与子代理任务的生命周期绑定。
@@ -233,6 +294,8 @@ class AgentTool(BaseTool[AgentToolInput]):
                     agent_id=slug,
                     owner_id=f"agent:{slug}",
                 )
+                ownership.info = worktree_info
+                ownership.manager = worktree_manager
                 cwd = str(worktree_info.path)
                 logger.info(
                     "[AgentTool] Created worktree for agent at: %s", worktree_info.path
@@ -250,56 +313,19 @@ class AgentTool(BaseTool[AgentToolInput]):
             cwd=cwd,
             agent_definition=agent_def,
             model=arguments.model,
-            permission_mode=arguments.mode,
+            permission_mode=effective_mode.value if effective_mode is not None else None,
             worktree=worktree_info.to_dict() if worktree_info is not None else None,
+            permissions=parent_checker.agent_policy() if isinstance(parent_checker, PermissionChecker) else None,
         )
 
         # 获取查询引擎（用于进程内执行）
         query_engine = context.metadata.get("query_engine")
 
         if query_engine is not None:
-            # 从引擎构建 QueryContext
-            # 继承 on_before_tool_execute：子 agent 修改文件时也需触发
-            # track_edit 备份到主 engine 的 file_history，否则 rewind 无法
-            # 回退子 agent 的文件修改。使用 getattr 防御旧版 mock/桩对象缺失属性。
-            # 不继承 file_state_cache：子 agent 没读过父会话的文件，继承
-            # 会导致其 read_file 命中父会话的"已读"标记而返回占位提示；
-            # 文件修改后的 mtime 失效机制保证父会话读到的始终是最新磁盘内容。
-            from illusion.engine.query import QueryContext
+            # 使用引擎的单一上下文工厂，完整继承权限/问答/print 语义与活元数据；
+            # 只替换读缓存，子代理不能继承父对话的“已读”记录。
             from illusion.utils.file_state_cache import FileStateCache
-            query_context = QueryContext(
-                api_client=query_engine._api_client,
-                tool_registry=query_engine._tool_registry,
-                permission_checker=query_engine._permission_checker,
-                cwd=query_engine._cwd,
-                model=query_engine._model,
-                system_prompt=query_engine._system_prompt,
-                max_tokens=query_engine._max_tokens,
-                max_turns=query_engine._max_turns,
-                permission_prompt=query_engine._permission_prompt,
-                ask_user_prompt=query_engine._ask_user_prompt,
-                hook_executor=query_engine._hook_executor,
-                effort=query_engine._effort,
-                on_before_tool_execute=getattr(query_engine, "on_before_tool_execute", None),
-                file_state_cache=FileStateCache(),
-                # 媒体能力：继承父引擎当前能力（getattr 防御测试桩
-                # SimpleNamespace 未实现解析方法 → None = fail-closed）
-                capabilities=(
-                    query_engine._resolve_capabilities()
-                    if hasattr(query_engine, "_resolve_capabilities")
-                    else None
-                ),
-                # 工具元数据：继承父引擎的活字典引用（browser_manager 等）。
-                # 不传会导致子 agent 调 browser_* 工具时拿到空 metadata，
-                # 报"浏览器插件未启用"；传活字典引用则插件热切换就地写入
-                # 后，子 agent 下一次工具调用立即 fail-closed。
-                # getattr 防御测试桩（SimpleNamespace 惯例，同 capabilities）。
-                tool_metadata=(
-                    query_engine.tool_metadata
-                    if hasattr(query_engine, "tool_metadata")
-                    else getattr(query_engine, "_tool_metadata", None)
-                ),
-            )
+            query_context = replace(query_engine._build_query_context(), file_state_cache=FileStateCache())
         else:
             query_context = None
 
@@ -310,9 +336,7 @@ class AgentTool(BaseTool[AgentToolInput]):
             可读说明（路径、分支、保留原因），由调用方拼进工具结果，避免
             产出随执行结束被静默丢弃。
             """
-            if worktree_info is not None and worktree_manager is not None:
-                return await worktree_manager.finish_worktree(worktree_info)
-            return ""
+            return await ownership.finish()
 
         if arguments.run_in_background:
             # 异步模式：后台执行
@@ -437,7 +461,13 @@ class AgentTool(BaseTool[AgentToolInput]):
                         _unregister_agent(agent_id)
 
                 bg_async_task = asyncio.create_task(_run_background(), name=f"agent-{agent_id}")
-                manager.bind_agent_task(agent_id, bg_async_task, _on_complete)
+                try:
+                    manager.bind_agent_task(agent_id, bg_async_task, _on_complete, finalize=_finish_worktree)
+                except BaseException:
+                    bg_async_task.cancel()
+                    await asyncio.gather(bg_async_task, return_exceptions=True)
+                    raise
+                ownership.transferred = True
 
                 return ToolResult(
                     output=(
@@ -453,6 +483,7 @@ class AgentTool(BaseTool[AgentToolInput]):
                 if not result.success:
                     note = await _finish_worktree()
                     return ToolResult(output="\n\n".join(part for part in (result.error or "Failed to spawn agent", note) if part), is_error=True)
+                ownership.transferred = True
                 return ToolResult(
                     output=(
                         f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).\n"
@@ -467,6 +498,7 @@ class AgentTool(BaseTool[AgentToolInput]):
                 if not result.success:
                     note = await _finish_worktree()
                     return ToolResult(output=f"{result.error or 'Failed to spawn agent'}\n\n{note}".strip(), is_error=True)
+                ownership.transferred = True
                 return ToolResult(output=f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).")
             try:
                 result = await run_agent_in_process(config, query_context, parent_registry, on_progress=context.on_progress)

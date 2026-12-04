@@ -34,12 +34,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
 from illusion.config.paths import get_config_dir
+from illusion.permissions.modes import PermissionMode
 
 logger = logging.getLogger(__name__)
 
@@ -66,20 +67,16 @@ AGENT_COLORS: frozenset[str] = frozenset(
 #: 有效的 Effort 级别 (对应 TS 中的 EFFORT_LEVELS)
 EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 
-#: 有效的权限模式 (对应 TS 中的 PERMISSION_MODES)
-PERMISSION_MODES: tuple[str, ...] = (
-    "default",  # 默认
-    "acceptEdits",  # 接受编辑
-    "bypassPermissions",  # 绕过权限
-    "plan",  # 计划模式
-    "dontAsk",  # 不询问
-)
+#: 权限模式与实际检查器共用枚举，避免 YAML 声明接受无法执行的旧值。
+PERMISSION_MODES: tuple[str, ...] = tuple(mode.value for mode in PermissionMode)
 
 #: 有效的记忆范围 (对应 TS 中的 AgentMemoryScope)
 MEMORY_SCOPES: tuple[str, ...] = ("user", "project", "local")
 
-#: 有效的隔离模式
-ISOLATION_MODES: tuple[str, ...] = ("worktree", "remote")
+#: 定义与工具共用的隔离类型；配置列表从类型推导，不重复维护合法值。
+AgentIsolation = Literal["worktree"]
+ISOLATION_MODES: tuple[str, ...] = get_args(AgentIsolation)
+_ISOLATION_INPUT: TypeAdapter[AgentIsolation | None] = TypeAdapter(AgentIsolation | None)
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +126,7 @@ class AgentDefinition(BaseModel):
     effort: str | int | None = None  # "low" | "medium" | "high" 或正整数
 
     # --- permissions ---
-    permission_mode: str | None = None  # PERMISSION_MODES 之一
+    permission_mode: PermissionMode | None = None  # 与权限检查器使用同一枚举
 
     # --- agent loop control ---
     max_turns: int | None = None  # 代理停止前的最大代理轮次数; 必须 > 0
@@ -149,7 +146,7 @@ class AgentDefinition(BaseModel):
     background: bool = False  # 生成时始终作为后台任务运行
     initial_prompt: str | None = None  # 附加到第一个用户回合
     memory: str | None = None  # MEMORY_SCOPES 之一
-    isolation: str | None = None  # ISOLATION_MODES 之一
+    isolation: AgentIsolation | None = None  # 与工具执行层使用同一隔离契约
 
     # --- metadata ---
     filename: str | None = None  # 不含 .md 扩展名的原始文件名
@@ -628,11 +625,7 @@ def load_agents_dir(directory: Path) -> list[AgentDefinition]:
 
             # --- permissionMode ---
             perm_raw = frontmatter.get("permissionMode", frontmatter.get("permission_mode"))  # 尝试两个键名
-            permission_mode: str | None = None
-            if isinstance(perm_raw, str) and perm_raw in PERMISSION_MODES:  # 有效值
-                permission_mode = perm_raw
-            elif perm_raw is not None:  # 有值但无效
-                logger.debug("Agent %s: invalid permissionMode %r", name, perm_raw)
+            permission_mode = PermissionMode(perm_raw) if perm_raw is not None else None
 
             # --- maxTurns ---
             max_turns_raw = frontmatter.get("maxTurns", frontmatter.get("max_turns"))  # 尝试两个键名
@@ -681,12 +674,7 @@ def load_agents_dir(directory: Path) -> list[AgentDefinition]:
                 logger.debug("Agent %s: invalid memory %r", name, memory_raw)
 
             # --- isolation ---
-            iso_raw = frontmatter.get("isolation")  # 隔离
-            isolation: str | None = None
-            if isinstance(iso_raw, str) and iso_raw in ISOLATION_MODES:  # 有效值
-                isolation = iso_raw
-            elif iso_raw is not None:  # 有值但无效
-                logger.debug("Agent %s: invalid isolation %r", name, iso_raw)
+            isolation = _ISOLATION_INPUT.validate_python(frontmatter.get("isolation"))
 
             # --- omitClaudeMd ---
             ocm_raw = frontmatter.get("omitClaudeMd", frontmatter.get("omit_claude_md"))  # 跳过CLAUDE.md

@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -71,13 +72,24 @@ from illusion.services.file_history import (
     load as _file_history_load,
 )
 from illusion.skills.types import SlashReferences
-from illusion.tools.base import ToolRegistry
+from illusion.tools.base import DirectoryAction, ToolRegistry
 from illusion.utils.file_state_cache import FileStateCache
 
 if TYPE_CHECKING:
     from illusion.services.checkpoint_store import CheckpointStore, RestoreResult
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ExecutionEnvironment:
+    """一起准备和提交的目录相关引用，避免 cwd 与权限处于不同版本。"""
+
+    cwd: Path
+    checker: PermissionChecker
+    registry: ToolRegistry
+    hooks: HookExecutor | None
+    prompt: str
 
 
 def _collect_task_context(
@@ -439,6 +451,7 @@ class QueryEngine:
         Args:
             store: 新会话的 CheckpointStore（延迟创建，目录可尚不存在）
         """
+        self._reset_execution_directory(store.session_id)
         self._checkpoint_store = store
         self._session_id = store.session_id
         self._file_history = None
@@ -498,6 +511,7 @@ class QueryEngine:
         同时重置记忆强化状态（_dream_checked 等），使新会话
         重新参与 Auto Dream 会话计数。
         """
+        self._reset_execution_directory("")
         self._messages.clear()
         self._cost_tracker = CostTracker()
         self._last_api_usage = None
@@ -580,7 +594,10 @@ class QueryEngine:
         wait_for_completion 永久阻塞。
         """
         self._bg_agent_tracker.shutdown()
-        await self._bg_agent_tracker.wait_for_completion(timeout=5.0)
+        try:
+            await self._bg_agent_tracker.wait_for_completion(timeout=5.0)
+        finally:
+            self._release_execution_worktree()
 
     def set_system_prompt(self, prompt: str) -> None:
         """更新未来轮次的活跃系统提示词。
@@ -863,71 +880,112 @@ class QueryEngine:
         except Exception:
             logger.exception("Auto title scheduling failed")
 
-    async def _change_execution_directory(self, cwd: Path, worktree: dict[str, Any] | None) -> None:
-        """切换本会话的执行目录，并重建所有依赖 cwd 的会话状态。
-
-        会话所属工作区、会话存储目录不变；只改变工具工作的目录。需要同步的
-        内容包括：读文件去重缓存、权限检查器（相对路径锚点与沙箱白名单）、
-        工具注册表（agent 工具的目录感知描述）、系统提示词、项目级插件与
-        钩子，以及会话持有的工作树状态。
-
-        Args:
-            cwd: 新的执行目录。
-            worktree: 会话持有状态；None 表示已离开工作树，同时删除会话目录
-                中的 ``worktree.json``，避免下次恢复时回到旧工作树。
-        """
+    def _prepare_execution_environment(self, cwd: Path, session_id: str) -> _ExecutionEnvironment:
+        """准备独立的目录环境；全部构建成功前不修改当前引擎。"""
         import copy
-        import json
 
         from illusion.config.settings import load_settings
         from illusion.hooks.loader import load_hook_registry
         from illusion.plugins.loader import load_plugins
         from illusion.prompts import build_runtime_system_prompt
         from illusion.tools.agent_tool import AgentTool
-        from illusion.utils.atomic_write import atomic_write_text
 
-        old = self._cwd
-        self._cwd = cwd.resolve()
-        self._file_state_cache.clear()
-        # 权限检查器按新目录重建：沙箱的相对路径白名单（如 "."）要锚定到
-        # 新目录；显式 deny 规则与会话权限模式在克隆时保留。
-        self._permission_checker = self._permission_checker.for_working_directory(self._cwd)
+        destination = cwd.resolve()
+        if not destination.is_dir():
+            raise ValueError(f"Execution directory is unavailable: {destination}")
+        checker = self._permission_checker.for_working_directory(destination)
         settings = load_settings()
-        # 注册表和钩子执行器不可就地修改：同工作区的其他会话可能共享它们。
         registry = ToolRegistry()
         for tool in self._tool_registry.list_tools():
-            registry.register(AgentTool(str(self._cwd)) if tool.name == "agent" else tool)
-        self._tool_registry = registry
+            registry.register(AgentTool(str(destination)) if tool.name == "agent" else tool)
+        executor = None
         if self._hook_executor is not None:
-            # 钩子执行器同样复制一份，只改本会话副本的 cwd 与注册表。
             executor = copy.copy(self._hook_executor)
             executor._context = copy.copy(executor._context)
-            executor._context.cwd = self._cwd
-            executor._context.session_id = self._session_id
-            executor.update_registry(load_hook_registry(settings, load_plugins(settings, str(self._cwd)), str(self._cwd)))
-            self._hook_executor = executor
-        last_user = next((m.text for m in reversed(self._messages) if m.role == "user" and m.text.strip()), None)
-        self._system_prompt = build_runtime_system_prompt(
-            settings, cwd=str(self._cwd), latest_user_prompt=last_user,
-            permission_mode=self._permission_checker.effective_mode, plan_session_id=self._session_id or None,
+            executor._context.cwd = destination
+            executor._context.session_id = session_id
+            executor.update_registry(load_hook_registry(settings, load_plugins(settings, str(destination)), str(destination)))
+        last_user = next((m.text for m in reversed(self._messages) if m.is_user_submission and m.text.strip()), None)
+        prompt = build_runtime_system_prompt(
+            settings, cwd=str(destination), latest_user_prompt=last_user,
+            permission_mode=checker.effective_mode, plan_session_id=session_id or None,
         )
+        return _ExecutionEnvironment(destination, checker, registry, executor, prompt)
+
+    def _commit_execution_environment(self, environment: _ExecutionEnvironment) -> None:
+        """无 await 地提交目录、权限、工具、钩子和提示词，随后清除读缓存。"""
+        self._cwd = environment.cwd
+        self._permission_checker = environment.checker
+        self._tool_registry = environment.registry
+        self._hook_executor = environment.hooks
+        self._system_prompt = environment.prompt
+        self._file_state_cache.clear()
+
+    def _release_execution_worktree(self) -> None:
+        """释放当前会话 lease，保留目录、分支和持久会话位置。"""
+        from illusion.swarm.worktree import release_worktree, session_worktree
+        info = session_worktree(self._tool_metadata)
+        if info is not None:
+            release_worktree(info.path, info.owner_id)
+            # 清除本实例的运行时持有状态，重复 close 不能释放重建实例的新 lease。
+            self._tool_metadata.pop("worktree_session", None)
+
+    def _reset_execution_directory(self, session_id: str) -> None:
+        """切换会话时完整返回工作区环境，不沿用旧工作树的权限与钩子。"""
+        if self._cwd == self._workspace_cwd and "worktree_session" not in self._tool_metadata:
+            return
+        environment = self._prepare_execution_environment(self._workspace_cwd, session_id)
+        self._release_execution_worktree()
+        self._commit_execution_environment(environment)
+        self._tool_metadata.pop("worktree_session", None)
+
+    async def _change_execution_directory(
+        self, cwd: Path, worktree: dict[str, Any] | None, action: DirectoryAction | None = None,
+    ) -> None:
+        """准备新环境和持久位置，再执行退出动作，成功后原子提交引用。
+
+        环境或钩子构建失败时不删除工作树；动作失败则恢复持久位置，当前
+        引擎及查询仍使用完整旧环境。只有成功提交后才让后续工具使用新目录。
+        """
+        import json
+
+        from illusion.utils.atomic_write import atomic_write_text
+
+        environment = self._prepare_execution_environment(cwd, self._session_id)
+        if environment.hooks is not None:
+            result = await environment.hooks.execute(
+                HookEvent.CWD_CHANGED, {"cwd": str(environment.cwd), "old_cwd": str(self._cwd)},
+            )
+            if result.blocked:
+                raise ValueError(result.reason or "CwdChanged hook blocked the directory change")
+        store = self._checkpoint_store
+        path = store.session_dir / "worktree.json" if store is not None else None
+        previous = None
+        if path is not None:
+            try:
+                previous = await asyncio.to_thread(path.read_text, encoding="utf-8")
+            except FileNotFoundError:
+                pass
+            if worktree is None:
+                await asyncio.to_thread(path.unlink, missing_ok=True)
+            else:
+                await asyncio.to_thread(atomic_write_text, path, json.dumps(worktree))
+        try:
+            if action is not None:
+                await action()
+        except BaseException:
+            if path is not None:
+                if previous is None:
+                    await asyncio.to_thread(path.unlink, missing_ok=True)
+                else:
+                    await asyncio.to_thread(atomic_write_text, path, previous)
+            raise
+        self._commit_execution_environment(environment)
         if worktree is None:
             self._tool_metadata.pop("worktree_session", None)
         else:
             self._tool_metadata["worktree_session"] = worktree
-        # 持久化会话的工作树位置；恢复会话时据此回到同一目录。
-        store = self._checkpoint_store
-        if store is not None:
-            path = store.session_dir / "worktree.json"
-            if worktree is None:
-                await asyncio.to_thread(path.unlink, missing_ok=True)
-            else:
-                await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-                await asyncio.to_thread(atomic_write_text, path, json.dumps(worktree))
         self._worktree_restore_session = self._session_id
-        if self._hook_executor is not None:
-            # 目录切换事件：外部钩子可据此刷新自己的项目级状态。
-            await self._hook_executor.execute(HookEvent.CWD_CHANGED, {"cwd": str(self._cwd), "old_cwd": str(old)})
 
     async def restore_worktree_directory(self) -> None:
         """恢复会话上次所在的工作树目录（每个会话只尝试一次）。
@@ -937,12 +995,7 @@ class QueryEngine:
         """
         import json
 
-        from illusion.swarm.worktree import (
-            WorktreeInfo,
-            WorktreeManager,
-            mark_worktree_active,
-            worktree_holder,
-        )
+        from illusion.swarm.worktree import WorktreeInfo, WorktreeManager, release_worktree
 
         store = self._checkpoint_store
         if store is None or self._worktree_restore_session == self._session_id:
@@ -953,26 +1006,34 @@ class QueryEngine:
             raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
         except FileNotFoundError:
             return
+        info = None
+        acquired = False
         try:
             info = WorktreeInfo.from_dict(json.loads(raw))
             if info.owner_id != self._session_id:
                 raise ValueError("Worktree belongs to another session")
-            holder = worktree_holder(info.path)
-            if holder is not None and holder != info.owner_id:
-                raise ValueError(f"Worktree is in use by session {holder}")
-            await WorktreeManager(info.path.parent).verify(info)
-            mark_worktree_active(info.path, info.owner_id)
+            await WorktreeManager(info.path.parent).restore_worktree(info)
+            acquired = True
             await self._change_execution_directory(info.path, info.to_dict())
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             logger.warning("Cannot restore managed worktree; preserving the recorded directory", exc_info=True)
+            if acquired and info is not None:
+                release_worktree(info.path, info.owner_id)
+        except BaseException:
+            if acquired and info is not None:
+                release_worktree(info.path, info.owner_id)
+            raise
 
-    async def _on_execution_directory_changed(self, context: QueryContext, cwd: Path, state: dict[str, Any] | None) -> None:
+    async def _on_execution_directory_changed(
+        self, context: QueryContext, cwd: Path, state: dict[str, Any] | None, action: DirectoryAction | None = None,
+    ) -> None:
         """工具切换执行目录后的回调：重建状态并把新引用同步回当前上下文。
 
         查询上下文在构建时持有提示词、检查器与注册表的快照；这里把重建后的
         引用写回，保证同一轮后续工具调用立即使用新目录对应的规则。
         """
-        await self._change_execution_directory(cwd, state)
+        await self._change_execution_directory(cwd, state, action)
+        context.cwd = self._cwd
         context.tool_registry = self._tool_registry
         context.permission_checker = self._permission_checker
         context.system_prompt = self._system_prompt

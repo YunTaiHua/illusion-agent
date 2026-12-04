@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
-import importlib
+import subprocess
 import sys
 
 
 def test_create_default_tool_registry_imports_cleanly():
     """Test that creating the tool registry doesn't fail with the new simplified swarm module."""
-    for module_name in list(sys.modules):
-        if module_name == "illusion.tools" or module_name.startswith("illusion.tools."):
-            sys.modules.pop(module_name, None)
-        if module_name == "illusion.swarm" or module_name.startswith("illusion.swarm."):
-            sys.modules.pop(module_name, None)
-
-    tools = importlib.import_module("illusion.tools")
-    registry = tools.create_default_tool_registry()
-
-    assert registry.get("bash") is not None
-    assert registry.get("agent") is not None
-    assert registry.get("send_message") is not None
-    # 团队工具已移除：协作通过 agent + send_message 完成
-    assert registry.get("team_create") is None
-    assert registry.get("team_delete") is None
+    # 冷启动必须在干净解释器验证；不能清空当前进程的模块，造成测试所持
+    # 类型、ContextVar 和工作树 lease 与重新导入的模块分裂为两份。
+    code = (
+        "from illusion.tools import create_default_tool_registry;"
+        "r=create_default_tool_registry();"
+        "assert all(r.get(n) is not None for n in ('bash','agent','send_message'));"
+        "assert r.get('team_create') is None and r.get('team_delete') is None"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=30)
 
 
 def test_swarm_module_exports():

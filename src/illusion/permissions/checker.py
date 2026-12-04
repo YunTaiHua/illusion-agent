@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from illusion.config.settings import PermissionSettings
 from illusion.memory.paths import is_in_memory_dir
 from illusion.permissions.modes import PermissionMode
@@ -96,6 +98,15 @@ class PathRule:
 
     pattern: str  # glob 模式
     allow: bool  # True = 允许, False = 拒绝
+
+
+class AgentPermissionPolicy(BaseModel):
+    """跨进程传递的权限快照，只含基础策略与拒绝范围，不携带会话放行。"""
+
+    model_config = ConfigDict(extra="forbid")
+    settings: PermissionSettings
+    deny_read: list[str] = Field(default_factory=list)
+    deny_write: list[str] = Field(default_factory=list)
 
 
 class PermissionChecker:
@@ -217,6 +228,26 @@ class PermissionChecker:
         """
         from pathlib import Path
         self._plan_file_path = str(Path(file_path).expanduser().resolve())
+
+    def agent_policy(self) -> AgentPermissionPolicy:
+        """导出可信父会话策略，跨进程代理必须保留显式 deny 与沙箱拒绝。"""
+        return AgentPermissionPolicy(settings=self._settings.model_copy(deep=True),
+                                     deny_read=list(self._sandbox_deny_read), deny_write=list(self._sandbox_deny_write))
+
+    @classmethod
+    def from_agent_policy(
+        cls, policy: AgentPermissionPolicy, cwd: Path, mode: PermissionMode | None = None,
+    ) -> PermissionChecker:
+        """恢复父权限快照并锚定子目录，不能把父计划模式降为可变更模式。"""
+        requested = mode or policy.settings.mode
+        if policy.settings.mode == PermissionMode.PLAN and requested != PermissionMode.PLAN:
+            raise ValueError("An agent cannot leave the parent's plan permission mode")
+        checker = cls(policy.settings.model_copy(update={"mode": requested}, deep=True))
+        from illusion.config.settings import load_settings
+        checker.sync_sandbox_restrictions(load_settings().sandbox, working_directory=cwd)
+        checker._sandbox_deny_read = list(dict.fromkeys(policy.deny_read + checker._sandbox_deny_read))
+        checker._sandbox_deny_write = list(dict.fromkeys(policy.deny_write + checker._sandbox_deny_write))
+        return checker
 
     def for_working_directory(self, cwd: Path | str) -> PermissionChecker:
         """按新的执行目录派生一份独立检查器。

@@ -29,11 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import re
-import shlex
-import shutil
-import sys
 import time
 import uuid
 from contextvars import ContextVar, Token
@@ -46,6 +42,7 @@ from illusion.coordinator.agent_definitions import (
     AgentDefinition,
 )
 from illusion.engine.messages import ConversationMessage
+from illusion.permissions.checker import AgentPermissionPolicy
 from illusion.tasks.manager import get_task_manager
 from illusion.tools.base import ToolRegistry
 from illusion.utils.aioqueue import Queue, QueueShutDown
@@ -386,6 +383,9 @@ class AgentSpawnConfig:
     worktree: dict[str, Any] | None = None
     """子进程退出前需要安全收尾的工作树所有权记录。"""
 
+    permissions: AgentPermissionPolicy | None = None
+    """跨进程派发时保留的父会话权限快照。"""
+
 
 # ---------------------------------------------------------------------------
 # 代理执行结果
@@ -483,49 +483,6 @@ def resolve_agent_tools(
 
 
 # ---------------------------------------------------------------------------
-# 子进程命令构建
-# ---------------------------------------------------------------------------
-
-# 环境变量：覆盖代理命令
-_AGENT_COMMAND_ENV_VAR = "ILLUSION_TEAMMATE_COMMAND"
-
-
-def _get_agent_command() -> str:
-    """返回用于生成代理子进程的可执行文件。"""
-    override = os.environ.get(_AGENT_COMMAND_ENV_VAR)
-    if override:
-        return override
-
-    entry_point = shutil.which("illusion")
-    if entry_point:
-        return entry_point
-
-    return sys.executable
-
-
-def _build_agent_cli_flags(
-    *,
-    model: str | None = None,
-    permission_mode: str | None = None,
-) -> list[str]:
-    """构建从当前会话继承到子代理的 CLI 标志。"""
-    flags: list[str] = ["--headless"]
-
-    if permission_mode in ("bypassPermissions", "yolo"):
-        # bypassPermissions / yolo 都绕过沙箱与权限提示
-        flags.append("--dangerously-skip-permissions")
-    elif permission_mode == "acceptEdits":
-        flags.extend(["--permission-mode", "acceptEdits"])
-    elif permission_mode == "full_auto":
-        flags.extend(["--permission-mode", "full_auto"])
-
-    if model:
-        flags.extend(["--model", shlex.quote(model)])
-
-    return flags
-
-
-# ---------------------------------------------------------------------------
 # 进程内代理执行
 # ---------------------------------------------------------------------------
 
@@ -556,6 +513,7 @@ async def run_agent_in_process(
     existing_context: AgentExecutionContext | None = None,
     on_progress: Any | None = None,
     on_activity: Any | None = None,
+    conversation: list[ConversationMessage] | None = None,
 ) -> AgentResult:
     """在当前进程中运行代理。
 
@@ -566,6 +524,8 @@ async def run_agent_in_process(
         query_context: 预构建的 QueryContext。
         parent_registry: 父级工具注册表（用于解析代理工具）。
         is_async: 是否为异步（后台）模式。
+        existing_context: 后台任务已登记的上下文；生命周期由调用方负责。
+        conversation: 可恢复的消息列表，工作进程续聊时传入并就地追加本轮消息。
         on_progress: 工具进度回调（仅在工具事件触发）。前台模式用于前端进度
             显示；后台模式不传（与 on_activity 职责重叠）。
         on_activity: 活动信号回调（对所有事件触发，含文本生成、工具事件）。
@@ -603,11 +563,8 @@ async def run_agent_in_process(
             cwd=Path(config.cwd),
             permission_mode=config.permission_mode or (agent_def.permission_mode if agent_def else None),
         )
-        _register_agent(ctx)
 
-    # 绑定 agent context 到当前异步上下文，token 用于 finally 中 reset 恢复外层
-    token = set_agent_context(ctx)
-
+    # 初始化完成后才注册/绑定上下文；配置解析失败不能泄漏活跃代理或 ContextVar。
     # 解析工具池
     agent_tools = resolve_agent_tools(agent_def, parent_registry)
 
@@ -642,7 +599,8 @@ async def run_agent_in_process(
     #   - env_N.model_M 引用 → 使用该 env 的模型名，跨 env 时按该 env
     #     端点/凭据独立构建 api_client（复用父 client 调另一 provider 的
     #     模型会 404 model_not_found）
-    #   - 其他值（裸模型名等非法值）→ 回退父模型并告警，不直发 provider
+    #   - 显式非法值 → 在派发前拒绝，不静默改用另一模型
+    #   - 定义中的失效值 → 回退父模型并告警，保留已有定义继承语义
     model = config.model or (agent_def.model if agent_def else None)
     api_client = query_context.api_client
     capabilities = query_context.capabilities
@@ -662,6 +620,8 @@ async def run_agent_in_process(
 
                     api_client = build_api_client_for_env(settings, env_key)
                 except (ValueError, RuntimeError) as exc:
+                    if config.model is not None:
+                        raise ValueError(f"Unable to initialize the requested agent model {model_spec}: {exc}") from exc
                     # 原子回退：client 构建失败时 model 同步回退父模型，
                     # capabilities 一并回退——否则子代理以父模型运行却携带
                     # 目标模型的多模态声明，图片直发会发生 400/误降级
@@ -682,6 +642,8 @@ async def run_agent_in_process(
                 # 同 env：模型无特殊声明，能力仍按父级能力（同模型同声明）
                 capabilities = settings.get_model_capabilities(ref)
         else:
+            if config.model is not None:
+                raise ValueError(f"Invalid agent model reference: {model_spec}. Use env_N.model_M, inherit, or JSON null.")
             logger.warning(
                 "[agent_executor] Agent model %r does not match any configured model; "
                 "falling back to parent model %s",
@@ -691,10 +653,15 @@ async def run_agent_in_process(
             capabilities = query_context.capabilities
 
     permission_checker = query_context.permission_checker
-    # 子代理在独立工作树中执行时，沙箱相对路径要锚定到它自己的目录；
-    # 显式 deny 规则与会话权限模式在派生时保留。
-    if ctx.cwd.resolve() != query_context.cwd.resolve():
+    # 子代理权限独立派生，覆盖只作用于本次执行；计划模式不能经派发参数退出。
+    from illusion.permissions.modes import PermissionMode
+    requested = config.permission_mode or (agent_def.permission_mode if agent_def else None)
+    mode = PermissionMode(requested) if requested is not None else permission_checker.effective_mode
+    if permission_checker.effective_mode == PermissionMode.PLAN and mode != PermissionMode.PLAN:
+        raise ValueError("An agent cannot leave the parent's plan permission mode")
+    if ctx.cwd.resolve() != query_context.cwd.resolve() or mode != permission_checker.effective_mode:
         permission_checker = permission_checker.for_working_directory(ctx.cwd)
+        permission_checker.reset_mode(mode)
     # 提示词明确写出实际执行目录，避免子代理沿用父会话的相对路径假设。
     system_prompt += f"\n\nExecution directory: {ctx.cwd}. Resolve relative file paths in this directory."
 
@@ -740,9 +707,8 @@ async def run_agent_in_process(
     )
 
     # 初始化消息列表
-    messages: list[ConversationMessage] = [
-        ConversationMessage.from_user_text(config.prompt)
-    ]
+    messages = conversation if conversation is not None else []
+    messages.append(ConversationMessage.from_user_text(config.prompt))
 
     start_time = time.time()
     final_text = ""
@@ -764,6 +730,9 @@ async def run_agent_in_process(
     # 是否超时。nonlocal 在嵌套函数中共享，无需锁（单事件循环下读写原子）。
     last_activity = time.monotonic()
 
+    if existing_context is None:
+        _register_agent(ctx)
+    token = set_agent_context(ctx)
     try:
         from illusion.engine.query import run_query
 
@@ -963,6 +932,8 @@ async def run_agent_in_process(
                         final_text = text
                         break
 
+        if conversation is not None and agent_query_context.final_messages is not None:
+            conversation[:] = agent_query_context.final_messages
         ctx.status = "idle"
 
     except asyncio.CancelledError:
@@ -1051,15 +1022,15 @@ async def run_agent_subprocess(
     agent_id = f"agent_{uuid.uuid4().hex[:12]}"
     agent_def = config.agent_definition
 
-    # 构建 CLI 命令
-    flags = _build_agent_cli_flags(
-        model=config.model,
-        permission_mode=config.permission_mode or (agent_def.permission_mode if agent_def else None),
-    )
-
-    agent_cmd = _get_agent_command()
-    cmd_parts = [agent_cmd, "-m", "illusion"] + flags
-    command = " ".join(cmd_parts)
+    # 原生工作进程通过 JSONL 接收配置，不拼接 CLI 或持久化全局模式。
+    options = {
+        "name": config.name,
+        "permission_mode": config.permission_mode or (agent_def.permission_mode if agent_def else None),
+        "agent_definition": agent_def.model_dump(mode="json") if agent_def is not None else None,
+        "system_prompt": config.system_prompt,
+    }
+    if config.permissions is not None:
+        options["permissions"] = config.permissions.model_dump(mode="json")
 
     manager = get_task_manager()
     try:
@@ -1069,8 +1040,8 @@ async def run_agent_subprocess(
             cwd=config.cwd,
             task_type="local_agent",
             model=config.model,
-            command=command,
             worktree=config.worktree,
+            agent_options=options,
         )
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         logger.error("[agent_executor] Failed to spawn subprocess agent %s: %s", agent_id, exc)

@@ -31,6 +31,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 # progress_type 取值：thinking（LLM 思考）、text（LLM 回复）、tool（工具调用）、status（默认）。
 # 仅 agent 工具前台模式使用此回调上报子代理的执行进度。
 ProgressCallback = Callable[[str, str], Awaitable[None]]
+DirectoryAction = Callable[[], Awaitable[None]]
+DirectoryChange = Callable[[Path, dict[str, Any] | None, DirectoryAction | None], Awaitable[None]]
 
 
 @dataclass
@@ -43,11 +45,15 @@ class ToolExecutionContext:
         on_progress: 进度回调（可选）。工具执行过程中调用以上报中间状态，
             由 query.py 注入，最终通过 ToolProgressEvent 流式传递给前端。
             回调签名为 (message, progress_type)，仅 agent 工具前台模式使用。
+        change_directory: 目录切换事务回调，接收目标目录、工作树状态和可选
+            退出动作；环境准备或动作失败时不提交新执行环境。
     """
 
     cwd: Path
     metadata: dict[str, Any] = field(default_factory=dict)
     on_progress: ProgressCallback | None = None
+    # 目录切换事务：先准备新权限/提示词与持久化，再执行动作并原子提交引用。
+    change_directory: DirectoryChange | None = None
 
 
 @dataclass(frozen=True)
@@ -97,11 +103,13 @@ class BaseTool(ABC, Generic[ToolInputT]):
         name: 工具名称
         description: 工具描述
         input_model: 输入模型类型
+        changes_directory: 执行目录事务标记；查询层按序执行，取消等待事务收尾。
     """
 
     name: str
     description: str
     input_model: type[ToolInputT]
+    changes_directory: bool = False
 
     @abstractmethod
     async def execute(self, arguments: ToolInputT, context: ToolExecutionContext) -> ToolResult:

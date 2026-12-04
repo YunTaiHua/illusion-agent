@@ -158,6 +158,22 @@ def test_load_agents_dir_file_with_tools(tmp_path):
     assert agents[0].tools == ["Read", "Glob", "Grep"]
 
 
+@pytest.mark.parametrize("declaration", ['permissionMode: "null"', 'isolation: "null"', 'isolation: remote'])
+def test_invalid_agent_control_declaration_is_not_silently_inherited(tmp_path, declaration):
+    """非法模式或隔离声明不降级为无隔离/继承权限。"""
+    (tmp_path / "invalid.md").write_text(f"---\nname: invalid\ndescription: test\n{declaration}\n---\nbody", encoding="utf-8")
+    assert load_agents_dir(tmp_path) == []
+
+
+@pytest.mark.parametrize("mode", ["default", "full_auto", "plan", "yolo"])
+def test_declared_permission_modes_match_execution_enum(tmp_path, mode):
+    """YAML 和实际执行器接受同一组模式。"""
+    from illusion.permissions import PermissionMode
+    (tmp_path / "valid.md").write_text(f"---\nname: valid\ndescription: test\npermissionMode: {mode}\nisolation: worktree\n---\nbody", encoding="utf-8")
+    definition = load_agents_dir(tmp_path)[0]
+    assert definition.permission_mode == PermissionMode(mode) and definition.isolation == "worktree"
+
+
 def test_load_agents_dir_falls_back_to_stem_for_name(tmp_path):
     md = tmp_path / "fallback_name.md"
     md.write_text("---\ndescription: no name given\n---\nbody", encoding="utf-8")

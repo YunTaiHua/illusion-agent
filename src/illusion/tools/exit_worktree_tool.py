@@ -16,14 +16,14 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from illusion.hooks import HookEvent
 from illusion.swarm.worktree import WorktreeManager, session_worktree
-from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
+from illusion.tools.base import BaseTool, ToolExecutionContext, ToolInput, ToolResult
 
 
-class ExitWorktreeToolInput(BaseModel):
+class ExitWorktreeToolInput(ToolInput):
     """退出工作树参数。
 
     属性：
@@ -55,6 +55,7 @@ manual worktrees and worktrees owned by other sessions are never touched.
 - keep (default choice unless the user wants the worktree gone): restores the original directory and keeps the worktree directory, branch and changes on disk. It can be entered again later with enter_worktree using the same name.
 - remove: deletes the directory and branch, but refuses when there are uncommitted or untracked files, or a HEAD that differs from the creation commit. To discard such work, obtain explicit user confirmation first and pass discard_changes=true."""
     input_model = ExitWorktreeToolInput
+    changes_directory = True
 
     def is_read_only(self, arguments: ExitWorktreeToolInput) -> bool:
         """keep 不修改磁盘内容，按只读处理；remove 为破坏性操作。"""
@@ -77,16 +78,24 @@ manual worktrees and worktrees owned by other sessions are never touched.
                 return ToolResult(output=f"Original directory is unavailable: {info.original_path}", is_error=True)
             manager = WorktreeManager(info.path.parent)
             await manager.verify(info)
+            async def leave() -> None:
+                """环境准备成功后才执行退出动作，准备失败不删除工作树。"""
+                if arguments.action == "remove":
+                    await manager.remove_worktree(info.slug, discard_changes=arguments.discard_changes, owner_id=owner)
+                else:
+                    await manager.detach_worktree(info.slug, owner)
+
             if arguments.action == "remove":
-                await manager.remove_worktree(info.slug, discard_changes=arguments.discard_changes, owner_id=owner)
                 hooks = context.metadata.get("hook_executor")
                 if hooks is not None:
                     await hooks.execute(
                         HookEvent.WORKTREE_REMOVE,
                         {"cwd": str(info.original_path), "worktree_path": str(info.path)},
                     )
+            if context.change_directory is not None:
+                await context.change_directory(info.original_path, None, leave)
             else:
-                await manager.detach_worktree(info.slug, owner)
+                await leave()
             context.metadata.pop("worktree_session", None)
             verb = "kept at" if arguments.action == "keep" else "removed:"
             return ToolResult(

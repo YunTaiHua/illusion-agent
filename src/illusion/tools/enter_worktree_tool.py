@@ -15,22 +15,23 @@
 from __future__ import annotations
 
 from pathlib import Path
-from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from illusion.hooks import HookEvent
 from illusion.swarm.worktree import (
     WorktreeManager,
+    generate_worktree_slug,
     git_output,
     inside_worktree,
+    release_worktree,
     session_worktree,
     validate_worktree_slug,
 )
-from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
+from illusion.tools.base import BaseTool, ToolExecutionContext, ToolInput, ToolResult
 
 
-class EnterWorktreeToolInput(BaseModel):
+class EnterWorktreeToolInput(ToolInput):
     """进入工作树参数。
 
     属性：
@@ -62,6 +63,7 @@ Use only when the user explicitly requests a worktree. Requires a Git repository
 The original workspace and conversation storage do not move, and other sessions are unaffected.
 Use exit_worktree to return to the original directory. Work is preserved on exit; nothing is discarded automatically."""
     input_model = EnterWorktreeToolInput
+    changes_directory = True
 
     async def execute(self, arguments: EnterWorktreeToolInput, context: ToolExecutionContext) -> ToolResult:
         """为当前会话创建或重新进入工作树。
@@ -69,6 +71,7 @@ Use exit_worktree to return to the original directory. Work is preserved on exit
         返回的 metadata 携带 ``new_cwd``（切过去后的执行目录）与
         ``worktree_session``（会话持有状态）；后续工具调用据此判定归属。
         """
+        info = None
         try:
             if session_worktree(context.metadata) is not None:
                 return ToolResult(output="Already in a worktree session. Use exit_worktree first.", is_error=True)
@@ -80,14 +83,16 @@ Use exit_worktree to return to the original directory. Work is preserved on exit
             owner = str(context.metadata.get("session_id") or "")
             if not owner:
                 return ToolResult(output="A session ID is required to own a worktree.", is_error=True)
-            slug = arguments.name or f"wt-{uuid4().hex[:8]}"
+            slug = arguments.name if arguments.name is not None else generate_worktree_slug()
             validate_worktree_slug(slug)
             root = Path(await git_output(context.cwd, "rev-parse", "--show-toplevel")).resolve()
             manager = WorktreeManager(root / ".illusion" / "worktrees")
             existing = await manager.find_worktree(slug)
             if existing is not None:
-                info = await manager.attach_worktree(slug, owner)
+                info = await manager.attach_worktree(slug, owner, original_path=context.cwd)
                 raw = info.to_dict()
+                if context.change_directory is not None:
+                    await context.change_directory(info.path, raw, None)
                 context.metadata["worktree_session"] = raw
                 return ToolResult(
                     output=f"Re-entered worktree on branch {info.branch}\nPath: {info.path}",
@@ -106,6 +111,8 @@ Use exit_worktree to return to the original directory. Work is preserved on exit
                     {"cwd": str(context.cwd), "worktree_path": str(info.path), "name": slug},
                 )
             raw = info.to_dict()
+            if context.change_directory is not None:
+                await context.change_directory(info.path, raw, None)
             context.metadata["worktree_session"] = raw
             return ToolResult(
                 output=f"Created worktree on branch {info.branch}\nPath: {info.path}",
@@ -113,3 +120,6 @@ Use exit_worktree to return to the original directory. Work is preserved on exit
             )
         except (OSError, RuntimeError, ValueError, KeyError) as exc:
             return ToolResult(output=str(exc), is_error=True)
+        finally:
+            if info is not None and "worktree_session" not in context.metadata:
+                release_worktree(info.path, info.owner_id)

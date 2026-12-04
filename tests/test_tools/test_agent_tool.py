@@ -4,32 +4,25 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from illusion.config.settings import PermissionSettings
+from illusion.engine.query_engine import QueryEngine
+from illusion.permissions import PermissionChecker, PermissionMode
 from illusion.state import AppState, AppStateStore
 from illusion.swarm.agent_executor import AgentResult
 from illusion.tools.agent_tool import AgentTool, AgentToolInput
 from illusion.tools.base import ToolExecutionContext, ToolRegistry
 
 
-def _query_engine(tmp_path: Path) -> SimpleNamespace:
-    registry = ToolRegistry()
-    return SimpleNamespace(
-        _api_client=object(),
-        _tool_registry=registry,
-        _permission_checker=object(),
-        _cwd=tmp_path,
-        _model="demo-model",
-        _system_prompt="demo-system",
-        _max_tokens=1024,
-        _max_turns=8,
-        _permission_prompt=None,
-        _ask_user_prompt=None,
-        _hook_executor=None,
-        _effort=None,
-    )
+def _query_engine(tmp_path: Path) -> QueryEngine:
+    """用真实上下文工厂验证继承，不用缺少字段的桩迫使业务逻辑加兼容。"""
+    return QueryEngine(api_client=MagicMock(), tool_registry=ToolRegistry(),
+                       permission_checker=PermissionChecker(PermissionSettings()),
+                       cwd=tmp_path, model="demo-model", system_prompt="demo-system",
+                       max_tokens=1024, max_turns=8)
 
 
 def _context(tmp_path: Path, store: AppStateStore) -> ToolExecutionContext:
@@ -231,3 +224,79 @@ async def test_agent_cancellation_reason_and_notification(tmp_path, monkeypatch,
     assert notification.status == record.status
     assert notification.termination_reason == record.termination_reason
     assert "Termination reason:" in notification.result
+
+
+@pytest.mark.parametrize("field,value", [("isolation", "null"), ("mode", "null"), ("run_in_background", "false"), ("unknown", None)])
+def test_agent_control_fields_reject_invalid_values(field, value):
+    """控制字段不接受字符串占位或隐式布尔转换，名称仍保留字面值。"""
+    from pydantic import ValidationError
+    from illusion.tools.base import format_input_error
+
+    with pytest.raises(ValidationError) as error:
+        AgentToolInput.model_validate({"description": "review", "prompt": "review", field: value})
+    if field == "isolation":
+        assert "JSON null" in format_input_error("agent", AgentToolInput, error.value)
+    assert AgentToolInput(description="review", prompt="review", name="null", isolation=None).name == "null"
+
+
+@pytest.mark.parametrize("values", [{"model": "null"}, {"model": "unconfigured"}, {"cwd": "missing"}])
+async def test_agent_rejects_invalid_parameters_before_isolation(tmp_path, monkeypatch, values):
+    """派发前校验失败不能留下工作树或启动代理。"""
+    from unittest.mock import AsyncMock
+    create = AsyncMock()
+    run = AsyncMock()
+    monkeypatch.setattr("illusion.swarm.worktree.WorktreeManager.create_worktree", create)
+    monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
+    context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
+    result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", isolation="worktree", **values), context)
+    assert result.is_error
+    create.assert_not_awaited()
+    run.assert_not_awaited()
+
+
+async def test_agent_relative_cwd_and_literal_name(tmp_path, monkeypatch):
+    """cwd 以工具上下文解析，名称 null 不被改为空值。"""
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    seen = {}
+    async def run(config, *args, **kwargs):
+        seen.update(cwd=config.cwd, name=config.name)
+        return AgentResult(agent_id="test", success=True, result_text="done")
+    monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
+    context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
+    result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", cwd="subdir", name="null"), context)
+    assert not result.is_error
+    assert seen == {"cwd": str(subdir), "name": "null"}
+
+
+async def test_agent_initialization_failure_finishes_created_worktree_once(tmp_path, monkeypatch):
+    """隔离目录创建后、执行体构造前失败也必须收尾且报告保留位置。"""
+    from unittest.mock import AsyncMock
+    from illusion.swarm.worktree import WorktreeInfo
+    info = WorktreeInfo("isolated", tmp_path / "isolated", "branch", tmp_path, 0,
+                        base_commit="base", repo_path=tmp_path, owner_id="agent:isolated")
+    create = AsyncMock(return_value=info)
+    finish = AsyncMock(return_value="Worktree preserved at isolated")
+    monkeypatch.setattr("illusion.swarm.worktree.WorktreeManager.create_worktree", create)
+    monkeypatch.setattr("illusion.swarm.worktree.WorktreeManager.finish_worktree", finish)
+    def broken(**kwargs):
+        raise ValueError("context initialization failed")
+    monkeypatch.setattr("illusion.swarm.agent_executor.AgentSpawnConfig", broken)
+    context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
+    result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", isolation="worktree"), context)
+    assert result.is_error and "context initialization failed" in result.output
+    assert "Worktree preserved" in result.output
+    finish.assert_awaited_once_with(info)
+
+
+async def test_agent_plan_mode_cannot_be_relaxed_by_child(tmp_path, monkeypatch):
+    """权限覆盖在派发前校验，父计划模式不能通过子代理 YOLO 绕过。"""
+    from unittest.mock import AsyncMock
+    run = AsyncMock()
+    monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
+    store = AppStateStore(AppState(model="demo-model", permission_mode="plan"))
+    context = _context(tmp_path, store)
+    context.metadata["query_engine"]._permission_checker = PermissionChecker(PermissionSettings(mode=PermissionMode.PLAN))
+    result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", mode="yolo"), context)
+    assert result.is_error and "plan" in result.output
+    run.assert_not_awaited()

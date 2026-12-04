@@ -17,13 +17,8 @@
 
 from __future__ import annotations
 
-import json
 import logging
 
-from illusion.swarm.agent_executor import (
-    _build_agent_cli_flags,
-    _get_agent_command,
-)
 from illusion.swarm.types import (
     BackendType,
     SpawnResult,
@@ -51,15 +46,11 @@ class SubprocessBackend:
         """通过任务管理器作为子进程生成新代理。"""
         agent_id = f"{config.name}@{config.team}"
 
-        # 构建 CLI 命令
-        flags = _build_agent_cli_flags(
-            model=config.model,
-            permission_mode=None,
-        )
-
-        agent_cmd = _get_agent_command()
-        cmd_parts = [agent_cmd, "-m", "illusion"] + flags
-        command = " ".join(cmd_parts)
+        # 与 AgentTool 共用原生工作进程协议，不再构造失效的 --headless CLI。
+        options = {"name": config.name, "system_prompt": config.system_prompt}
+        if config.plan_mode_required:
+            from illusion.permissions.modes import PermissionMode
+            options["permission_mode"] = PermissionMode.PLAN.value
 
         # 创建任务
         manager = get_task_manager()
@@ -70,7 +61,7 @@ class SubprocessBackend:
                 cwd=config.cwd,
                 task_type="in_process_teammate",
                 model=config.model,
-                command=command,
+                agent_options=options,
             )
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.error("[SubprocessBackend] Failed to spawn agent %s: %s", agent_id, exc)
@@ -96,18 +87,8 @@ class SubprocessBackend:
         if task_id is None:
             raise ValueError(f"No active subprocess for agent {agent_id!r}")
 
-        payload = {
-            "text": message.text,
-            "from": message.from_agent,
-            "timestamp": message.timestamp,
-        }
-        if message.color:
-            payload["color"] = message.color
-        if message.summary:
-            payload["summary"] = message.summary
-
         manager = get_task_manager()
-        await manager.write_to_task(task_id, json.dumps(payload))
+        await manager.write_to_task(task_id, message.text)
         logger.debug("[SubprocessBackend] Sent message to %s (task %s)", agent_id, task_id)
 
     async def shutdown(self, agent_id: str, *, force: bool = False) -> bool:

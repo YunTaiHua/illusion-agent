@@ -275,3 +275,118 @@ async def test_session_id_is_required_before_creating_worktree(tmp_path: Path):
     assert result.is_error is True
     assert "session ID" in result.output
     assert not (repo / ".illusion" / "worktrees" / "needs-owner").exists()
+
+
+@pytest.mark.parametrize("same_owner", [False, True])
+async def test_concurrent_reentry_has_exactly_one_owner(tmp_path, same_owner):
+    """并发检查与占用登记不可分离：两个会话只能一个成功。"""
+    import asyncio
+    from illusion.swarm.worktree import worktree_holder, release_worktree
+
+    repo = _repo(tmp_path)
+    manager = WorktreeManager()
+    info = await manager.create_worktree(repo, "race", owner_id="old")
+    await manager.detach_worktree(info.slug, "old")
+    results = await asyncio.gather(
+        manager.attach_worktree("race", "a"), manager.attach_worktree("race", "a" if same_owner else "b"),
+        return_exceptions=True,
+    )
+    successes = [value for value in results if isinstance(value, WorktreeInfo)]
+    assert len(successes) == 1
+    assert worktree_holder(info.path) == successes[0].owner_id
+    release_worktree(info.path, "old")
+    assert worktree_holder(info.path) == successes[0].owner_id
+    release_worktree(info.path, successes[0].owner_id)
+
+
+async def test_reentry_returns_to_current_entering_directory(tmp_path):
+    """重入时记录本次进入前的目录，不沿用上一所有者的 original_path。"""
+    repo = _repo(tmp_path)
+    first, info, _ = await _enter(repo / "src", name="null")
+    await ExitWorktreeTool().execute(ExitWorktreeToolInput(action="keep"), first)
+    second = _context(repo, "second")
+    result = await EnterWorktreeTool().execute(EnterWorktreeToolInput(name="null"), second)
+    assert not result.is_error
+    new_info = WorktreeInfo.from_dict(second.metadata["worktree_session"])
+    assert new_info.original_path == repo
+    assert new_info.branch == info.branch and new_info.base_commit == info.base_commit
+    exit_result = await ExitWorktreeTool().execute(ExitWorktreeToolInput(action="keep"), second)
+    assert exit_result.metadata["new_cwd"] == str(repo)
+
+
+def test_destructive_worktree_flags_require_json_boolean():
+    """字符串 true 或整数不能隐式开启丢弃改动。"""
+    from pydantic import ValidationError
+
+    for value in ("true", "false", 1, "null", None):
+        with pytest.raises(ValidationError):
+            ExitWorktreeToolInput.model_validate({"action": "remove", "discard_changes": value})
+
+
+async def test_worktree_lease_is_cross_process_and_released_on_exit(tmp_path):
+    """OS 锁覆盖跨进程占用，持锁进程退出后不依赖超时或 PID 猜测释放。"""
+    import asyncio
+    import sys
+    from illusion.swarm.worktree import release_worktree
+
+    repo = _repo(tmp_path)
+    manager = WorktreeManager()
+    info = await manager.create_worktree(repo, "cross-process", owner_id="parent")
+    code = (
+        "import asyncio,sys;from pathlib import Path;"
+        "from illusion.swarm.worktree import WorktreeManager;"
+        "asyncio.run(WorktreeManager(Path(sys.argv[1])).attach_worktree('cross-process','child'))"
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", code, str(info.path.parent),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    _, error = await process.communicate()
+    assert process.returncode != 0 and b"in use" in error
+    release_worktree(info.path, "parent")
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", code, str(info.path.parent),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    _, error = await process.communicate()
+    assert process.returncode == 0, error.decode()
+    reacquired = await manager.attach_worktree(info.slug, "after-child")
+    assert reacquired.owner_id == "after-child"
+    release_worktree(info.path, "after-child")
+
+
+async def test_stale_owner_cannot_remove_retaken_worktree(tmp_path):
+    """旧任务收尾不得删除已转移到另一会话的工作树。"""
+    from illusion.swarm.worktree import release_worktree
+    repo = _repo(tmp_path)
+    manager = WorktreeManager()
+    info = await manager.create_worktree(repo, "handoff", owner_id="old")
+    release_worktree(info.path, "old")
+    latest = await manager.attach_worktree(info.slug, "new")
+    release_worktree(latest.path, "new")
+    with pytest.raises(ValueError, match="different session"):
+        await manager.remove_worktree(info.slug, owner_id="old")
+    assert latest.path.exists()
+    assert "Worktree preserved" in await manager.finish_worktree(info)
+    assert latest.path.exists()
+
+
+async def test_cancelling_attach_releases_lease_and_preserves_directory(tmp_path, monkeypatch):
+    """接管校验中被取消必须释放占用，原有产出不被删除。"""
+    import asyncio
+    from illusion.swarm.worktree import release_worktree, worktree_holder
+    repo = _repo(tmp_path)
+    manager = WorktreeManager()
+    info = await manager.create_worktree(repo, "cancel-attach", owner_id="old")
+    release_worktree(info.path, "old")
+    started = asyncio.Event()
+    async def waiting(_):
+        started.set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr(manager, "verify", waiting)
+    task = asyncio.create_task(manager.attach_worktree(info.slug, "new"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert worktree_holder(info.path) is None and info.path.exists()

@@ -372,6 +372,21 @@ async def test_agent_cancelled_before_first_schedule_is_finalized(tmp_path, monk
     assert calls == ["killed"]
 
 
+async def test_cancel_before_schedule_awaits_resource_finalizer(tmp_path):
+    """停止返回前完成隔离资源清理，完成通知携带保留说明且只发一次。"""
+    from unittest.mock import AsyncMock
+    manager = BackgroundTaskManager()
+    record = manager.register_in_process_agent_task(description="review", cwd=tmp_path)
+    execution = asyncio.create_task(asyncio.Event().wait())
+    finalize = AsyncMock(return_value="Worktree preserved at test-path")
+    seen = []
+    manager.bind_agent_task(record.id, execution, lambda task: seen.append(task.result), finalize=finalize)
+    await manager.stop_task(record.id)
+    finalize.assert_awaited_once()
+    assert seen == ["Worktree preserved at test-path"]
+    assert record.completion_notified
+
+
 @pytest.mark.asyncio
 async def test_process_stderr_is_drained_while_stdout_is_open(tmp_path, monkeypatch):
     import shlex
