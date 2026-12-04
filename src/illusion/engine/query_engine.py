@@ -77,6 +77,7 @@ from illusion.utils.file_state_cache import FileStateCache
 
 if TYPE_CHECKING:
     from illusion.services.checkpoint_store import CheckpointStore, RestoreResult
+    from illusion.swarm.agent_sessions import AgentSessionManager
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +218,7 @@ class QueryEngine:
         # last_api_usage 记录时的消息数快照，用于计算"自上次 API 调用以来新增消息"的增量
         self._last_api_usage_message_count: int = 0
         self._bg_agent_tracker = BackgroundAgentTracker()  # 后台代理追踪器
+        self._agent_sessions: AgentSessionManager | None = None
         self._compact_state = AutoCompactState()  # 自动压缩状态（跨会话持久）
         self._file_history: FileHistoryState | None = None  # 文件历史状态
         self._session_id: str = session_id or ""  # 会话 ID（用于文件历史目录）
@@ -400,6 +402,19 @@ class QueryEngine:
     def tool_metadata(self) -> dict[str, object]:
         """返回工具元数据（只读）。"""
         return self._tool_metadata
+
+    @property
+    def agent_sessions(self) -> AgentSessionManager:
+        """按父引擎持有子代理会话（历史/追问/隔离资源）。
+
+        惰性创建；进程内 agent 执行结束后仍可经 send_message 续聊，
+        aclose 时统一回收。不依赖进程级活跃代理注册表，也不把已完成的
+        agent 伪装成运行中。
+        """
+        if self._agent_sessions is None:
+            from illusion.swarm.agent_sessions import AgentSessionManager
+            self._agent_sessions = AgentSessionManager(self)
+        return self._agent_sessions
 
     @property
     def goal_manager(self) -> GoalManager | None:
@@ -593,6 +608,8 @@ class QueryEngine:
         并等待最多 5 秒让 task 完成清理，避免 engine 退出后
         wait_for_completion 永久阻塞。
         """
+        if self._agent_sessions is not None:
+            await self._agent_sessions.aclose()
         self._bg_agent_tracker.shutdown()
         try:
             await self._bg_agent_tracker.wait_for_completion(timeout=5.0)

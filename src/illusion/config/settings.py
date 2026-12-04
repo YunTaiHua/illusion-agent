@@ -29,6 +29,7 @@ Settings 模型和加载逻辑模块
 from __future__ import annotations
 
 import json  # 导入 json 模块用于配置文件读写
+import re
 from dataclasses import dataclass  # 导入 dataclass 用于创建不可变数据结构
 from pathlib import Path  # 导入 Path 用于路径处理
 from typing import Any  # 导入 Any 类型用于泛型
@@ -651,6 +652,40 @@ class Settings(BaseModel):
         if env_key and model_name:
             return env_key, model_name, trimmed
         return None, None, trimmed
+
+    def validate_agent_model_spec(self, spec: str | None) -> tuple[str | None, str | None, str | None]:
+        """校验显式指定的 agent 模型引用，错误按原因细分。
+
+        与 resolve_agent_model_spec 不同：本方法面向工具层派发前的强校验，
+        对无法解析的显式引用抛出带纠正指引的异常，而非返回原值交由调用
+        方兜底。格式严格要求 ``env_N.model_M``（N/M 不设数值上限），裸模
+        型名与字符串 "null" 均按格式错误拒绝。
+
+        Args:
+            spec: 模型引用；None/空串/"inherit"（大小写与空白不敏感）表示继承。
+
+        Returns:
+            tuple: (env_key, model_name, ref)；继承时全为 None。
+
+        Raises:
+            ValueError: 格式不合法、env 未配置，或该 env 下模型未配置（含空名）。
+        """
+        trimmed = spec.strip() if spec is not None else ""
+        if not trimmed or trimmed.lower() == "inherit":
+            return None, None, None
+        if not re.fullmatch(r"env_[1-9][0-9]*\.model_[1-9][0-9]*", trimmed):
+            raise ValueError(
+                f"Invalid agent model format: {trimmed!r}. Use env_N.model_M (not a bare model name), "
+                'inherit, or JSON null; the string "null" is not JSON null.'
+            )
+        env_key, model_key = trimmed.split(".")
+        env = self.get_env(env_key)
+        if env is None:
+            raise ValueError(f"Agent model environment not configured: {env_key!r} (reference {trimmed!r}). Choose a configured environment.")
+        model_name = env.get_model(model_key)
+        if model_name is None or not model_name.strip():
+            raise ValueError(f"Agent model not configured: {model_key!r} in {env_key!r} (reference {trimmed!r}). Configure a non-empty model name or choose another reference.")
+        return env_key, model_name, trimmed
 
     def _resolve_ref_parts(self, ref: str | None) -> tuple[str | None, str | None]:
         """将模型引用拆为 (env_key, model_key)；None 用当前激活模型。"""

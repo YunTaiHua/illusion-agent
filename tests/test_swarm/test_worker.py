@@ -151,3 +151,64 @@ async def test_worker_worktree_retention_and_reentry_protects_followup(tmp_path,
     with pytest.raises(ValueError, match='changed'):
         await manager.write_to_task(record.id, 'Stale task must not touch retaken work')
     assert (info.path / 'result.txt').read_text() == 'from child'
+
+
+@pytest.mark.parametrize('target_kind', ['name', 'agent_id', 'task_id'])
+async def test_send_message_restores_completed_worker_via_exact_target(tmp_path, monkeypatch, local_model, target_kind):
+    from illusion.tools.agent_tool import AgentTool, AgentToolInput
+    from illusion.tools.base import ToolExecutionContext, ToolRegistry
+    from illusion.tools.send_message_tool import SendMessageTool, SendMessageToolInput
+    from illusion.tasks.manager import get_task_manager
+    endpoint, requests = local_model
+    save_settings(Settings(model='env_1.model_1', env_1={
+        'api_format': 'openai', 'base_url': endpoint, 'api_key': 'test-only',
+        'model_1': {'name': 'local-fake-model'},
+    }, max_turns=4))
+    checker = PermissionChecker(PermissionSettings(mode=PermissionMode.FULL_AUTO))
+    context = ToolExecutionContext(cwd=tmp_path, metadata={
+        'tool_registry': ToolRegistry(), 'permission_checker': checker, 'session_id': 'parent',
+    })
+    before = get_config_file_path().read_bytes()
+    created = await AgentTool().execute(AgentToolInput(description='worker', prompt='write', name='worker', model='env_1.model_1'), context)
+    assert not created.is_error, created.output
+    manager = get_task_manager()
+    record = manager.list_tasks()[0]
+    await asyncio.wait_for(asyncio.shield(manager._waiters[record.id]), 45)
+    assert record.status == 'completed', manager.read_task_output(record.id)
+    target = {'name': 'worker', 'agent_id': record.metadata['agent_id'], 'task_id': record.id}[target_kind]
+    other = ToolExecutionContext(cwd=tmp_path, metadata={'session_id': 'other'})
+    refused = await SendMessageTool().execute(SendMessageToolInput(to=target, message='must not cross sessions'), other)
+    assert refused.is_error
+    context.metadata['permission_checker'] = PermissionChecker(PermissionSettings(mode=PermissionMode.PLAN, denied_tools=['write_file']))
+    sent = await SendMessageTool().execute(SendMessageToolInput(to=target, message='What did you do?'), context)
+    assert not sent.is_error, sent.output
+    await asyncio.wait_for(asyncio.shield(manager._waiters[record.id]), 45)
+    assert record.status == 'completed', manager.read_task_output(record.id)
+    assert sum(message['role'] == 'user' for message in requests[-1]['messages']) >= 2
+    assert manager._agent_payloads[record.id]['permission_mode'] == 'plan'
+    assert manager._agent_payloads[record.id]['permissions']['settings']['denied_tools'] == ['write_file']
+    assert get_config_file_path().read_bytes() == before
+
+
+async def test_clean_worker_worktree_recreated_at_original_commit(tmp_path):
+    import subprocess
+    import sys
+    from illusion.swarm.worktree import WorktreeManager, worktree_holder
+    repo = tmp_path / 'clean-repo'
+    repo.mkdir()
+    for args in (['init'], ['-c', 'user.name=Tests', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'base']):
+        subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True)
+    manager = BackgroundTaskManager()
+    worktrees = WorktreeManager()
+    info = await worktrees.create_worktree(repo, 'clean-worker', owner_id='agent:clean')
+    import shlex
+    command = shlex.join([sys.executable, '-c', "import sys; print(sys.stdin.readline())"])
+    record = await manager.create_agent_task(prompt='one', description='worker', cwd=info.path, command=command, worktree=info.to_dict())
+    await asyncio.wait_for(asyncio.shield(manager._waiters[record.id]), 10)
+    assert not info.path.exists()
+    subprocess.run(['git', '-c', 'user.name=Tests', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'new HEAD'], cwd=repo, check=True, capture_output=True)
+    await manager.write_to_task(record.id, 'two')
+    await asyncio.wait_for(asyncio.shield(manager._waiters[record.id]), 10)
+    assert record.status == 'completed', manager.read_task_output(record.id)
+    assert not info.path.exists() and worktree_holder(info.path) is None
+    assert info.base_commit in manager._tasks[record.id].metadata['retained_worktree']

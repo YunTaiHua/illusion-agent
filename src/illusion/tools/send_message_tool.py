@@ -2,10 +2,16 @@
 发送消息工具
 ============
 
-本模块提供向运行中的代理发送消息的功能。
+本模块提供向当前父会话的子代理发送追问、以及恢复已完成代理历史的功能。
 
 主要组件：
-    - SendMessageTool: 向代理发送消息的工具
+    - SendMessageToolInput: 发送消息参数
+    - SendMessageTool: 按精确名称或稳定 ID 寻址并发送消息
+
+寻址约定：
+    - 仅在发起 agent 的父会话内匹配，禁止跨会话投递
+    - 名称出现歧义时返回候选 ID，要求改用精确 ID
+    - 进程内历史随父运行时关闭而释放，不跨程序重启
 
 使用示例：
     >>> from illusion.tools import SendMessageTool
@@ -14,103 +20,111 @@
 
 from __future__ import annotations
 
-import logging
-
 from pydantic import BaseModel, Field
 
 from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
 from illusion.utils.aioqueue import QueueShutDown
 
-logger = logging.getLogger(__name__)
-
 
 class SendMessageToolInput(BaseModel):
     """发送消息参数。
 
-    属性：
-        to: 目标代理名称或 ID
-        message: 消息内容
+    Attributes:
+        to: 目标代理的精确名称或稳定 ID（歧义名称会被拒绝并附候选 ID）
+        message: 追问内容
     """
 
-    to: str = Field(description="Agent name or ID to send the message to")
+    to: str = Field(description="Exact agent name or ID to send the message to")
     message: str = Field(description="Message content to send")
 
 
 class SendMessageTool(BaseTool[SendMessageToolInput]):
-    """向运行中的代理发送消息。
+    """向运行中或已完成的子代理发送消息。
 
-    用于与代理通信或发送继续指令。
+    运行中的 agent 追问进入待处理队列，在当前完整执行轮结束后串行处理；
+    已完成的 agent 恢复对话历史后在后台启动新一轮，结果经 task-notification
+    自动回传。failed/killed 的 agent 不允许静默复活，需重新用 Agent 派发。
     """
 
     name = "send_message"
-    description = """Send a message to another agent.
+    description = """Send a message to an agent in the current parent session.
 
-Use this tool to communicate with running agents. Messages from teammates are delivered automatically; you don't check an inbox. Refer to teammates by name, never by UUID.
+- Use the exact agent name or ID returned by Agent; duplicate names require an ID.
+- Running agents queue follow-ups for their next complete query round; messages are not silently discarded at completion.
+- Completed agents resume with their conversation history preserved. Follow-ups run in the background and results arrive automatically as task notifications.
+- In-process history is retained for this parent runtime, not across program restarts. Failed/stopped agents must be started again with Agent.
 
-Usage:
-- Send to agent by name: `SendMessage({ to: "researcher", message: "..." })`
-- Send to agent by ID: `SendMessage({ to: "agent_abc123", message: "..." })`
-
-When continuing a completed agent, the agent resumes with its full context preserved.
+Usage: SendMessage({ to: "researcher", message: "..." })
 """
     input_model = SendMessageToolInput
 
     async def execute(self, arguments: SendMessageToolInput, context: ToolExecutionContext) -> ToolResult:
-        """执行发送消息。
+        """投递追问。
+
+        匹配优先级：父引擎的进程内会话 → 同父会话的子进程/teammate 任务
+        （含已完成可恢复的）→ 活跃代理注册表。父会话不活跃或目标缺失时
+        报错，绝不跨会话投递；子进程续聊会刷新权限快照且不允许借旧派发
+        覆盖逃出父计划模式。
 
         Args:
             arguments: 工具输入参数。
             context: 工具执行上下文。
 
         Returns:
-            ToolResult: 工具执行结果。
+            ToolResult: 投递回执；目标缺失、被停止或投递失败时为错误结果。
         """
-        # 延迟导入以避免循环依赖
-        from illusion.swarm.agent_executor import (
-            TeammateMessage,
-            get_active_agent,
-            get_active_agent_by_name,
-        )
+        from illusion.swarm.agent_executor import TeammateMessage, list_active_agents
         from illusion.tasks.manager import get_task_manager
 
         target = arguments.to
-        message_text = arguments.message
-
-        # 首先尝试通过名称查找活跃的进程内代理
-        agent_ctx = get_active_agent_by_name(target)
-        if agent_ctx is None:
-            agent_ctx = get_active_agent(target)
-
-        if agent_ctx is not None:
-            msg = TeammateMessage(
-                text=message_text,
-                from_agent="coordinator",
-            )
-            try:
-                await agent_ctx.message_queue.put(msg)
-            except QueueShutDown:
-                pass  # agent 已关闭，丢弃消息
-            logger.debug("[SendMessage] Sent message to in-process agent %s", agent_ctx.agent_id)
-            return ToolResult(output=f"Sent message to agent '{target}'")
-
-        # 尝试通过任务管理器写入（子进程代理）
+        owner = str(context.metadata.get("session_id") or "")
+        engine = context.metadata.get("query_engine")
+        if engine is not None and engine.session_id and engine.session_id != owner:
+            return ToolResult(output="The owning session is not active; switch back before sending a message.", is_error=True)
+        sessions = engine.agent_sessions.matching(owner, target) if engine is not None else []
+        manager = get_task_manager()
+        tasks = [task for task in manager.list_tasks()
+                 if task.type in {"local_agent", "remote_agent", "in_process_teammate"}
+                 and task.metadata.get("owner_session_id", "") == owner
+                 and target in (task.id, task.metadata.get("agent_id"),
+                                task.metadata.get("agent_name"), task.description)]
+        active = [agent for agent in list_active_agents()
+                  if agent.parent_session_id == owner and target in (agent.agent_id, agent.agent_name)
+                  and not any(session.record.id == agent.agent_id for session in sessions)]
+        if (any(session.record.id == target for session in sessions)
+                or any(target in (task.id, task.metadata.get("agent_id")) for task in tasks)
+                or any(agent.agent_id == target for agent in active)):
+            sessions = [session for session in sessions if session.record.id == target]
+            tasks = [task for task in tasks if target in (task.id, task.metadata.get("agent_id"))]
+            active = [agent for agent in active if agent.agent_id == target]
+        ids = [session.record.id for session in sessions] + [task.id for task in tasks] + [agent.agent_id for agent in active]
+        if len(ids) > 1:
+            return ToolResult(output=f"Ambiguous agent name {target!r}. Use an exact ID: {', '.join(ids)}", is_error=True)
         try:
-            await get_task_manager().write_to_task(target, message_text)
-            return ToolResult(output=f"Sent message to task '{target}'")
-        except ValueError:
-            pass
+            if sessions and engine is not None:
+                session = sessions[0]
+                engine.agent_sessions.send(session, arguments.message)
+                return ToolResult(output=f"Queued message for agent '{target}' (task_id={session.record.id}). Results will be delivered automatically.")
+            if tasks:
+                task = tasks[0]
+                if task.status in {"failed", "killed"}:
+                    raise ValueError(f"Agent {task.id} cannot resume after {task.status}. Start a new agent.")
+                from illusion.permissions.checker import PermissionChecker
+                from illusion.permissions.modes import PermissionMode
 
-        # 尝试查找匹配的任务
-        task_manager = get_task_manager()
-        for task in task_manager.list_tasks(status="running"):
-            if task.description and target in task.description:
-                try:
-                    await task_manager.write_to_task(task.id, message_text)
-                    return ToolResult(output=f"Sent message to task '{task.id}' (matched '{target}')")
-                except ValueError as exc:
-                    return ToolResult(output=str(exc), is_error=True)
-
-        return ToolResult(
-            output=f"No active agent or task found matching '{target}'",
-            is_error=True,
-        )
+                checker = engine._permission_checker if engine is not None else context.metadata.get("permission_checker")
+                options = None
+                if isinstance(checker, PermissionChecker):
+                    requested = task.metadata.get("requested_permission_mode")
+                    if checker.effective_mode == PermissionMode.PLAN and requested not in (None, PermissionMode.PLAN.value):
+                        raise ValueError("An agent cannot leave the parent's plan permission mode")
+                    options = {"permissions": checker.agent_policy().model_dump(mode="json"),
+                               "permission_mode": requested or checker.effective_mode.value}
+                await manager.write_to_task(task.id, arguments.message, agent_options=options)
+                return ToolResult(output=f"Sent message to task '{task.id}'. Results will be delivered automatically.")
+            if active:
+                await active[0].message_queue.put(TeammateMessage(text=arguments.message, from_agent="coordinator"))
+                return ToolResult(output=f"Sent message to agent '{target}'")
+        except (ValueError, KeyError, OSError, RuntimeError, QueueShutDown) as exc:
+            return ToolResult(output=f"Unable to deliver message to {target!r}: {exc}", is_error=True)
+        return ToolResult(output=f"No agent or resumable task found matching {target!r} in the current parent session. Use an exact name or ID returned by Agent.", is_error=True)

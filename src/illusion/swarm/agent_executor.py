@@ -154,6 +154,9 @@ class AgentExecutionContext:
     task_id: str | None = None
     """任务管理器中的任务 ID。"""
 
+    parent_session_id: str = ""
+    """父会话身份，消息路由不得跨会话。"""
+
     # 进程内代理执行所需上下文（由 TeammateSpawnConfig 传入）
     query_context: Any | None = None
     parent_registry: Any | None = None
@@ -562,6 +565,7 @@ async def run_agent_in_process(
             model=config.model,
             cwd=Path(config.cwd),
             permission_mode=config.permission_mode or (agent_def.permission_mode if agent_def else None),
+            parent_session_id=config.parent_session_id,
         )
 
     # 初始化完成后才注册/绑定上下文；配置解析失败不能泄漏活跃代理或 ContextVar。
@@ -593,15 +597,17 @@ async def run_agent_in_process(
         if _override and str(_override).strip().lower() != "inherit":
             agent_def = agent_def.model_copy(update={"model": str(_override).strip()})
 
-    # 构建模型与客户端：agent 的模型值（config.model 优先于 agent_def.model）
-    # 统一经 settings.resolve_agent_model_spec 解析：
+    # 构建模型与客户端：agent 的模型值统一解析（空串等价继承）：
+    #   - config.model 非 None（工具层显式覆盖）：经 validate_agent_model_spec
+    #     强校验，错误按原因细分并直接失败
+    #   - 其余（继承或定义内值）：resolve_agent_model_spec 宽松解析
     #   - None / "inherit" → 继承父会话当前模型与客户端
     #   - env_N.model_M 引用 → 使用该 env 的模型名，跨 env 时按该 env
     #     端点/凭据独立构建 api_client（复用父 client 调另一 provider 的
     #     模型会 404 model_not_found）
     #   - 显式非法值 → 在派发前拒绝，不静默改用另一模型
     #   - 定义中的失效值 → 回退父模型并告警，保留已有定义继承语义
-    model = config.model or (agent_def.model if agent_def else None)
+    model = config.model if config.model is not None else (agent_def.model if agent_def else None)
     api_client = query_context.api_client
     capabilities = query_context.capabilities
     model_spec = str(model).strip() if model else ""
@@ -611,7 +617,10 @@ async def run_agent_in_process(
         from illusion.config.settings import load_settings
 
         settings = load_settings()
-        env_key, model_name, ref = settings.resolve_agent_model_spec(model_spec)
+        env_key, model_name, ref = (
+            settings.validate_agent_model_spec(model_spec) if config.model is not None
+            else settings.resolve_agent_model_spec(model_spec)
+        )
         if ref and env_key and model_name:
             model = model_name
             if env_key != settings._active_env_key:
@@ -643,7 +652,7 @@ async def run_agent_in_process(
                 capabilities = settings.get_model_capabilities(ref)
         else:
             if config.model is not None:
-                raise ValueError(f"Invalid agent model reference: {model_spec}. Use env_N.model_M, inherit, or JSON null.")
+                raise ValueError(f"Unable to resolve agent model: {model_spec!r}")
             logger.warning(
                 "[agent_executor] Agent model %r does not match any configured model; "
                 "falling back to parent model %s",
@@ -909,6 +918,9 @@ async def run_agent_in_process(
             if pending_helpers:
                 await asyncio.gather(*pending_helpers, return_exceptions=True)
 
+        # 压缩可能替换消息列表，结果提取必须使用实际完成的上下文。
+        if agent_query_context.final_messages is not None:
+            messages = agent_query_context.final_messages
         # 从消息中提取最终文本
         for msg in reversed(messages):
             if msg.role == "assistant" and msg.content:
@@ -932,8 +944,6 @@ async def run_agent_in_process(
                         final_text = text
                         break
 
-        if conversation is not None and agent_query_context.final_messages is not None:
-            conversation[:] = agent_query_context.final_messages
         ctx.status = "idle"
 
     except asyncio.CancelledError:
@@ -952,6 +962,8 @@ async def run_agent_in_process(
             duration_ms=int((time.time() - start_time) * 1000),
         )
     finally:
+        if conversation is not None and agent_query_context.final_messages is not None:
+            conversation[:] = agent_query_context.final_messages
         # ⚠️ 关键：reset ContextVar，恢复外层 context，防止嵌套 agent 调用污染
         _agent_context_var.reset(token)
         # 只有自己创建的 context 才注销，外部传入的由调用方负责注销
@@ -1053,8 +1065,11 @@ async def run_agent_subprocess(
 
     logger.debug("[agent_executor] Spawned subprocess agent %s as task %s", agent_id, record.id)
 
-    # 写入 agent_id 到 metadata，供 on_task_complete 回调使用
-    record.metadata["agent_id"] = agent_id
+    # 身份元数据：供 send_message 按父会话精确路由与恢复已完成任务；
+    # requested_permission_mode 供续聊校验父计划模式不可被绕过。
+    record.metadata.update(agent_id=agent_id, agent_name=config.name, owner_session_id=config.parent_session_id)
+    if config.permission_mode is not None:
+        record.metadata["requested_permission_mode"] = config.permission_mode
     manager._tasks[record.id] = record
 
     # 架构说明：子进程代理完成后，通过 BackgroundTaskManager.on_task_complete 回调

@@ -1,7 +1,24 @@
-"""Glob 工具：rg 枚举真实搜索范围，按命中文件修改时间排序。
+"""
+Glob 工具
+=========
 
-搜索路径解析与权限检查共用 SearchTarget，支持当前目录外的 root 与绝对
-模式。文件扫描交给 rg，Python 只读取结果的排序元数据，不遍历整棵目录树。
+本模块提供基于 ripgrep ``--files`` 的快速文件名匹配工具。
+
+设计要点：
+    - 搜索路径解析与权限检查共用 SearchTarget，支持当前目录外的 root
+      与绝对模式
+    - 文件扫描交给 rg，Python 只读取结果的排序元数据，不遍历整棵目录树
+    - 结果按修改时间倒序（新者优先）排列后再应用 limit
+    - 路径不存在、权限拒绝与无匹配返回不同结果，不互相降级
+
+主要组件：
+    - GlobToolInput: 文件枚举参数
+    - split_absolute_glob_pattern: 拆分绝对模式的 glob 前缀与通配部分
+    - GlobTool: 枚举匹配文件的工具实现
+
+使用示例：
+    >>> from illusion.tools import GlobTool
+    >>> tool = GlobTool()
 """
 from __future__ import annotations
 
@@ -22,7 +39,14 @@ from illusion.utils.ripgrep import run_rg_checked
 
 
 class GlobToolInput(ToolInput):
-    """文件枚举参数，root 省略或为 JSON null 时从模式推导搜索范围。"""
+    """文件枚举参数。
+
+    Attributes:
+        pattern: glob 模式，相对 cwd/root 或绝对路径（可指向当前目录外）
+        root: 可选搜索根目录；省略或 JSON null 时从模式推导，
+            字符串 "null" 是字面目录名而非空值
+        limit: 按修改时间排序后返回的最大文件数（1-5000，默认 200）
+    """
 
     pattern: str = Field(min_length=1, description="Glob pattern, relative to cwd/root or absolute (including outside cwd)")
     root: str | None = Field(default=None, description='Optional search root, including outside cwd. Omit or use JSON null to infer it; "null" is a literal directory name.')
@@ -30,12 +54,28 @@ class GlobToolInput(ToolInput):
 
 
 def split_absolute_glob_pattern(pattern: str) -> tuple[str, str]:
-    """拆分绝对模式，保留 Windows drive、UNC、POSIX 根及相对通配部分。"""
+    """拆分绝对模式，保留 Windows drive、UNC、POSIX 根及相对通配部分。
+
+    Args:
+        pattern: 用户输入的 glob 模式。
+
+    Returns:
+        tuple: (模式前缀, 相对通配部分)。
+    """
     return split_glob_pattern(pattern)
 
 
 def _sorted_matches(stdout: str, target: SearchTarget, limit: int) -> list[str]:
-    """按修改时间倒序及稳定路径次序排序，然后应用 limit。"""
+    """按修改时间倒序及稳定路径次序排序 rg 结果，然后应用 limit。
+
+    Args:
+        stdout: rg ``--files --null`` 的输出（NUL 分隔的路径列表）。
+        target: 已解析的搜索目标（提供 cwd 与展示规则）。
+        limit: 返回的最大条数。
+
+    Returns:
+        list[str]: 展示路径列表；rg 枚举后已被删除的文件会被跳过。
+    """
     matches = []
     for name in stdout.split("\0"):
         if not name:
@@ -52,7 +92,14 @@ def _sorted_matches(stdout: str, target: SearchTarget, limit: int) -> list[str]:
 
 
 class GlobTool(BaseTool[GlobToolInput]):
-    """在明确的搜索范围内枚举文件，不把路径错误降级成无匹配。"""
+    """在明确的搜索范围内枚举文件，不把路径错误降级成无匹配。
+
+    使用说明：
+        - 基于 ripgrep 的快速文件名匹配，适合按名称/模式找文件
+        - 支持相对模式（如 ``**/*.js``）与当前平台风格的绝对模式
+        - root 可指向当前工作目录之外（受权限检查约束）
+        - 结果按修改时间倒序排列后再应用 limit；内容搜索请用 Grep
+    """
 
     name = "glob"
     description = """- Fast file pattern matching using ripgrep
@@ -64,15 +111,39 @@ class GlobTool(BaseTool[GlobToolInput]):
     input_model = GlobToolInput
 
     def permission_path(self, arguments: GlobToolInput, cwd: Path) -> Path:
-        """返回与枚举执行一致的真实搜索根，供执行前鉴权。"""
+        """返回与枚举执行一致的真实搜索根，供执行前鉴权。
+
+        Args:
+            arguments: 工具输入参数。
+            cwd: 当前工作目录。
+
+        Returns:
+            Path: 解析后的搜索根目录。
+        """
         return resolve_glob_target(cwd, arguments.pattern, arguments.root).path
 
     def is_read_only(self, arguments: GlobToolInput) -> bool:
-        """文件枚举不修改文件系统。"""
+        """文件枚举不修改文件系统。
+
+        Args:
+            arguments: 工具输入参数。
+
+        Returns:
+            bool: 始终返回 True。
+        """
         return True
 
     async def execute(self, arguments: GlobToolInput, context: ToolExecutionContext) -> ToolResult:
-        """枚举匹配文件并排序，保留不存在、权限拒绝与无匹配的不同结果。"""
+        """枚举匹配文件并按修改时间排序。
+
+        Args:
+            arguments: 工具输入参数。
+            context: 工具执行上下文。
+
+        Returns:
+            ToolResult: 匹配文件路径列表（每行一个）；无匹配返回
+                "(no matches)"，路径错误/权限拒绝返回错误结果。
+        """
         try:
             target = resolve_glob_target(context.cwd, arguments.pattern, arguments.root)
             excluded = search_exclusions(self.name, target, context)

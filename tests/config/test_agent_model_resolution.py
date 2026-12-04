@@ -1,6 +1,8 @@
 """agent 模型引用解析测试（Settings.resolve_agent_model_spec / agent_models）"""
 from __future__ import annotations
 
+import pytest
+
 from illusion.config.settings import Settings
 
 
@@ -51,6 +53,35 @@ class TestResolveAgentModelSpec:
         env_key, model_name, ref = s.resolve_agent_model_spec("ghost-model")
         assert env_key is None and model_name is None
         assert ref == "ghost-model"
+
+
+class TestValidateAgentModelSpec:
+    @pytest.mark.parametrize("spec", [None, "", "  ", "inherit", " INHERIT "])
+    def test_inherit(self, spec):
+        assert make_settings().validate_agent_model_spec(spec) == (None, None, None)
+
+    @pytest.mark.parametrize("spec", ["gpt-4o", "env_6", "null", "env_1.foo", "env_0.model_1"])
+    def test_format_error(self, spec):
+        with pytest.raises(ValueError, match="Invalid agent model format") as error:
+            make_settings().validate_agent_model_spec(spec)
+        assert spec in str(error.value)
+
+    def test_missing_environment(self):
+        with pytest.raises(ValueError, match="environment not configured.*env_99"):
+            make_settings().validate_agent_model_spec("env_99.model_1")
+
+    @pytest.mark.parametrize("model", [None, {"name": ""}, {"name": "   "}])
+    def test_missing_or_empty_model(self, model):
+        settings = make_settings()
+        settings.model_extra["env_2"]["model_3"] = model
+        with pytest.raises(ValueError, match="model not configured.*model_3.*env_2"):
+            settings.validate_agent_model_spec("env_2.model_3")
+
+    def test_valid_reference_has_no_arbitrary_environment_cap(self):
+        settings = make_settings()
+        settings.model_extra["env_23"] = {"api_format": "openai", "model_41": {"name": "large-index"}}
+        assert settings.validate_agent_model_spec(" env_23.model_41 ") == ("env_23", "large-index", "env_23.model_41")
+        assert settings.validate_agent_model_spec("env_1.model_1") == ("env_1", "claude-sonnet", "env_1.model_1")
 
 
 class TestAgentModelsField:

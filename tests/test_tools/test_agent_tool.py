@@ -185,7 +185,6 @@ async def test_agent_tool_inherits_parent_tool_metadata(tmp_path: Path, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual", [True, False])
 async def test_agent_cancellation_reason_and_notification(tmp_path, monkeypatch, manual):
-    from illusion.engine.query import BackgroundAgentTracker
     from illusion.tasks.manager import get_task_manager
     from illusion.swarm.agent_executor import parse_task_notification
 
@@ -198,7 +197,7 @@ async def test_agent_cancellation_reason_and_notification(tmp_path, monkeypatch,
 
     monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
     context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
-    tracker = BackgroundAgentTracker()
+    tracker = context.metadata["query_engine"]._bg_agent_tracker
     context.metadata["bg_agent_tracker"] = tracker
     context.metadata["tool_use_id"] = "source-call"
     await AgentTool().execute(AgentToolInput(description="review", prompt="review", run_in_background=True), context)
@@ -299,4 +298,28 @@ async def test_agent_plan_mode_cannot_be_relaxed_by_child(tmp_path, monkeypatch)
     context.metadata["query_engine"]._permission_checker = PermissionChecker(PermissionSettings(mode=PermissionMode.PLAN))
     result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", mode="yolo"), context)
     assert result.is_error and "plan" in result.output
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("model,expected", [
+    ("env_99.model_1", "environment not configured"),
+    ("env_1.model_99", "model not configured"),
+    ("env_6", "Invalid agent model format"),
+    ("gpt-4o", "Invalid agent model format"),
+    ("null", "Invalid agent model format"),
+])
+async def test_model_diagnostics_distinguish_errors_before_dispatch(tmp_path, monkeypatch, model, expected):
+    from unittest.mock import AsyncMock
+    from illusion.config.settings import Settings
+    settings = Settings(env_1={"api_format": "openai", "model_1": {"name": "demo"}})
+    monkeypatch.setattr("illusion.config.settings.load_settings", lambda: settings)
+    create = AsyncMock()
+    run = AsyncMock()
+    monkeypatch.setattr("illusion.swarm.worktree.WorktreeManager.create_worktree", create)
+    monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
+    context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
+    result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", model=model, isolation="worktree"), context)
+    assert result.is_error and expected in result.output
+    assert model in result.output
+    create.assert_not_awaited()
     run.assert_not_awaited()

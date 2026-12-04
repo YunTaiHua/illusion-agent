@@ -107,52 +107,40 @@ async def test_skill_and_config_flow_across_registry(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(reason="Flaky timing-dependent test", strict=False)
-async def test_agent_send_message_flow_restarts_completed_agent(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
-    registry = create_default_tool_registry()
-    cache = FileStateCache()
-    context = ToolExecutionContext(cwd=tmp_path, metadata={"tool_registry": registry, "file_state_cache": cache})
+async def test_agent_send_message_flow_restarts_completed_agent(tmp_path: Path):
+    from illusion.api.client import ApiMessageCompleteEvent
+    from illusion.api.usage import UsageSnapshot
+    from illusion.config.settings import PermissionSettings
+    from illusion.engine.messages import ConversationMessage, TextBlock
+    from illusion.engine.query_engine import QueryEngine
+    from illusion.permissions import PermissionChecker
 
+    class EchoModel:
+        async def stream_message(self, request):
+            text = " | ".join(message.text for message in request.messages if message.role == "user")
+            yield ApiMessageCompleteEvent(message=ConversationMessage(role="assistant", content=[TextBlock(text=text)]), usage=UsageSnapshot())
+
+    registry = create_default_tool_registry()
+    engine = QueryEngine(api_client=EchoModel(), tool_registry=registry, cwd=tmp_path,
+                         permission_checker=PermissionChecker(PermissionSettings()), model="demo", system_prompt="test")
+    context = ToolExecutionContext(cwd=tmp_path, metadata={"tool_registry": registry, "query_engine": engine})
     agent = registry.get("agent")
     send_message = registry.get("send_message")
     task_output = registry.get("task_output")
-
-    create_result = await agent.execute(
-        agent.input_model(
-            description="echo agent",
-            prompt="ready",
-            command="python -u -c \"import sys; print('AGENT_ECHO:' + sys.stdin.readline().strip())\"",
-        ),
-        context,
-    )
-    task_id = create_result.output.split()[-1]
-
-    for _ in range(80):
-        output = await task_output.execute(task_output.input_model(task_id=task_id), context)
-        if "AGENT_ECHO:ready" in output.output:
-            break
-        await asyncio.sleep(0.1)
-    else:
-        raise AssertionError("initial agent output did not become available in time")
-
-    send_result = await send_message.execute(
-        send_message.input_model(task_id=task_id, message="agent ping"),
-        context,
-    )
-    assert send_result.is_error is False
-
-    await asyncio.sleep(0.2)
-    for _ in range(80):
-        output = await task_output.execute(task_output.input_model(task_id=task_id), context)
-        if "AGENT_ECHO:agent ping" in output.output:
-            break
-        await asyncio.sleep(0.1)
-    else:
-        raise AssertionError("agent follow-up output did not become available in time")
-
-    assert "AGENT_ECHO:ready" in output.output
-    assert "AGENT_ECHO:agent ping" in output.output
+    created = await agent.execute(agent.input_model(description="echo", prompt="ready", name="echo"), context)
+    assert not created.is_error
+    task_id = created.metadata["agent_id"]
+    followup = await send_message.execute(send_message.input_model(to="echo", message="agent ping"), context)
+    assert not followup.is_error
+    session = engine.agent_sessions.matching("", task_id)[0]
+    while session.execution is not None:
+        await session.execution
+        if session.settlement is not None:
+            await session.settlement
+    output = await task_output.execute(task_output.input_model(task_id=task_id), context)
+    assert "ready | agent ping" in output.output
+    assert len(engine._bg_agent_tracker.drain_now()) == 1
+    await engine.aclose()
 
 
 @pytest.mark.asyncio

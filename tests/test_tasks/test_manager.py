@@ -419,3 +419,49 @@ async def test_restart_notifies_tracker_reregistration(tmp_path, monkeypatch):
     assert restarted == [record.id]
     assert record.completion_notified is True
     assert record.completion_handled_by_callback is False
+
+
+async def test_native_followup_waiting_for_previous_round_cannot_restart_stopped_task(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    manager = BackgroundTaskManager()
+    record = manager.register_in_process_agent_task(description="native", cwd=tmp_path)
+    record.type = "local_agent"
+    record.prompt = "first"
+    record.command = "placeholder"
+    completed = asyncio.get_running_loop().create_future()
+    manager._waiters[record.id] = completed
+    manager._agent_payloads[record.id] = {}
+    class Process:
+        stdin = object()
+        returncode = None
+    manager._processes[record.id] = Process()
+    restart = AsyncMock()
+    monkeypatch.setattr(manager, "_start_process", restart)
+    pending = asyncio.create_task(manager._ensure_writable_process(record))
+    await asyncio.sleep(0)
+    record.status = "killed"
+    record.termination_reason = "user_stop"
+    completed.set_result(None)
+    with pytest.raises(ValueError, match="cannot resume after killed"):
+        await pending
+    restart.assert_not_awaited()
+
+
+async def test_previous_execution_done_callback_cannot_finish_new_generation(tmp_path):
+    manager = BackgroundTaskManager()
+    record = manager.register_in_process_agent_task(description="serial agent", cwd=tmp_path)
+    gate = asyncio.Event()
+    first = asyncio.create_task(asyncio.sleep(0))
+    manager.bind_agent_task(record.id, first, lambda task: None)
+    await first
+    # 前一代 done 回调已发出兜底 settle，但本协程先绑定新执行代次。
+    record.completion_notified = False
+    record.status = "running"
+    second = asyncio.create_task(gate.wait())
+    calls = []
+    manager.bind_agent_task(record.id, second, lambda task: calls.append(task.status))
+    await asyncio.sleep(0)
+    assert record.status == "running"
+    assert not calls
+    await manager.stop_task(record.id)
+    assert calls == ["killed"]

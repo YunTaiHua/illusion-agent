@@ -73,6 +73,11 @@ class SubprocessBackend:
                 error=str(exc),
             )
 
+        # 身份元数据：供 send_message 按父会话精确路由与恢复已完成任务；
+        # 计划模式为派发硬约束，续聊时不允许被显式覆盖逃逸。
+        record.metadata.update(agent_id=agent_id, agent_name=config.name, owner_session_id=config.parent_session_id)
+        if config.plan_mode_required:
+            record.metadata["requested_permission_mode"] = "plan"
         self._agent_tasks[agent_id] = record.id
         logger.debug("[SubprocessBackend] Spawned agent %s as task %s", agent_id, record.id)
         return SpawnResult(

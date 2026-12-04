@@ -30,6 +30,22 @@ class TestValidateUrl:
     def test_about_blank_allowed(self) -> None:
         assert validate_url("about:blank") == "about:blank"
 
+    @pytest.mark.parametrize("url", ["example.com", "/relative/path", "//example.com", "127.0.0.1:8000"])
+    def test_missing_scheme_has_actionable_error(self, url) -> None:
+        with pytest.raises(BrowserCommandError, match="missing a scheme.*http://.*https://"):
+            validate_url(url)
+
+    @pytest.mark.parametrize("url", ["", "  "])
+    def test_empty_url_has_separate_error(self, url) -> None:
+        with pytest.raises(BrowserCommandError, match="URL is empty"):
+            validate_url(url)
+
+    def test_url_normalization_and_rejection_unchanged(self) -> None:
+        assert validate_url("  HTTPS://example.com/path  ") == "HTTPS://example.com/path"
+        for url in ("file:///a", "javascript:alert(1)", "data:text/html,test", "http:example.com"):
+            with pytest.raises(BrowserCommandError, match="scheme not allowed"):
+                validate_url(url)
+
     def test_dangerous_schemes_rejected(self) -> None:
         for url in ("file:///etc/passwd", "javascript:alert(1)", "data:text/html,x",
                     "about:config", "ftp://x"):

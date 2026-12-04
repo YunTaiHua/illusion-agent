@@ -384,14 +384,28 @@ class BackgroundTaskManager:
         on_complete: Callable[[TaskRecord], None],
         *, finalize: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
-        """绑定执行体；首次调度前被取消时仍先收尾资源，再落定终态。"""
+        """绑定执行体并递增执行代次；首次调度前被取消仍先收尾资源。
+
+        同代次的 settle/done 回调在新代次绑定后失效（generation 校验），
+        防止旧回调把新一轮误判为失败终态。
+
+        Args:
+            task_id: 进程内 agent 任务 ID。
+            execution: 本轮执行协程任务。
+            on_complete: 终态落定后的完成回调（通知注入等）。
+            finalize: 资源收尾协程（工作树等）；返回说明拼入任务结果。
+        """
         self._require_task(task_id).async_task = execution
         self._completion_callbacks[task_id] = on_complete
+        # 执行代次计数：每绑定一次新执行体递增，旧代次的兜底回调据此失效。
+        generation = self._generations.get(task_id, 0) + 1
+        self._generations[task_id] = generation
 
         async def settle(future: asyncio.Task[None]) -> None:
             """补充执行体未能自行完成的资源清理和单次完成通知。"""
             task = self._tasks.get(task_id)
-            if task is None or task.completion_notified:
+            # 代次已推进：本轮终态由新一轮自行落定，本回调直接退出。
+            if task is None or task.completion_notified or self._generations.get(task_id) != generation:
                 return
             note = None
             try:
@@ -399,6 +413,8 @@ class BackgroundTaskManager:
             except Exception as exc:
                 logger.exception("Agent %s resource finalizer failed", task_id)
                 note = f"Unable to finalize agent resources; preserving work: {exc}"
+            if self._generations.get(task_id) != generation:
+                return
             error = None if future.cancelled() else future.exception()
             self.finish_task(
                 task_id, status="failed", reason="cancelled" if future.cancelled() else "error",
@@ -409,7 +425,7 @@ class BackgroundTaskManager:
         def done(future: asyncio.Task[None]) -> None:
             """保持收尾任务强引用，供 stop_task 等待完成。"""
             task = self._tasks.get(task_id)
-            if task is None or task.completion_notified:
+            if task is None or task.completion_notified or self._generations.get(task_id) != generation:
                 return
             if finalize is not None:
                 self._waiters[task_id] = asyncio.create_task(settle(future))
@@ -543,13 +559,24 @@ class BackgroundTaskManager:
         self._waiters.pop(task_id, None)
         return self.finish_task(task_id, status="killed", reason=reason)
 
-    async def write_to_task(self, task_id: str, data: str) -> None:
-        """向任务 stdin 写入一行，需要时自动恢复本地 agent。"""
+    async def write_to_task(
+        self, task_id: str, data: str, *, agent_options: dict[str, Any] | None = None,
+    ) -> None:
+        """向任务 stdin 写入一行，需要时自动恢复本地 agent。
+
+        Args:
+            task_id: 目标任务 ID。
+            data: 写入内容；原生 agent 任务作为本轮提示词。
+            agent_options: 可信父会话续聊时刷新的启动参数（权限快照/
+                派生模式）；仅对带 agent_payload 的任务生效。
+        """
         task = self._require_task(task_id)
         async with self._input_locks[task_id]:
+            payload = self._agent_payloads.get(task_id)
+            if payload is not None and agent_options is not None:
+                payload.update(agent_options)
             process = await self._ensure_writable_process(task)
             assert process.stdin is not None
-            payload = self._agent_payloads.get(task_id)
             line = json.dumps({**payload, "prompt": data}, ensure_ascii=False) if payload is not None else data.rstrip("\n")
             process.stdin.write((line + "\n").encode("utf-8"))
             try:
@@ -611,8 +638,10 @@ class BackgroundTaskManager:
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             note = f"Worktree preserved at {task.cwd}: unable to verify cleanup ({exc})"
         task.metadata.pop("worktree", None)
+        # 无论回收还是保留都登记所有权记录：续聊据此重新占用或按原
+        # 基准 commit 重建（干净目录被回收后记录也已删除，需重建路径）。
+        task.metadata["retained_worktree"] = raw
         if note:
-            task.metadata["retained_worktree"] = raw
             task.result = "\n\n".join(part for part in (task.result, note) if part)
             try:
                 await asyncio.to_thread(self._append_output, task.output_file, f"\n\n{note}\n".encode())
@@ -787,7 +816,14 @@ class BackgroundTaskManager:
         return await self._restart_agent_task(task)
 
     async def _restart_agent_task(self, task: TaskRecord) -> asyncio.subprocess.Process:
-        """重启 agent 任务。"""
+        """重启 agent 任务（续聊）。
+
+        拒绝 failed/killed 的静默复活；等待上一轮落盘、恢复隔离目录与
+        启动新进程前后均复核停止状态，被停止的任务不会催生新进程。
+
+        Raises:
+            ValueError: 任务被停止、无可执行命令或新进程启动失败。
+        """
         if task.command is None:
             raise ValueError(f"Task {task.id} does not have a restart command")
 
@@ -795,15 +831,8 @@ class BackgroundTaskManager:
         if waiter is not None and not waiter.done():
             await waiter
 
-        retained = task.metadata.get("retained_worktree")
-        if retained is not None:
-            from illusion.swarm.worktree import WorktreeInfo, WorktreeManager
-            info = WorktreeInfo.from_dict(json.loads(retained))
-            # 保留后已释放 lease；续聊必须重查身份，不能越过新的占用者。
-            await WorktreeManager(info.path.parent).restore_worktree(info)
-            task.metadata["worktree"] = retained
-            task.metadata.pop("retained_worktree")
-            self._worktree_finalizers.pop(task.id, None)
+        if task.status in {"failed", "killed"}:
+            raise ValueError(f"Agent {task.id} cannot resume after {task.status}. Start a new agent.")
         restart_count = int(task.metadata.get("restart_count", "0")) + 1
         task.metadata["restart_count"] = str(restart_count)
         task.status = "running"
@@ -814,8 +843,33 @@ class BackgroundTaskManager:
         task.termination_detail = None
         task.completion_notified = False
         task.completion_handled_by_callback = False
+        task.result = None
         try:
+            retained = task.metadata.get("retained_worktree")
+            if retained is not None:
+                from illusion.swarm.worktree import WorktreeInfo, WorktreeManager
+                info = WorktreeInfo.from_dict(json.loads(retained))
+                # 恢复期间也保持 running，停止操作不会把待启动的追问当作已完成。
+                manager = WorktreeManager(info.path.parent)
+                if info.path.exists() or (info.path.parent / f"{info.path.name}.json").exists():
+                    await manager.restore_worktree(info)
+                else:
+                    info = await manager.create_worktree(
+                        info.original_path, info.slug, branch=info.branch, agent_id=info.agent_id,
+                        owner_id=info.owner_id, base_commit=info.base_commit,
+                    )
+                task.metadata["worktree"] = json.dumps(info.to_dict())
+                task.metadata.pop("retained_worktree")
+                self._worktree_finalizers.pop(task.id, None)
+            if self._require_task(task.id).status == "killed":
+                raise ValueError(f"Agent {task.id} was stopped before its follow-up could start")
             process = await self._start_process(task.id)
+            if self._require_task(task.id).status == "killed":
+                await terminate_process_tree(process)
+                waiter = self._waiters.get(task.id)
+                if waiter is not None:
+                    await asyncio.shield(waiter)
+                raise ValueError(f"Agent {task.id} was stopped while starting its follow-up")
         except BaseException:
             await self._finish_worktree(task.id)
             self.finish_task(task.id, status="failed", reason="error", detail="Agent restart failed")

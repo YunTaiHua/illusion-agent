@@ -276,7 +276,7 @@ class WorktreeManager:
 
     async def create_worktree(
         self, repo_path: Path, slug: str, branch: str | None = None,
-        agent_id: str | None = None, *, owner_id: str = "",
+        agent_id: str | None = None, *, owner_id: str = "", base_commit: str | None = None,
     ) -> WorktreeInfo:
         """在仓库中新建工作树并写入所有权记录。
 
@@ -286,6 +286,7 @@ class WorktreeManager:
             branch: 自定义分支名；None 表示 ``worktree-<slug>``。
             agent_id: 子代理标识（如由子代理创建）。
             owner_id: 所有权所有者；缺省继承 agent_id。
+            base_commit: 指定创建基准，续聊时沿用原 commit；None 使用当前 HEAD。
 
         Returns:
             WorktreeInfo: 新建工作树的元数据。
@@ -297,7 +298,7 @@ class WorktreeManager:
         validate_worktree_slug(slug)
         original = repo_path.resolve()
         root = Path(await git_output(original, "rev-parse", "--show-toplevel")).resolve()
-        base_commit = await git_output(original, "rev-parse", "HEAD")
+        base_commit = await git_output(original, "rev-parse", "--verify", "--end-of-options", f"{base_commit or 'HEAD'}^{{commit}}")
         self.base_dir = (self.base_dir or root / ".illusion" / "worktrees").resolve()
         await asyncio.to_thread(self.base_dir.mkdir, parents=True, exist_ok=True)
         path = self.base_dir / _flatten_slug(slug)

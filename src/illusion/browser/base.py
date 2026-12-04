@@ -10,6 +10,7 @@ BrowserControlPort / BrowserCommand 契约：桌面版（Electron <webview> 桥�
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -38,12 +39,22 @@ ALLOWED_URL_SCHEMES = ("http", "https")
 def validate_url(url: str) -> str:
     """校验导航 URL，返回规范化后的值。
 
-    只允许 http:/https: 与精确的 about:blank；file:、data:、javascript:
-    及其他 about:* 一律拒绝。
+    只允许 http:/https: 与精确的 about:blank。空输入、缺少协议
+    （裸域名/相对路径）与其他协议（file:/data:/javascript: 等）分别给出
+    可区分的错误提示；不自动补全协议，不放宽白名单。
+
+    Raises:
+        BrowserCommandError: URL 为空、缺少协议或协议不被允许。
     """
     trimmed = (url or "").strip()
     if trimmed == "about:blank":
         return trimmed
+    if not trimmed:
+        raise BrowserCommandError("URL is empty. Provide an explicit http:// or https:// URL, or about:blank.")
+    if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", trimmed):
+        raise BrowserCommandError(
+            f"URL is missing a scheme: {trimmed!r}. Add an explicit http:// or https:// prefix."
+        )
     lowered = trimmed.lower()
     for scheme in ALLOWED_URL_SCHEMES:
         if lowered.startswith(f"{scheme}://"):

@@ -111,6 +111,7 @@ class InProcessBackend:
             model=config.model,
             cwd=__import__("pathlib").Path(config.cwd),
             abort_controller=abort_controller,
+            parent_session_id=config.parent_session_id,
         )
         _register_agent(ctx)
 
@@ -167,6 +168,7 @@ class InProcessBackend:
                 model=config.model,
                 cwd=__import__("pathlib").Path(config.cwd),
                 abort_controller=abort_controller,
+                parent_session_id=config.parent_session_id,  # 消息路由限定父会话
             )
             _register_agent(ctx)
         set_agent_context(ctx)

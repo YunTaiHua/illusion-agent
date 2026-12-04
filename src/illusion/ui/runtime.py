@@ -957,6 +957,8 @@ async def close_runtime(bundle: RuntimeBundle) -> None:
     Args:
         bundle: 运行时数据 bundle
     """
+    # 先停止子代理并等待其资源收尾，再关闭它们可能仍在使用的工具服务。
+    await bundle.engine.aclose()
     # 关闭内置浏览器（browser-use 插件启用时持有；幂等）。
     # TUI 斜杠命令热切换的 manager 存于引擎元数据（bundle 字段为空），一并兜底
     metadata_manager = getattr(

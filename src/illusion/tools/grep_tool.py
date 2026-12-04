@@ -1,7 +1,24 @@
 """
-Grep 工具 - 使用 ripgrep 搜索文件内容。
+Grep 工具
+=========
 
-核心原则：让 rg 去碰文件系统，Python 只处理结果。
+本模块提供基于 ripgrep 的文件内容正则搜索工具。
+
+设计要点：
+    - 让 rg 去碰文件系统，Python 只处理结果
+    - 强制 ``--with-filename`` 与 ``--color never``：单文件搜索与用户
+      rg 配置都不改变输出协议
+    - 排除常见 VCS 目录；行长限制 500 列，防止超长行撑爆上下文
+    - 分页（offset/head_limit）在 rg 全量输出后于 Python 侧应用
+    - 搜索路径解析与权限检查共用 SearchTarget，支持当前目录外的 path
+
+主要组件：
+    - GrepToolInput: 搜索参数（模式、范围、过滤、输出模式与分页）
+    - GrepTool: 内容搜索工具实现
+
+使用示例：
+    >>> from illusion.tools import GrepTool
+    >>> tool = GrepTool()
 """
 
 import asyncio
@@ -78,7 +95,15 @@ Usage:
     input_model = GrepToolInput
 
     def permission_path(self, arguments: GrepToolInput, cwd: Path) -> Path:
-        """返回与真实执行一致的搜索范围，供权限检查使用。"""
+        """返回与真实执行一致的搜索范围，供权限检查使用。
+
+        Args:
+            arguments: 工具输入参数。
+            cwd: 当前工作目录。
+
+        Returns:
+            Path: 解析后的搜索路径。
+        """
         return resolve_grep_target(cwd, arguments.path).path
 
     def is_read_only(self, arguments: GrepToolInput) -> bool:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
@@ -101,6 +101,17 @@ class _WorktreeOwnership:
         return await asyncio.shield(self._cleanup)
 
 
+def _parent_cancel_requested() -> bool:
+    """当前任务是否已收到取消请求（Python 3.10 无 cancelling() 时退化为 False）。
+
+    用于区分"父轮次被取消"与"子 agent 被外部停止"：前者必须继续传播，
+    后者应转为 error 工具结果让父轮次继续运行。
+    """
+    current = asyncio.current_task()
+    cancelling = getattr(current, "cancelling", None)
+    return bool(cancelling and cancelling())
+
+
 class AgentTool(BaseTool[AgentToolInput]):
     """启动子代理处理复杂、多步骤任务。
 
@@ -159,7 +170,7 @@ class AgentTool(BaseTool[AgentToolInput]):
             "- When the agent is done, it will return a single message back to you. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result.",
             "- You can optionally run agents in the background using the run_in_background parameter. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.",
             "- **Foreground vs background**: Use foreground (default) when you need the agent's results before you can proceed. Use background when you have genuinely independent work to do in parallel.",
-            "- To continue a previously spawned agent, use SendMessage with the agent's ID or name as the `to` field.",
+            "- Use SendMessage with the agent ID or exact name to queue a follow-up or resume a completed agent. Follow-ups run in the background with the agent's conversation history preserved for this parent runtime; results arrive as task notifications. Duplicate names require an ID.",
             "- The agent's outputs should generally be trusted",
             "- Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent",
             "- If the user specifies that they want you to run agents \"in parallel\", you MUST send a single message with multiple Agent tool use content blocks.",
@@ -201,7 +212,10 @@ class AgentTool(BaseTool[AgentToolInput]):
     async def _dispatch(
         self, arguments: AgentToolInput, context: ToolExecutionContext, ownership: _WorktreeOwnership,
     ) -> ToolResult:
-        """校验参数后构造代理，并按前台、后台或子进程路径交接资源。
+        """校验参数后构建派发配置并选择执行路径。
+
+        有父引擎时登记到会话管理器：前台同步等待本轮结果，后台立即返回
+        并经 task-notification 自动通知；无父引擎时回退子进程执行。
 
         Args:
             arguments: 工具输入参数。
@@ -209,7 +223,7 @@ class AgentTool(BaseTool[AgentToolInput]):
             ownership: 本次创建的隔离资源和收尾责任。
 
         Returns:
-            ToolResult: 工具执行结果。
+            ToolResult: 执行结果或启动回执（附 agent_id 元数据）。
         """
         # 延迟导入以避免循环依赖
         from illusion.coordinator.agent_definitions import (
@@ -220,8 +234,6 @@ class AgentTool(BaseTool[AgentToolInput]):
         )
         from illusion.swarm.agent_executor import (
             AgentSpawnConfig,
-            format_task_notification,
-            run_agent_in_process,
             run_agent_subprocess,
         )
 
@@ -233,9 +245,10 @@ class AgentTool(BaseTool[AgentToolInput]):
         if arguments.model is not None:
             from illusion.config.settings import load_settings
             settings = await asyncio.to_thread(load_settings)
-            _, model_name, ref = settings.resolve_agent_model_spec(arguments.model)
-            if ref is not None and model_name is None:
-                return ToolResult(output='Invalid agent model: use a configured env_N.model_M reference, inherit, or JSON null; strings are literal values.', is_error=True)
+            try:
+                settings.validate_agent_model_spec(arguments.model)
+            except ValueError as exc:
+                return ToolResult(output=str(exc), is_error=True)
         cwd = str(cwd_path)
 
         # 解析代理定义
@@ -275,7 +288,6 @@ class AgentTool(BaseTool[AgentToolInput]):
                 return ToolResult(output=f"Invalid agent definition permission mode: {agent_def.permission_mode}", is_error=True)
         if parent_mode == PermissionMode.PLAN and requested_mode not in (None, PermissionMode.PLAN):
             return ToolResult(output="An agent cannot leave the parent's plan permission mode.", is_error=True)
-        effective_mode = requested_mode or parent_mode
         worktree_manager = None
         worktree_info = None
         isolation = arguments.isolation if arguments.isolation is not None else agent_def.isolation
@@ -313,203 +325,62 @@ class AgentTool(BaseTool[AgentToolInput]):
             cwd=cwd,
             agent_definition=agent_def,
             model=arguments.model,
-            permission_mode=effective_mode.value if effective_mode is not None else None,
+            permission_mode=requested_mode.value if requested_mode is not None else None,
+            parent_session_id=str(context.metadata.get("session_id") or ""),
             worktree=worktree_info.to_dict() if worktree_info is not None else None,
             permissions=parent_checker.agent_policy() if isinstance(parent_checker, PermissionChecker) else None,
         )
 
-        # 获取查询引擎（用于进程内执行）
         query_engine = context.metadata.get("query_engine")
+        if query_engine is None:
+            # 无父引擎（如命令行直连）：回退子进程，不具备进程内续聊能力。
+            result = await run_agent_subprocess(config)
+            if not result.success:
+                return ToolResult(output=result.error or "Failed to spawn agent", is_error=True)
+            ownership.transferred = True
+            return ToolResult(output=f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).")
 
-        if query_engine is not None:
-            # 使用引擎的单一上下文工厂，完整继承权限/问答/print 语义与活元数据；
-            # 只替换读缓存，子代理不能继承父对话的“已读”记录。
-            from illusion.utils.file_state_cache import FileStateCache
-            query_context = replace(query_engine._build_query_context(), file_state_cache=FileStateCache())
-        else:
-            query_context = None
-
-        async def _finish_worktree() -> str:
-            """收尾子代理工作树。
-
-            干净且没有新增提交时直接回收；否则保留目录与分支，返回一段
-            可读说明（路径、分支、保留原因），由调用方拼进工具结果，避免
-            产出随执行结束被静默丢弃。
-            """
-            return await ownership.finish()
-
+        # 进程内路径：会话由父引擎持有，执行结束后仍可按名称/ID 续聊。
+        sessions = query_engine.agent_sessions
+        source_tool_id = context.metadata.get("tool_use_id")
+        session = sessions.create(config, arguments.description, config.parent_session_id,
+                                  worktree_info, str(source_tool_id) if source_tool_id else None)
+        execution, outcome = sessions.start(session, arguments.prompt, background=arguments.run_in_background,
+                                            on_progress=context.on_progress if not arguments.run_in_background else None)
+        ownership.transferred = True
+        agent_id = session.record.id
+        identity = f"Agent '{config.name}' (agent_id={agent_id})"
         if arguments.run_in_background:
-            # 异步模式：后台执行
-            # 获取后台代理追踪器
-            bg_tracker = context.metadata.get("bg_agent_tracker")
-
-            if query_context is not None:
-                # 进程内后台执行：注册到 BackgroundTaskManager
-                from illusion.tasks.manager import get_task_manager
-
-                manager = get_task_manager()
-                # 先创建 record（async_task 稍后填充）
-                task_record = manager.register_in_process_agent_task(
-                    description=arguments.description,
-                    cwd=cwd,
-                    prompt=arguments.prompt,
-                )
-                agent_id = task_record.id
-                task_record.metadata["name"] = arguments.description or config.name
-                task_record.metadata["subagent_type"] = arguments.subagent_type or "general-purpose"
-                source_tool_id = context.metadata.get("tool_use_id")
-                if source_tool_id:
-                    task_record.metadata["source_tool_use_id"] = str(source_tool_id)
-
-                # 注册到追踪器（用于通知唤醒主循环）
-                if bg_tracker is not None:
-                    bg_tracker.register(agent_id)
-
-                from illusion.swarm.agent_executor import (
-                    TaskNotification,
-                    TeammateMessage,
-                    agent_type_display,
-                )
-                from illusion.tasks.types import TaskRecord, task_status_text
-
-                task_name = f"{arguments.description or config.name} · {agent_type_display(arguments.subagent_type)}"
-                completion_usage: dict[str, int] | None = None
-
-                def _on_complete(task: TaskRecord) -> None:
-                    text = task.result or ""
-                    if task.status != "completed":
-                        text = f"{task_status_text(task)}\n\n{text}".rstrip()
-                    notification_xml = format_task_notification(TaskNotification(
-                        task_id=task.id, status=task.status, summary=task_name,
-                        task_name=task_name, result=text, usage=completion_usage,
-                        termination_reason=task.termination_reason,
-                    ))
-                    if bg_tracker is not None:
-                        if task.status == "killed":
-                            bg_tracker.defer_notification(task.id, notification_xml)
-                        else:
-                            bg_tracker.notify_completed(task.id, notification_xml)
-                    parent_queue = context.metadata.get("parent_message_queue")
-                    if parent_queue is not None:
-                        parent_queue.put_nowait(TeammateMessage(text=notification_xml, from_agent="system"))
-
-                async def _run_background() -> None:
-                    nonlocal completion_usage
-                    from illusion.swarm.agent_executor import (
-                        AgentExecutionContext,
-                        _register_agent,
-                        _unregister_agent,
-                    )
-
-                    bg_ctx = AgentExecutionContext(
-                        agent_id=agent_id,
-                        agent_name=config.name,
-                        agent_definition=agent_def,
-                        prompt=config.prompt,
-                        model=config.model,
-                        cwd=Path(cwd),
-                        permission_mode=config.permission_mode,
-                    )
-                    _register_agent(bg_ctx)
-
-                    # 后台模式仅传递 on_activity 回调：对所有事件（含文本生成、
-                    # 工具事件）刷新 bg_tracker 的活动时间戳，让主循环通过 idle
-                    # 超时判断是否卡住，避免 30s 固定超时误退出 busy。
-                    # 后台无前端进度展示需求，不传 on_progress（与 on_activity 职责重叠）。
-                    async def _on_bg_activity(event_type: str) -> None:
-                        if bg_tracker is not None:
-                            bg_tracker.notify_activity(agent_id, event_type)
-
-                    try:
-                        result = await run_agent_in_process(
-                            config,
-                            query_context,
-                            parent_registry,
-                            is_async=True,
-                            existing_context=bg_ctx,
-                            on_activity=_on_bg_activity,
-                        )
-                        from illusion.tasks.types import TaskTerminationReason
-
-                        completion_usage = {
-                            "total_tokens": result.total_tokens, "tool_uses": result.tool_use_count,
-                            "duration_ms": result.duration_ms,
-                        }
-                        reason: TaskTerminationReason | None = None
-                        if not result.success:
-                            reason = "timeout" if result.error and "timed out" in result.error.lower() else "error"
-                        elif result.notification and result.notification.status == "killed":
-                            reason = "cancelled"
-                        # 保留的工作树信息追加到结果，随任务通知回传给调用方。
-                        note = await _finish_worktree()
-                        manager.complete_in_process_agent(
-                            agent_id, success=result.success and reason is None,
-                            result="\n\n".join(part for part in (result.result_text, note) if part),
-                            reason=reason, detail=result.error,
-                        )
-                    except asyncio.CancelledError:
-                        note = await _finish_worktree()
-                        manager.finish_task(agent_id, status="failed", reason="cancelled", result=note or None)
-                        raise
-                    except Exception as exc:
-                        logger.exception("[AgentTool] Background agent %s failed", agent_id)
-                        note = await _finish_worktree()
-                        manager.complete_in_process_agent(
-                            agent_id, success=False, reason="error", detail=str(exc), result=note or None,
-                        )
-                    finally:
-                        _unregister_agent(agent_id)
-
-                bg_async_task = asyncio.create_task(_run_background(), name=f"agent-{agent_id}")
-                try:
-                    manager.bind_agent_task(agent_id, bg_async_task, _on_complete, finalize=_finish_worktree)
-                except BaseException:
-                    bg_async_task.cancel()
-                    await asyncio.gather(bg_async_task, return_exceptions=True)
-                    raise
-                ownership.transferred = True
-
-                return ToolResult(
-                    output=(
-                        f"Agent '{config.name}' launched in background (task_id={agent_id}).\n"
-                        "You will be automatically notified when it completes — do NOT sleep, poll, "
-                        "or call task_output to check its progress. Continue with other work or "
-                        "respond to the user instead."
-                    ),
-                )
-            else:
-                # 子进程退出时由任务管理器检查并报告工作树产出。
-                result = await run_agent_subprocess(config)
-                if not result.success:
-                    note = await _finish_worktree()
-                    return ToolResult(output="\n\n".join(part for part in (result.error or "Failed to spawn agent", note) if part), is_error=True)
-                ownership.transferred = True
-                return ToolResult(
-                    output=(
-                        f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).\n"
-                        "You will be automatically notified when it completes — do NOT sleep, poll, "
-                        "or call task_output to check its progress. Continue with other work or "
-                        "respond to the user instead."
-                    ),
-                )
-        else:
-            if query_context is None:
-                result = await run_agent_subprocess(config)
-                if not result.success:
-                    note = await _finish_worktree()
-                    return ToolResult(output=f"{result.error or 'Failed to spawn agent'}\n\n{note}".strip(), is_error=True)
-                ownership.transferred = True
-                return ToolResult(output=f"Agent '{config.name}' launched as subprocess (agent_id={result.agent_id}).")
-            try:
-                result = await run_agent_in_process(config, query_context, parent_registry, on_progress=context.on_progress)
-            except asyncio.CancelledError:
-                note = await _finish_worktree()
-                if note:
-                    logger.warning("%s", note)
+            return ToolResult(
+                output=f"{identity} launched in background (task_id={agent_id}).\n"
+                       "You will be automatically notified when it completes — do NOT sleep, poll, "
+                       "or call task_output to check its progress. Continue with other work or respond to the user instead.",
+                metadata={"agent_id": agent_id},
+            )
+        # 前台等待本轮结束；结果文本已含保留工作树说明（如有）。
+        try:
+            await execution
+        except asyncio.CancelledError:
+            # 父轮次自身被取消必须继续传播；子 agent 被 task_stop/会话关闭
+            # 停止时转为 error 工具结果，父轮次继续运行。
+            if _parent_cancel_requested():
                 raise
-            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-                note = await _finish_worktree()
-                return ToolResult(output=f"Agent execution failed: {exc}\n\n{note}".strip(), is_error=True)
-            note = await _finish_worktree()
-            output = result.result_text if result.success else result.error or "Agent execution failed"
-            return ToolResult(output="\n\n".join(part for part in (output, note) if part), is_error=not result.success)
+            # 让完成回调登记 settlement，等待终态与资源收尾落定。
+            for _ in range(5):
+                if session.settlement is not None:
+                    break
+                await asyncio.sleep(0)
+            if session.settlement is not None:
+                await asyncio.shield(session.settlement)
+            from illusion.tasks.types import task_status_text
+
+            return ToolResult(
+                output=f"{identity}\n\n{task_status_text(session.record)}",
+                is_error=True,
+                metadata={"agent_id": agent_id, "status": session.record.status,
+                          "termination_reason": session.record.termination_reason},
+            )
+        result = outcome.result()
+        output = result.result_text if result.success else result.error or "Agent execution failed"
+        return ToolResult(output=f"{identity}\n\n{output or ''}", is_error=not result.success,
+                          metadata={"agent_id": agent_id})
