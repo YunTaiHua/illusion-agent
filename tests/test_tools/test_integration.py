@@ -54,31 +54,11 @@ async def test_ensure_ripgrep_integration():
     assert os.path.exists(rg_path)
 
 
-def test_grep_tool_no_pathlib():
-    """验证 grep_tool.py 中不包含 pathlib"""
-    with open("src/illusion/tools/grep_tool.py", "r", encoding="utf-8") as f:
-        content = f.read()
-    # 检查是否包含 pathlib 导入
-    assert "import pathlib" not in content
-    assert "from pathlib" not in content
-    # 检查是否包含 os 导入
-    assert "import os" not in content
-    assert "from os" not in content
-    # 检查是否包含 shutil 导入
-    assert "import shutil" not in content
-    assert "from shutil" not in content
+def test_search_permission_targets_match_execution_scope(tmp_path):
+    """权限目标来自同一个解析器，而非猜测原始 root/path 字段。"""
+    from illusion.tools.glob_tool import GlobTool, GlobToolInput
+    from illusion.tools.grep_tool import GrepTool, GrepToolInput
 
-
-def test_glob_tool_no_pathlib():
-    """验证 glob_tool.py 中不包含 pathlib"""
-    with open("src/illusion/tools/glob_tool.py", "r", encoding="utf-8") as f:
-        content = f.read()
-    # 检查是否包含 pathlib 导入
-    assert "import pathlib" not in content
-    assert "from pathlib" not in content
-    # 检查是否包含 os 导入
-    assert "import os" not in content
-    assert "from os" not in content
-    # 检查是否包含 shutil 导入
-    assert "import shutil" not in content
-    assert "from shutil" not in content
+    external = tmp_path.parent / "external"
+    assert GlobTool().permission_path(GlobToolInput(pattern="*.py", root=str(external)), tmp_path) == external.resolve()
+    assert GrepTool().permission_path(GrepToolInput(pattern="x", path=str(external)), tmp_path) == external.resolve()

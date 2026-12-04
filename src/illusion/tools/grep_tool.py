@@ -4,16 +4,19 @@ Grep 工具 - 使用 ripgrep 搜索文件内容。
 核心原则：让 rg 去碰文件系统，Python 只处理结果。
 """
 
-import re
+import asyncio
+import os
+from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from illusion.tools.base import BaseTool, ToolExecutionContext, ToolResult
+from illusion.tools.base import BaseTool, ToolExecutionContext, ToolInput, ToolResult
+from illusion.tools.search_paths import resolve_grep_target, search_exclusions
 from illusion.utils.ripgrep import run_rg_checked
 
 
-class GrepToolInput(BaseModel):
+class GrepToolInput(ToolInput):
     """Grep工具的参数模型
 
     Attributes:
@@ -32,17 +35,17 @@ class GrepToolInput(BaseModel):
     """
 
     pattern: str = Field(description="Regular expression to search for")
-    path: str | None = Field(default=None, description="File or directory to search")
+    path: str | None = Field(default=None, description="File or directory to search, including outside cwd. Omit or use JSON null for cwd; a string is a literal path.")
     glob: str | None = Field(default=None, description='File filter glob (e.g., "*.js", "**/*.tsx")')
     output_mode: Literal["content", "files_with_matches", "count"] = Field(
         default="files_with_matches",
         description="Output mode: content shows matching lines, files_with_matches shows only file paths (default), count shows match counts",
     )
-    context_before: int | None = Field(default=None, description="Lines before match")
-    context_after: int | None = Field(default=None, description="Lines after match")
-    context: int | None = Field(default=None, description="Lines around match (overrides -B/-A)")
+    context_before: int | None = Field(default=None, ge=0, description="Lines before match")
+    context_after: int | None = Field(default=None, ge=0, description="Lines after match")
+    context: int | None = Field(default=None, ge=0, description="Lines around match (including 0; overrides -B/-A)")
     case_sensitive: bool = Field(default=True, description="Case sensitive search")
-    type: str | None = Field(default=None, description='rg --type filter (e.g., "js", "py", "rust")')
+    type: str | None = Field(default=None, description='rg --type filter (e.g., "js", "py", "rust"). Omit or use JSON null for no filter; the string "null" is not an empty value.')
     multiline: bool = Field(default=False, description="Enable multiline matching (rg -U --multiline-dotall)")
     head_limit: int = Field(default=250, ge=0, description="Max results (0 = unlimited)")
     offset: int = Field(default=0, ge=0, description="Skip first N results")
@@ -74,6 +77,10 @@ Usage:
 - Multiline matching: By default patterns match within single lines only. For cross-line patterns like `struct \\{[\\s\\S]*?field`, use `multiline: true`"""
     input_model = GrepToolInput
 
+    def permission_path(self, arguments: GrepToolInput, cwd: Path) -> Path:
+        """返回与真实执行一致的搜索范围，供权限检查使用。"""
+        return resolve_grep_target(cwd, arguments.path).path
+
     def is_read_only(self, arguments: GrepToolInput) -> bool:
         """返回工具是否为只读操作
 
@@ -96,10 +103,15 @@ Usage:
         Returns:
             ToolResult: 搜索结果
         """
-        path = arguments.path or "."
+        try:
+            target = resolve_grep_target(context.cwd, arguments.path)
+            excluded = search_exclusions("grep", target, context)
+            await asyncio.to_thread(target.validate)
+        except (OSError, ValueError) as exc:
+            return ToolResult(output=str(exc), is_error=True)
 
-        # 构建 rg 参数
-        args = ["--hidden"]
+        # 强制输出文件名、禁用颜色，避免单文件搜索和用户 rg 配置改变协议。
+        args = ["--no-config", "--hidden", "--with-filename", "--color", "never"]
 
         # 排除 VCS 目录
         for vcs in [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"]:
@@ -125,9 +137,8 @@ Usage:
             args.append("-n")  # 行号
 
         # 上下文行
-        context_lines = arguments.context or 0
-        if context_lines:
-            args.extend(["-C", str(context_lines)])
+        if arguments.context is not None:
+            args.extend(["-C", str(arguments.context)])
         else:
             if arguments.context_before is not None:
                 args.extend(["-B", str(arguments.context_before)])
@@ -138,40 +149,16 @@ Usage:
         if arguments.type:
             args.extend(["--type", arguments.type])
 
-        # Glob 过滤
-        if arguments.glob:
-            # 保持大括号模式如 *.{ts,tsx} 完整
-            parts = arguments.glob.split()
-            for part in parts:
-                args.extend(["--glob", part])
-
-        # 搜索模式（以 - 开头的模式用 -e 前缀）
-        pattern = arguments.pattern
-
-        # 预校验正则表达式，避免无效正则触发 RipgrepError 异常链导致后端崩溃。
-        # rg.exe 对无效正则返回非零退出码，会被包装为 RipgrepError 抛出，
-        # 单工具路径下该异常会逃逸 _safe_run 保护，最终让进程崩溃。
-        try:
-            re.compile(pattern)
-        except re.error as exc:
-            return ToolResult(
-                output=f"Invalid regex pattern: {exc}",
-                is_error=True,
-            )
-
-        if pattern.startswith("-"):
-            args.extend(["-e", pattern])
-        else:
-            args.append(pattern)
-
-        # 搜索路径
-        args.append(path)
-
-        # 使用 run_rg_checked 避免 RipgrepError 在单工具路径下逃逸 _safe_run
-        # 导致后端崩溃；rg 的所有失败统一转为 ToolResult(is_error=True)。
-        stdout, error_msg = await run_rg_checked(args, cwd=str(context.cwd))
-        if error_msg is not None:
-            return ToolResult(output=error_msg, is_error=True)
+        # 每个 glob 是完整模式，空格不再被拆成额外的过滤器。
+        if arguments.glob is not None:
+            args.extend(["--glob", arguments.glob])
+        for exclusion in excluded:
+            args.extend(["--iglob" if os.name == "nt" else "--glob", exclusion])
+        # rg 是唯一正则语法权威；显式分隔模式与路径，避免选项注入。
+        args.extend(["-e", arguments.pattern, "--", str(target.path)])
+        stdout, failure = await run_rg_checked(args, cwd=str(target.cwd))
+        if failure is not None:
+            return ToolResult(output=failure.render(), is_error=True, metadata={"error": failure.as_dict()})
 
         # 退出码 1 表示无匹配（run_rg_checked 返回空字符串）
         if not stdout:

@@ -6,10 +6,89 @@ ripgrep (rg) 二进制的发现、下载、缓存和执行模块。
 
 import asyncio
 import contextlib
+import logging
 import os
 import platform
 import shutil
 import sys
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class RipgrepFailureCode(str, Enum):
+    """搜索后端的稳定分类，使调用方不必解析进程诊断文本。"""
+
+    MULTILINE_REQUIRED = "multiline_required"
+    INVALID_TYPE = "invalid_type"
+    INVALID_PATTERN = "invalid_pattern"
+    INVALID_GLOB = "invalid_glob"
+    INVALID_INPUT = "invalid_input"
+    PATH_NOT_FOUND = "path_not_found"
+    PERMISSION_DENIED = "permission_denied"
+    TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+    EXECUTION_FAILED = "execution_failed"
+
+
+_FAILURE_MESSAGES: dict[RipgrepFailureCode, tuple[str, str, str | None]] = {
+    RipgrepFailureCode.MULTILINE_REQUIRED: (
+        "The pattern requires multiline matching.", "Set multiline=true, or use a single-line pattern.", "pattern"),
+    RipgrepFailureCode.INVALID_TYPE: (
+        "Invalid file type filter.", 'Use a supported type, omit type, or pass JSON null (not the string "null").', "type"),
+    RipgrepFailureCode.INVALID_PATTERN: (
+        "Invalid regular expression.", "Correct the pattern using ripgrep regex syntax; escape metacharacters when matching literal text.", "pattern"),
+    RipgrepFailureCode.INVALID_GLOB: (
+        "Invalid glob pattern.", "Correct the glob syntax and retry.", "glob"),
+    RipgrepFailureCode.INVALID_INPUT: (
+        "Invalid search arguments.", "Check the search arguments for unsupported values or embedded NUL characters.", None),
+    RipgrepFailureCode.PATH_NOT_FOUND: (
+        "Search path not found.", "Choose an existing file or directory and retry.", None),
+    RipgrepFailureCode.PERMISSION_DENIED: (
+        "Search access was denied.", "Choose a permitted search scope; do not bypass access restrictions.", None),
+    RipgrepFailureCode.TIMEOUT: (
+        "Search timed out.", "Narrow the search scope or simplify the pattern before retrying.", None),
+    RipgrepFailureCode.UNAVAILABLE: (
+        "The search backend is unavailable.", "Install ripgrep or check its configured executable path, then retry.", None),
+    RipgrepFailureCode.EXECUTION_FAILED: (
+        "Search could not be completed.", "Check the search scope; inspect the application log if the problem persists.", None),
+}
+
+
+@dataclass(frozen=True)
+class RipgrepFailure:
+    """给工具的安全错误描述；原始 stderr 和异常仅记录到日志。
+
+    Attributes:
+        code: 稳定分类码。
+        message: 不包含底层诊断的简洁原因。
+        hint: 调用者可以采取的纠正动作。
+        field: 可纠正的工具字段（执行后端通用失败时为 None）。
+    """
+
+    code: RipgrepFailureCode
+    message: str
+    hint: str
+    field: str | None = None
+
+    @classmethod
+    def for_code(cls, code: RipgrepFailureCode) -> "RipgrepFailure":
+        """从统一目录构造安全诊断，不把外部 stderr 插值到工具结果。"""
+        message, hint, field = _FAILURE_MESSAGES[code]
+        return cls(code, message, hint, field)
+
+    def as_dict(self, *, field: str | None = None) -> dict[str, Any]:
+        """返回可公开的结构化数据，不携带内部堆栈或命令执行细节。"""
+        return {"code": self.code.value, "message": self.message, "hint": self.hint,
+                "field": field or self.field, "recoverable": True}
+
+    def render(self, *, field: str | None = None) -> str:
+        """渲染发给模型的错误码、原因与下一步；工具状态仍由 is_error 表示。"""
+        target = field or self.field
+        prefix = f"{target}: " if target else ""
+        return f"[{self.code.value}] {prefix}{self.message}\nNext: {self.hint}"
 
 
 class RipgrepNotFoundError(Exception):
@@ -17,7 +96,11 @@ class RipgrepNotFoundError(Exception):
 
 
 class RipgrepError(Exception):
-    """rg 执行失败时抛出"""
+    """底层执行失败，保留原诊断供日志使用，分类码用于工具边界转换。"""
+
+    def __init__(self, diagnostic: str, *, code: RipgrepFailureCode = RipgrepFailureCode.EXECUTION_FAILED) -> None:
+        self.code = code
+        super().__init__(diagnostic)
 
 # 平台映射表：平台键 -> (rg 目标三元组, 归档格式)
 PLATFORM_MAP = {
@@ -308,7 +391,7 @@ async def run_rg(args: list[str], cwd: str | None = None,
                     await asyncio.wait_for(process.wait(), timeout=3)
                 except (TimeoutError, ProcessLookupError, OSError):
                     pass  # 最终兜底，放弃等待
-            raise RipgrepError(f"rg 执行超时（{timeout}秒）")
+            raise RipgrepError(f"rg 执行超时（{timeout}秒）", code=RipgrepFailureCode.TIMEOUT)
         except asyncio.CancelledError:
             try:
                 process.kill()
@@ -325,41 +408,66 @@ async def run_rg(args: list[str], cwd: str | None = None,
     except RipgrepError:
         raise
     except OSError as e:
-        raise RipgrepError(f"rg 执行失败: {e}")
+        code = (RipgrepFailureCode.PERMISSION_DENIED if isinstance(e, PermissionError) else
+                RipgrepFailureCode.PATH_NOT_FOUND if isinstance(e, FileNotFoundError) else
+                RipgrepFailureCode.EXECUTION_FAILED)
+        raise RipgrepError(f"rg 执行失败: {e}", code=code) from e
+
+
+def _classify_rg_failure(stderr: str) -> RipgrepFailureCode:
+    """按 rg 的诊断分类，不使用 Python 正则校验或重写用户搜索模式。"""
+    lowered = stderr.lower()
+    signatures = (
+        ('the literal "\\n" is not allowed', RipgrepFailureCode.MULTILINE_REQUIRED),
+        ("unrecognized file type:", RipgrepFailureCode.INVALID_TYPE),
+        ("regex parse error:", RipgrepFailureCode.INVALID_PATTERN),
+        ("error parsing glob", RipgrepFailureCode.INVALID_GLOB),
+        ("permission denied", RipgrepFailureCode.PERMISSION_DENIED),
+        ("access is denied", RipgrepFailureCode.PERMISSION_DENIED),
+        ("no such file or directory", RipgrepFailureCode.PATH_NOT_FOUND),
+        ("cannot find the", RipgrepFailureCode.PATH_NOT_FOUND),
+    )
+    return next((code for marker, code in signatures if marker in lowered), RipgrepFailureCode.EXECUTION_FAILED)
 
 
 async def run_rg_checked(
-    args: list[str], cwd: str | None = None, timeout: float = 20.0
-) -> tuple[str | None, str | None]:
-    """运行 rg 并返回 (stdout, error_msg)，不抛出异常。
+    args: list[str], cwd: str | None = None, timeout: float = 20.0,
+) -> tuple[str | None, RipgrepFailure | None]:
+    """运行 rg 并将失败转为安全诊断；取消仍向调用方传播。
 
-    将 :func:`run_rg` 的结果封装为不抛异常的接口，供工具层直接使用，
-    避免 RipgrepError 在单工具路径下逃逸 _safe_run 导致后端崩溃。
+    成功返回 (stdout, None)，退出码 1 为成功的空搜索；其它失败返回
+    (None, failure)。原始异常及 stderr 只进入内部日志，不透传到模型/界面。
 
     Args:
-        args: rg 命令行参数
-        cwd: 工作目录
-        timeout: 超时时间（秒）
+        args: rg 命令参数列表，模式与路径由调用方明确分隔。
+        cwd: 本次搜索的真实执行目录。
+        timeout: 进程执行预算（秒）。
 
     Returns:
-        (stdout, None): rg 成功执行（stdout 可能为空字符串表示无匹配）
-        (None, error_msg): rg 执行失败、超时或返回非零退出码，
-            error_msg 为人类可读的错误信息
+        (stdout, None): 成功；无匹配时 stdout 为空字符串。
+        (None, failure): 安全的错误码、字段、原因与纠正动作。
+
+    Raises:
+        asyncio.CancelledError: 调用者取消时终止搜索并继续传播取消信号。
     """
     try:
         stdout, stderr, returncode = await run_rg(args, cwd=cwd, timeout=timeout)
     except RipgrepError as exc:
-        return None, str(exc)
-    except RipgrepNotFoundError as exc:
-        return None, str(exc)
+        logger.debug("ripgrep execution failed: %s", exc, exc_info=True)
+        return None, RipgrepFailure.for_code(exc.code)
+    except RipgrepNotFoundError:
+        logger.debug("ripgrep unavailable", exc_info=True)
+        return None, RipgrepFailure.for_code(RipgrepFailureCode.UNAVAILABLE)
     except (OSError, ValueError) as exc:
-        return None, f"rg 执行失败: {exc}"
-
-    # 退出码 1 表示无匹配，返回空 stdout（调用方自行处理）
+        logger.debug("ripgrep invocation failed", exc_info=True)
+        code = (RipgrepFailureCode.PERMISSION_DENIED if isinstance(exc, PermissionError) else
+                RipgrepFailureCode.PATH_NOT_FOUND if isinstance(exc, FileNotFoundError) else
+                RipgrepFailureCode.INVALID_INPUT if isinstance(exc, ValueError) else
+                RipgrepFailureCode.EXECUTION_FAILED)
+        return None, RipgrepFailure.for_code(code)
     if returncode == 1:
         return "", None
-    # 其他非零退出码表示错误
     if returncode != 0:
-        return None, f"rg 执行失败（退出码 {returncode}）: {stderr}"
-
+        logger.debug("ripgrep exited with code %s: %s", returncode, stderr)
+        return None, RipgrepFailure.for_code(_classify_rg_failure(stderr))
     return stdout, None

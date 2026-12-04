@@ -1,102 +1,68 @@
-"""run_rg_checked 单元测试。
-
-验证 run_rg_checked 的"不抛出异常"契约：所有 rg 失败路径
-（RipgrepError、RipgrepNotFoundError、OSError、非零退出码）
-都返回 (None, error_msg) 而非抛出异常。
-"""
-
+"""rg 的执行失败必须转为可恢复的诊断对象，不把 stderr 当工具输出。"""
 from __future__ import annotations
 
+import asyncio
+import logging
 from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from illusion.utils.ripgrep import (
     RipgrepError,
+    RipgrepFailure,
+    RipgrepFailureCode,
     RipgrepNotFoundError,
     run_rg_checked,
 )
 
 
-class TestRunRgChecked:
-    """run_rg_checked 契约测试。"""
+@pytest.mark.parametrize("code,stdout,expected", [(0, "line1\nline2\n", "line1\nline2\n"), (1, "", "")])
+async def test_success_and_no_match(code, stdout, expected):
+    """没有匹配是成功的空结果，不是执行失败。"""
+    with patch("illusion.utils.ripgrep.run_rg", new_callable=AsyncMock, return_value=(stdout, "", code)):
+        output, failure = await run_rg_checked(["--files"])
+    assert output == expected and failure is None
 
-    async def test_success_returns_stdout(self) -> None:
-        """成功执行（退出码 0）返回 (stdout, None)。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.return_value = ("line1\nline2\n", "", 0)
-            stdout, error = await run_rg_checked(["--files"])
 
-        assert stdout == "line1\nline2\n"
-        assert error is None
+@pytest.mark.parametrize("stderr,code,field", [
+    ('rg: the literal "\\n" is not allowed in a regex\nConsider enabling multiline', 'multiline_required', 'pattern'),
+    ('rg: unrecognized file type: null', 'invalid_type', 'type'),
+    ('regex parse error:\n[\nerror: unclosed character class', 'invalid_pattern', 'pattern'),
+    ("error parsing glob '[': unclosed character class", 'invalid_glob', 'glob'),
+    ('access is denied (os error 5)', 'permission_denied', None),
+    ('No such file or directory (os error 2)', 'path_not_found', None),
+    ('private-backend-diagnostic', 'execution_failed', None),
+])
+async def test_rg_diagnostic_is_logged_not_returned(stderr, code, field, caplog):
+    """已知错误分类、未知错误安全兜底；内部日志仍保留原诊断。"""
+    caplog.set_level(logging.DEBUG, logger="illusion.utils.ripgrep")
+    with patch("illusion.utils.ripgrep.run_rg", new_callable=AsyncMock, return_value=("partial results", stderr, 2)):
+        output, failure = await run_rg_checked(["-e", "pattern"])
+    assert output is None and isinstance(failure, RipgrepFailure)
+    assert failure.code.value == code and failure.field == field
+    assert stderr not in failure.message and stderr not in failure.hint
+    assert stderr in caplog.text
 
-    async def test_no_match_returns_empty_stdout(self) -> None:
-        """退出码 1（无匹配）返回空字符串 stdout。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.return_value = ("", "", 1)
-            stdout, error = await run_rg_checked(["pattern"])
 
-        assert stdout == ""
-        assert error is None
+@pytest.mark.parametrize("error,code", [
+    (RipgrepError("private diagnostic"), RipgrepFailureCode.EXECUTION_FAILED),
+    (RipgrepError("private timeout", code=RipgrepFailureCode.TIMEOUT), RipgrepFailureCode.TIMEOUT),
+    (RipgrepNotFoundError("private path"), RipgrepFailureCode.UNAVAILABLE),
+    (PermissionError("private path"), RipgrepFailureCode.PERMISSION_DENIED),
+    (FileNotFoundError("private path"), RipgrepFailureCode.PATH_NOT_FOUND),
+    (OSError("private path"), RipgrepFailureCode.EXECUTION_FAILED),
+    (ValueError("embedded null byte"), RipgrepFailureCode.INVALID_INPUT),
+])
+async def test_exceptions_become_typed_failures(error, code):
+    """异常不逃逸单工具执行路径，也不拼入给模型的结果。"""
+    with patch("illusion.utils.ripgrep.run_rg", new_callable=AsyncMock, side_effect=error):
+        output, failure = await run_rg_checked(["pattern"])
+    assert output is None and failure.code == code
+    assert "private" not in failure.message + failure.hint
 
-    async def test_nonzero_exit_returns_error(self) -> None:
-        """非零退出码（非 1）返回 (None, error_msg)。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.return_value = ("", "regex error", 2)
-            stdout, error = await run_rg_checked(["bad-regex"])
 
-        assert stdout is None
-        assert error is not None
-        assert "退出码 2" in error
-        assert "regex error" in error
-
-    async def test_ripgrep_error_is_caught(self) -> None:
-        """RipgrepError 被捕获为 (None, error_msg)，不抛出。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.side_effect = RipgrepError("rg 执行超时（20秒）")
-            stdout, error = await run_rg_checked(["pattern"])
-
-        assert stdout is None
-        assert error == "rg 执行超时（20秒）"
-
-    async def test_ripgrep_not_found_error_is_caught(self) -> None:
-        """RipgrepNotFoundError 被捕获为 (None, error_msg)，不抛出。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.side_effect = RipgrepNotFoundError("rg 不可用")
-            stdout, error = await run_rg_checked(["pattern"])
-
-        assert stdout is None
-        assert error == "rg 不可用"
-
-    async def test_os_error_is_caught(self) -> None:
-        """OSError 被捕获为 (None, error_msg)，不抛出。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.side_effect = OSError("Permission denied")
-            stdout, error = await run_rg_checked(["pattern"])
-
-        assert stdout is None
-        assert error is not None
-        assert "rg 执行失败" in error
-        assert "Permission denied" in error
-
-    async def test_value_error_is_caught(self) -> None:
-        """ValueError 被捕获为 (None, error_msg)，不抛出。"""
-        with patch(
-            "illusion.utils.ripgrep.run_rg", new_callable=AsyncMock
-        ) as mock_rg:
-            mock_rg.side_effect = ValueError("bad arg")
-            stdout, error = await run_rg_checked(["pattern"])
-
-        assert stdout is None
-        assert error is not None
-        assert "rg 执行失败" in error
+async def test_cancellation_is_not_converted_to_search_error():
+    """取消仍传播给查询层，不伪装成可重试的搜索失败。"""
+    with patch("illusion.utils.ripgrep.run_rg", new_callable=AsyncMock, side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await run_rg_checked(["pattern"])

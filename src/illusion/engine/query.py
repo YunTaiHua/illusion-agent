@@ -73,7 +73,7 @@ from illusion.engine.stream_events import (
 from illusion.hooks import HookEvent, HookExecutor
 from illusion.permissions.checker import PermissionChecker
 from illusion.services.compact.token_utils import estimate_conversation_tokens
-from illusion.tools.base import ToolExecutionContext, ToolRegistry
+from illusion.tools.base import ToolExecutionContext, ToolRegistry, format_input_error
 from illusion.utils.file_state_cache import FileStateCache
 
 # 权限提示回调类型：(工具名称, 原因, 是否高危) -> 是否允许
@@ -1296,15 +1296,20 @@ async def _execute_tool_call(
     # 验证工具输入参数
     try:
         parsed_input = tool.input_model.model_validate(tool_input)
+        permission_path = tool.permission_path(parsed_input, context.cwd)
     except ValidationError as exc:
         return ToolResultBlock(
             tool_use_id=tool_use_id,
-            content=f"Invalid input for {tool_name}: {exc}",
+            content=format_input_error(tool_name, tool.input_model, exc),
             is_error=True,
         ), hook_additional_contexts, {}
 
-    # 在权限检查前规范化通用工具输入，以便路径规则一致地应用于使用 `file_path` 或 `path` 的内置工具
-    _file_path = _resolve_permission_file_path(context.cwd, tool_input, parsed_input)
+    except (ValueError, OSError) as exc:
+        return ToolResultBlock(tool_use_id=tool_use_id, content=f"Invalid input for {tool_name}: {exc}",
+                               is_error=True), hook_additional_contexts, {}
+
+    # 工具声明的真实目标优先，确保 Glob.root/绝对 pattern 与执行权限范围一致。
+    _file_path = str(permission_path) if permission_path is not None else _resolve_permission_file_path(context.cwd, tool_input, parsed_input)
     _command = _extract_permission_command(tool_input, parsed_input)
     # 评估权限。权限拒绝不终止查询循环：以 error 工具结果返回原因，LLM 可据此调整
     # 后续操作（自主任务不被单次拒绝打断；沙箱硬拦/判官拒绝/人工拒绝/

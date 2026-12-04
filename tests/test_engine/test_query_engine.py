@@ -169,6 +169,43 @@ async def test_query_engine_emits_reasoning_delta(tmp_path: Path):
     assert reasoning_deltas[0].reasoning == "先分析问题。"
 
 
+@pytest.mark.parametrize("tool_name,bad_input,corrected_input,code", [
+    ("grep", {"pattern": r"needle\nnext"}, {"pattern": r"needle\nnext", "multiline": True}, "multiline_required"),
+    ("grep", {"pattern": "needle", "type": "null"}, {"pattern": "needle", "type": None}, "invalid_type"),
+    ("glob", {"pattern": "["}, {"pattern": "*.txt"}, "invalid_glob"),
+])
+async def test_search_failure_is_a_clean_recoverable_tool_result(tmp_path, tool_name, bad_input, corrected_input, code):
+    """真实 rg 失败进入模型历史及 UI 事件，纠正后继续，不能抛 ErrorEvent。"""
+    from illusion.engine.messages import ToolResultBlock
+    from illusion.engine.stream_events import ErrorEvent
+    (tmp_path / "sample.txt").write_bytes(b"needle\nnext\n")
+    replies = [
+        _FakeResponse(ConversationMessage(role="assistant", content=[
+            ToolUseBlock(id="bad", name=tool_name, input=bad_input),
+        ]), UsageSnapshot(input_tokens=1, output_tokens=1)),
+        _FakeResponse(ConversationMessage(role="assistant", content=[
+            ToolUseBlock(id="corrected", name=tool_name, input=corrected_input),
+        ]), UsageSnapshot(input_tokens=1, output_tokens=1)),
+        _FakeResponse(ConversationMessage(role="assistant", content=[TextBlock(text="Recovered")]),
+                      UsageSnapshot(input_tokens=1, output_tokens=1)),
+    ]
+    engine = QueryEngine(api_client=FakeApiClient(replies), tool_registry=create_default_tool_registry(),
+                         permission_checker=PermissionChecker(PermissionSettings()), cwd=tmp_path,
+                         model="test-model", system_prompt="system")
+    events = [event async for event in engine.submit_message("Search the fixture")]
+    results = [event for event in events if isinstance(event, ToolExecutionCompleted)]
+    assert len(results) == 2 and results[0].is_error and not results[1].is_error
+    assert results[0].structured_output["error"]["code"] == code
+    assert "Next:" in results[0].output and "rg:" not in results[0].output
+    assert "退出码" not in results[0].output and "regex parse error" not in results[0].output
+    assert "sample.txt" in results[1].output
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    history = [block for message in engine.messages for block in message.content if isinstance(block, ToolResultBlock)]
+    assert history[0].is_error and history[0].text_content == results[0].output
+    assert isinstance(events[-1], AssistantTurnComplete) and events[-1].message.text == "Recovered"
+    await engine.aclose()
+
+
 @pytest.mark.asyncio
 async def test_query_engine_executes_tool_calls(tmp_path: Path):
     sample = tmp_path / "hello.txt"

@@ -334,6 +334,46 @@ class PermissionChecker:
                 return True
         return False
 
+    def search_exclusions(self, tool_name: str, root: Path) -> list[str]:
+        """在扫描前排除禁止读取的子树，不通过读后过滤泄露受限内容。
+
+        精确路径转换为锚定的 rg 排除模式；Python fnmatch 规则与 rg glob
+        不完全同构，可能覆盖搜索范围的复杂规则按拒绝处理，不猜测转换。
+        显式工具放行和 YOLO 继续遵循 evaluate 的现有权限语义。
+        """
+        decision = self.evaluate(tool_name, is_read_only=True, file_path=str(root))
+        if not decision.allowed:
+            raise PermissionError(f"[Permission denied] {decision.reason}")
+        denied_paths = [rule.pattern for rule in self._path_rules if not rule.allow]
+        if any(self._path_matches(pattern, str(root)) for pattern in denied_paths):
+            raise PermissionError("[Permission denied] Search root is explicitly denied")
+        if not root.is_dir():
+            return []
+        patterns = denied_paths
+        if self.effective_mode != PermissionMode.YOLO:
+            patterns.extend(self._sandbox_deny_read)
+        exclusions: list[str] = []
+        for pattern in patterns:
+            first = min((pattern.index(char) for char in "*?[{" if char in pattern), default=len(pattern))
+            if first < len(pattern):
+                prefix = pattern[:first]
+                anchor = Path(prefix).parent if prefix and not prefix.endswith(("/", "\\")) else Path(prefix or root.anchor)
+                if anchor.is_absolute():
+                    anchor = anchor.resolve()
+                    if not root.is_relative_to(anchor) and not anchor.is_relative_to(root):
+                        continue
+                raise PermissionError("[Permission denied] Search overlaps a complex read-deny rule; choose a narrower permitted path")
+            denied = Path(pattern).expanduser()
+            if not denied.is_absolute():
+                continue  # evaluate 的路径规则只与绝对目标比较，精确相对规则不会命中。
+            denied = denied.resolve()
+            if not denied.is_relative_to(root):
+                continue
+            relative = denied.relative_to(root).as_posix()
+            escaped = "".join("\\" + char if char in "*?[]{}!\\" else char for char in relative)
+            exclusions.extend((f"!/{escaped}", f"!/{escaped}/**"))
+        return exclusions
+
     @staticmethod
     def _command_matches_allowlist(command: str, allowlist: list[str]) -> bool:
         """判断命令是否命中命令级白名单（前缀匹配，要求词边界）。

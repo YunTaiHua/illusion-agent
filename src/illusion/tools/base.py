@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 # 进度回调类型：接收进度消息文本和进度类型，返回 Awaitable。
 # 工具在执行过程中调用此回调上报中间状态，由 query.py 注入，
@@ -65,6 +65,28 @@ class ToolResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+class ToolInput(BaseModel):
+    """严格的内置工具输入：未知字段和隐式类型转换均在执行前拒绝。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+def format_input_error(tool_name: str, model: type[BaseModel], error: ValidationError) -> str:
+    """输出字段级纠正提示，不回显长 prompt 或把字符串 null 转为空值。"""
+    schema = model.model_json_schema().get("properties", {})
+    lines = [f"Invalid input for {tool_name}:"]
+    for issue in error.errors(include_url=False, include_input=True):
+        location = issue["loc"]
+        field = ".".join(str(part) for part in location) or "input"
+        message = issue["msg"]
+        field_schema = schema.get(str(location[0]), {}) if location else {}
+        nullable = any(part.get("type") == "null" for part in field_schema.get("anyOf", []))
+        if issue.get("input") == "null" and nullable:
+            message += '; omit this optional field or pass JSON null, not the string "null"'
+        lines.append(f"- {field}: {message}")
+    return "\n".join(lines)
+
+
 ToolInputT = TypeVar("ToolInputT", bound=BaseModel)
 
 
@@ -104,6 +126,11 @@ class BaseTool(ABC, Generic[ToolInputT]):
         """
         del arguments
         return False
+
+    def permission_path(self, arguments: ToolInputT, cwd: Path) -> Path | None:
+        """返回工具实际访问的路径；特殊搜索范围由工具实现统一解析。"""
+        del arguments, cwd
+        return None
 
     def to_api_schema(self) -> dict[str, Any]:
         """返回 Anthropic Messages API 期望的工具模式
