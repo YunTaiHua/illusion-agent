@@ -72,6 +72,8 @@ interface IllusionDesktopBridge {
     guestAttached: (tabId: string, webContentsId: number) => void;
     /** webview 卸载时回报（主进程清理映射；主进程发起的 close 无需回报） */
     guestClosed?: (tabId: string) => void;
+    /** 面板 guest 表面挂载数量（0 = 面板关闭）：0 时主进程导航不再等 attach */
+    setPanelSurfaces?: (count: number) => void;
   };
   /** 应用主题（light/dark/system）；经 nativeTheme 传播到内置浏览器 guest */
   setAppTheme?: (theme: 'light' | 'dark' | 'system') => Promise<void>;

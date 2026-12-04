@@ -29,6 +29,10 @@ from illusion.browser.playwright_backend import PlaywrightBackend
 
 logger = logging.getLogger(__name__)
 
+# 页面事件合并窗口：一次导航会连发 framenavigated/domcontentloaded/load，
+# 逐事件推送等于 3+ 次全量状态查询 + 截图；窗口内合并为一次
+PAGE_CHANGE_COALESCE_S = 0.1
+
 # 状态/画面事件回调：ws_host 注入，用于向右栏推送 browser_state / browser_frame
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
 FrameCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -60,6 +64,9 @@ class BrowserManager:
         self.on_state_change: StateCallback | None = None
         self.on_frame: FrameCallback | None = None
         self.on_progress: Callable[[str], Awaitable[None]] | None = None
+        # 页面事件合并：窗口内发生导航的 tab 集合 + 排水任务（见 _on_page_change）
+        self._pending_page_tabs: set[str] = set()
+        self._page_change_flush: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------
     # 后端与生命周期
@@ -105,6 +112,7 @@ class BrowserManager:
                     self._open = True
                 return self._backend
             backend = self._create_backend()
+            backend.on_page_change = self._on_page_change
             await backend.start()
             self._backend = backend
         if prewarm:
@@ -174,6 +182,9 @@ class BrowserManager:
             state = await backend.get_state()
         except BrowserCommandError:
             return
+        if not self._open or self._backend is not backend:
+            # 状态查询期间后端可能已被替换/关闭：过期状态不得打回前端
+            return
         payload: dict[str, Any] = {
             "open": True,
             "mode": backend.mode,
@@ -185,6 +196,30 @@ class BrowserManager:
             await self.on_state_change(payload)
         except Exception:
             logger.debug("[browser] state push failed", exc_info=True)
+
+    async def _on_page_change(self, tab_id: str) -> None:
+        """导航提交及 DOM 就绪都同步画面，包括导航工具已超时的晚到事件。
+
+        事件按 PAGE_CHANGE_COALESCE_S 合并：窗口内的多次事件只产生一次
+        状态推送与一次激活 tab 补拍（排水见 _flush_page_changes）。
+        """
+        self._pending_page_tabs.add(tab_id)
+        if self._page_change_flush is None or self._page_change_flush.done():
+            self._page_change_flush = asyncio.create_task(self._flush_page_changes())
+
+    async def _flush_page_changes(self) -> None:
+        """等合并窗口关闭后统一推送一次状态；激活 tab 在窗口内导航过才补拍。"""
+        await asyncio.sleep(PAGE_CHANGE_COALESCE_S)
+        tabs = self._pending_page_tabs
+        self._pending_page_tabs = set()
+        backend = self._backend
+        if not self._open or backend is None or not tabs:
+            return
+        await self.notify_state()
+        tab = await backend.get_active_tab()
+        # 激活 tab 已切走时跳过补拍：画面归属别的 tab，硬拍会串帧
+        if self._open and self._backend is backend and tab.id in tabs:
+            await self.capture_frame(tab.id)
 
     async def capture_frame(self, tab_id: str) -> None:
         """捕获一帧并缓存 + 推送（右栏可视化数据源）。
@@ -211,6 +246,9 @@ class BrowserManager:
             "title": active.title if active else "",
             "jpeg_base64": base64.b64encode(shot.data).decode("ascii"),
         }
+        if not self._open or self._backend is not backend:
+            # 捕获期间后端可能已被替换/关闭：过期帧不得覆盖新会话画面
+            return
         self.last_frame = frame
         if self.on_frame is not None:
             try:
@@ -289,7 +327,8 @@ class BrowserManager:
         elif kind == "dblclick":
             await backend.click(tab_id, x=x, y=y, double=True)
         elif kind == "scroll":
-            await backend.scroll(tab_id, x, y, dx, dy)  # 无效时抛错（面板报错提示）
+            # 人类滚轮输入：边界/不可滚动是正常无操作，不走工具级校验
+            await backend.wheel(tab_id, x, y, dx, dy)
         elif kind == "key":
             if not key:
                 raise BrowserCommandError("key interaction requires a key name")

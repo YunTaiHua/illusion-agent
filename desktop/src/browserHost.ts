@@ -29,6 +29,8 @@ interface TabEntry {
   url: string;
   title: string;
   active: boolean;
+  domReady: boolean;
+  loadError: string | null;
   /** 创建时刻：pending（未 attach）条目超时由 getState 清理 */
   createdAt: number;
 }
@@ -51,6 +53,8 @@ export interface BrowserHost {
   getTabs(): Array<{ id: string; url: string }>
   /** 渲染进程 tab 关闭回调（清理映射） */
   removeGuest(tabId: string): void;
+  /** 渲染进程当前挂载的 guest 表面数量（0 = 面板关闭，guest 无法 attach） */
+  setPanelSurfaces(count: number): void;
   /** guest 内 window.open 转化的新 tab（不开 OS 窗口，走内置多开） */
   openTabFromGuest(url: string): void;
   /** 关闭控制服务器 */
@@ -116,12 +120,88 @@ const STITCH_RESTORE_SCRIPT =
 
 /** Attach 等待超时（渲染进程创建 webview 的往返） */
 const ATTACH_TIMEOUT_MS = 8000;
-/** 导航 settle 超时：
- *  超时返回结构化错误而非悬挂——Python 侧 HTTP 超时（35s）必须永远等不到，
- *  否则报出来的是 "bridge unreachable" 而不是真实原因 */
-const NAVIGATE_TIMEOUT_MS = 10000;
-/** ERR_ABORTED 后确认新 document 已提交的轮询窗口 */
-const ABORTED_CONFIRM_TIMEOUT_MS = 500;
+/** 与托管端统一等 DOMContentLoaded；桥接 HTTP 45s 预算覆盖 attach + 导航。 */
+const NAVIGATE_TIMEOUT_MS = 30000;
+
+/** 工具滚动探针（与托管端 illusion/browser/playwright_backend.py 的
+ *  SCROLL_OBSERVER_SCRIPT 逐字同源，漂移由快照同步测试拦截）：采集命中点
+ *  容器链的滚动基线，read 校验位移并对偏差补差，fallback 在原生滚轮
+ *  无效时按容器能力逐级滚动。 */
+const SCROLL_OBSERVER_SCRIPT = String.raw`
+(point) => {
+  const targets = [];
+  const seen = new Set();
+  const collect = (doc, x, y) => {
+    let el = doc.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    if (el && el.tagName === 'IFRAME') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (el.contentDocument) collect(el.contentDocument, x - rect.left - el.clientLeft, y - rect.top - el.clientTop);
+      } catch { /* cross-origin frames remain native-wheel only */ }
+    }
+    while (el) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        targets.push({ el, x: el.scrollLeft, y: el.scrollTop, root: el === doc.scrollingElement });
+      }
+      el = el.parentElement || el.getRootNode().host;
+    }
+    const root = doc.scrollingElement;
+    if (root && !seen.has(root)) {
+      seen.add(root);
+      targets.push({ el: root, x: root.scrollLeft, y: root.scrollTop, root: true });
+    }
+  };
+  collect(document, point.x, point.y);
+  const findChanged = () => targets.find(t => t.el.isConnected && (
+    (point.dx !== 0 && Math.abs(t.el.scrollLeft - t.x) > 0.5) ||
+    (point.dy !== 0 && Math.abs(t.el.scrollTop - t.y) > 0.5)
+  ));
+  const peek = () => {
+    const changed = findChanged();
+    const target = changed || targets[0];
+    return { moved: !!changed, x: target ? target.el.scrollLeft : 0, y: target ? target.el.scrollTop : 0 };
+  };
+  // 滚轮换算（Electron 原生 delta、平滑滚动动画）不一定等于请求的像素数：
+  // 命中容器后按"请求位移 − 实际位移"补差，让工具语义始终是移动 N 像素。
+  const read = async () => {
+    for (let round = 0; round < 4; round += 1) {
+      await new Promise((resolve) => setTimeout(resolve, round === 0 ? 120 : 80));
+      const changed = findChanged();
+      if (!changed) return peek();
+      const remX = point.dx - (changed.el.scrollLeft - changed.x);
+      const remY = point.dy - (changed.el.scrollTop - changed.y);
+      if (Math.abs(remX) <= 0.5 && Math.abs(remY) <= 0.5) break;
+      changed.el.scrollBy({ left: remX, top: remY, behavior: 'instant' });
+    }
+    return peek();
+  };
+  const fallback = async () => {
+    for (const t of targets) {
+      if (!t.el.isConnected) continue;
+      const style = t.el.ownerDocument.defaultView.getComputedStyle(t.el);
+      const scrollX = t.root || /auto|scroll|overlay/.test(style.overflowX);
+      const scrollY = t.root || /auto|scroll|overlay/.test(style.overflowY);
+      const canX = scrollX && (point.dx < 0 ? t.el.scrollLeft > 0 : point.dx > 0 && t.el.scrollLeft + t.el.clientWidth < t.el.scrollWidth);
+      const canY = scrollY && (point.dy < 0 ? t.el.scrollTop > 0 : point.dy > 0 && t.el.scrollTop + t.el.clientHeight < t.el.scrollHeight);
+      if (canX || canY) {
+        t.el.scrollBy({ left: canX ? point.dx : 0, top: canY ? point.dy : 0, behavior: 'instant' });
+        return read();
+      }
+      if ((point.dx && scrollX && /contain|none/.test(style.overscrollBehaviorX)) ||
+          (point.dy && scrollY && /contain|none/.test(style.overscrollBehaviorY))) break;
+    }
+    return read();
+  };
+  return { read, fallback };
+}
+`;
+
 /** 单帧捕获上限（新 guest 冷合成 + 一次重试的预算） */
 const CAPTURE_TIMEOUT_MS = 15000;
 
@@ -130,6 +210,9 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
   const tabs = new Map<string, TabEntry>();
   let tabCounter = 0;
   let activeTabId: string | null = null;
+  // 渲染层挂载的 guest 表面数量：为 0 时 attach 不可能发生（面板关闭），
+  // 导航 await 直接跳过等待，避免每次工具调用白等 8 秒。
+  let panelSurfaces = 0;
   const viewport = { ...DEFAULT_VIEWPORT };
 
   // ---- tab 指令 → 渲染进程 ----
@@ -178,14 +261,29 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
     entry.webContentsId = webContentsId;
     const wc = getWebContents(entry);
     if (wc) {
+      wc.on('did-start-navigation', (_e, _url, inPlace, mainFrame) => {
+        if (mainFrame && !inPlace) { entry.domReady = false; entry.loadError = null; }
+      });
+      wc.on('dom-ready', () => { entry.domReady = true; });
+      wc.on('did-fail-load', (_e, code, description, _url, mainFrame) => {
+        if (mainFrame && code !== -3) entry.loadError = `${description} (${code})`;
+      });
       wc.on('did-navigate', (_e, url) => { entry.url = url; });
-      wc.on('did-navigate-in-page', (_e, url) => { entry.url = url; });
+      wc.on('did-navigate-in-page', (_e, url, isMainFrame) => {
+        entry.url = url;
+        // 主帧页内导航 = 页面已自愈（SPA 接管失败后的恢复），清陈旧 loadError
+        if (isMainFrame) entry.loadError = null;
+      });
       wc.on('page-title-updated', (_e, title) => { entry.title = title; });
     }
   };
 
   const removeGuest = (tabId: string): void => {
     tabs.delete(tabId);
+  };
+
+  const setPanelSurfaces = (count: number): void => {
+    panelSurfaces = Math.max(0, Math.floor(count));
   };
 
   /** guest 内 window.open/target=_blank 的落点：不开 OS 窗口，新建内置 tab
@@ -195,7 +293,7 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
     tabCounter += 1;
     const tabId = `t${tabCounter}`;
     const entry: TabEntry = {
-      id: tabId, webContentsId: null, url, title: '', active: true, createdAt: Date.now(),
+      id: tabId, webContentsId: null, url, title: '', active: true, domReady: false, loadError: null, createdAt: Date.now(),
     };
     tabs.set(tabId, entry);
     for (const other of tabs.values()) other.active = other.id === tabId;
@@ -302,12 +400,17 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
 
   /** 观察/交互 op 用的等待版 requireWc：guest 尚未 attach（建 tab 与渲染层
    *  挂载之间的窗口）时等待而非立即失败——agent 工具调用不再因时序全瘫。
-   *  超时仍抛错（面板确实关闭时快失败）。 */
+   *  面板关闭（guest 表面数量 0）时 attach 不可能发生，立即快失败；
+   *  面板已挂载但等不到时也抛错（快失败不悬挂）。 */
   const awaitWc = async (tabId: string | undefined): Promise<WebContents> => {
     const id: string = tabId ? String(tabId) : "";
     const entry = id ? tabs.get(id) : null;
     if (!entry) throw new Error(`Unknown tab: ${id || "(none)"}`);
     if (entry.webContentsId == null) {
+      if (panelSurfaces === 0) {
+        throw new Error(`Tab ${id} guest is not attached (browser panel is closed) `
+          + '— reopen the browser panel to resume this tab');
+      }
       try {
         await waitForAttach(id, ATTACH_TIMEOUT_MS);
       } catch {
@@ -323,6 +426,15 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
   function dispatchMouseClick(wc: WebContents, x: number, y: number, clickCount: number): void {
     wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount });
     wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount });
+  }
+
+  function dispatchWheel(wc: WebContents, payload: Record<string, unknown>): void {
+    // Electron 正 delta 向上/左，Web/Playwright 正 delta 向下/右。
+    wc.sendInputEvent({
+      type: 'mouseWheel', x: Number(payload.x ?? 0), y: Number(payload.y ?? 0),
+      deltaX: -Number(payload.dx ?? 0), deltaY: -Number(payload.dy ?? 0),
+      canScroll: true, hasPreciseScrollingDeltas: true,
+    });
   }
 
   function dispatchKey(wc: WebContents, key: string): void {
@@ -366,44 +478,59 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
     return named[key.toLowerCase()] ?? key;
   }
 
-  function settledDomReady(wc: WebContents, timeoutMs?: number): Promise<void> {
-    return new Promise((resolve) => {
-      let timer: NodeJS.Timeout | null = null;
-      const done = () => {
-        if (timer) clearTimeout(timer);
-        wc.removeListener('dom-ready', done);
-        resolve();
+  /** 导航就绪等待：以 dom-ready / 页内提交为成功信号，主帧加载失败
+   *  （did-fail-load，忽略 -3 中止）即时拒绝，超时给出结构化错误而非悬挂
+   *  （Python 侧桥接 HTTP 预算必须永远等不到）。action 为发起导航的原子
+   *  操作（loadURL/reload/goBack...），其非 ERR_ABORTED 失败直接拒绝——
+   *  重定向链/SPA 接管导致的中止由后续 DOM 就绪确认成功。 */
+  function navigationReady(
+    wc: WebContents, tabId: string, action?: () => void | Promise<void>,
+    timeoutMs = NAVIGATE_TIMEOUT_MS,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const entry = tabs.get(tabId);
+      if (action && entry) { entry.domReady = false; entry.loadError = null; }
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        wc.removeListener('dom-ready', ready);
+        wc.removeListener('did-navigate-in-page', inPage);
+        wc.removeListener('did-fail-load', failed);
+        wc.removeListener('destroyed', destroyed);
+        if (error) reject(error); else resolve();
       };
-      if (timeoutMs != null) timer = setTimeout(done, timeoutMs);
-      if (wc.isLoading()) {
-        wc.on('dom-ready', done);
-      } else {
-        done();
-      }
-    });
-  }
-
-  /** ERR_ABORTED 导航的"已提交"确认：重定向链/SPA 接管会让 loadURL 以 ERR_ABORTED reject，但新
-   *  document 已在加载。短轮询确认 URL 已离开原址（或加载已结束）即认定
-   *  成功——不能把已成功导航的页面回报成硬失败。 */
-  function confirmNavigationCommitted(wc: WebContents, previousUrl: string): Promise<boolean> {
-    return new Promise((resolve) => {
-      const start = Date.now();
-      const check = () => {
-        let committed = false;
+      const ready = () => finish(entry?.loadError ? new Error(`Navigation failed: ${entry.loadError}`) : undefined);
+      const inPage = (_e: Electron.Event, _url: string, mainFrame: boolean) => { if (mainFrame) finish(); };
+      const failed = (_e: Electron.Event, code: number, description: string, _url: string, mainFrame: boolean) => {
+        if (mainFrame && code !== -3) finish(new Error(`Navigation failed: ${description} (${code})`));
+      };
+      const destroyed = () => finish(new Error('Navigation failed: tab was closed'));
+      const timer = setTimeout(() => finish(new Error(
+        `Navigation timed out after ${timeoutMs}ms waiting for domcontentloaded; the page may still be loading. Run browser_snapshot to inspect its current state.`,
+      )), timeoutMs);
+      wc.on('dom-ready', ready);
+      wc.on('did-navigate-in-page', inPage);
+      wc.on('did-fail-load', failed);
+      wc.on('destroyed', destroyed);
+      if (action) {
         try {
-          committed = wc.getURL() !== previousUrl || !wc.isLoading();
-        } catch {
-          resolve(false);
-          return;
+          Promise.resolve(action()).catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            // 重定向/被接管的导航可能中止旧请求；只有后续 DOM 就绪才算成功。
+            if (!message.includes('ERR_ABORTED') && !message.includes('(-3)')) finish(new Error(message));
+          });
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
         }
-        if (committed || Date.now() - start > ABORTED_CONFIRM_TIMEOUT_MS) {
-          resolve(committed);
-          return;
-        }
-        setTimeout(check, 25);
-      };
-      check();
+      } else if (entry?.loadError) {
+        finish(new Error(`Navigation failed: ${entry.loadError}`));
+      } else if (entry?.domReady || !wc.isLoading()) {
+        // domReady 直判；未在加载（空闲 about:blank 等）恢复旧 settledDomReady
+        // 的立即返回语义，避免 dom-ready 早于监听注册时白等满超时
+        finish();
+      }
     });
   }
 
@@ -427,11 +554,48 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
    *  Python 侧 HTTP 超时（同 NAVIGATE_TIMEOUT_MS 的注释原则）。 */
   const JS_EVAL_TIMEOUT_MS = 10000;
 
+  /** 加载期 JS 求值：Electron 的 executeJavaScript 会挂起直到页面加载完成，
+   *  被挂住的脚本会让快照/求值一直等到超时（画面其实早已可用）。加载中改走
+   *  CDP Runtime.evaluate——它不受该语义限制；调试器被占用时调用方回退。 */
+  async function cdpEval(wc: WebContents, script: string, timeoutMs: number): Promise<any> {
+    const dbg = wc.debugger;
+    const attachedHere = !dbg.isAttached();
+    if (attachedHere) dbg.attach('1.3');
+    try {
+      const reply = await withTimeout(
+        dbg.sendCommand('Runtime.evaluate', {
+          expression: script, returnByValue: true, awaitPromise: true,
+        }) as Promise<{
+          result?: { value?: unknown };
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
+        }>,
+        timeoutMs, 'cdp evaluate',
+      );
+      const failure = reply.exceptionDetails;
+      if (failure) {
+        throw new Error(failure.exception?.description ?? failure.text ?? 'Evaluation failed');
+      }
+      return reply.result?.value;
+    } finally {
+      if (attachedHere) {
+        try { dbg.detach(); } catch { /* 销毁竞态忽略 */ }
+      }
+    }
+  }
+
   /** executeJavaScript 带超时（普通页面交互 op 共用；pickScript 自带
    *  180s 预算、不走此包装）。返回 any 与 executeJavaScript 签名对齐：
    *  页面脚本的返回结构由调用点各自收窄 */
+  function evalJs(wc: WebContents, script: string, timeoutMs: number, userGesture = false): Promise<any> {
+    if (wc.isLoadingMainFrame()) {
+      return cdpEval(wc, script, timeoutMs).catch(() =>
+        withTimeout(wc.executeJavaScript(script, userGesture), timeoutMs, 'executeJavaScript'));
+    }
+    return withTimeout(wc.executeJavaScript(script, userGesture), timeoutMs, 'executeJavaScript');
+  }
+
   function execJs(wc: WebContents, script: string, userGesture = false): Promise<any> {
-    return withTimeout(wc.executeJavaScript(script, userGesture), JS_EVAL_TIMEOUT_MS, 'executeJavaScript');
+    return evalJs(wc, script, JS_EVAL_TIMEOUT_MS, userGesture);
   }
 
   /** 视口捕获（invalidate 促帧 + 限时）：普通截图与拼接条带共用 */
@@ -451,6 +615,9 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
     wc: WebContents,
   ): Promise<{ jpegBase64?: string; error?: string }> {
     const dbg = wc.debugger;
+    // 调试器被占用（加载页 cdpEval 正持会话/DevTools 已打开）时跳过单帧
+    // 路径，让调用方走逐屏拼接兜底——无条件 attach 会抛错打断对方会话。
+    if (dbg.isAttached()) return { error: 'full-page capture: debugger busy' };
     dbg.attach('1.3');
     try {
       try {
@@ -647,7 +814,7 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
       // 也不再依赖"attach 完成才能开始加载"的竞速。
       const entry: TabEntry = {
         id: tabId, webContentsId: null, url: hasUrl ? url : 'about:blank',
-        title: '', active: true, createdAt: Date.now(),
+        title: '', active: true, domReady: false, loadError: null, createdAt: Date.now(),
       };
       tabs.set(tabId, entry);
       for (const other of tabs.values()) other.active = other.id === tabId;
@@ -656,9 +823,17 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
       // waitLoad（工具路径）：等 guest attach + dom-ready 后带真实 url/title
       // 返回——调用方（browser_navigate）拿到的是已加载完成的状态。
       if (hasUrl && waitLoad) {
-        await waitForAttach(tabId).catch(() => undefined);
+        // 面板尚未挂载（重启后首次导航、预览关闭）时 guest 无法 attach：这里
+        // 不能判失败——状态推送会触发渲染层挂载，届时按 entry.url 首挂加载。
+        // 已知面板关闭时直接跳过等待（否则每次导航白等满 8 秒）。
+        if (panelSurfaces > 0) {
+          await waitForAttach(tabId, ATTACH_TIMEOUT_MS).catch(() => undefined);
+        }
         const wc = entry.webContentsId != null ? getWebContents(entry) : null;
-        if (wc) await settledDomReady(wc, 10000).catch(() => undefined);
+        if (wc) {
+          await navigationReady(wc, tabId);
+          await refreshTitle(wc, tabId);
+        }
         const settled = tabs.get(tabId);
         if (settled) return { tab: tabInfo({ ...settled, url: wc ? safeGetUrl(wc) || settled.url : settled.url }) };
       }
@@ -712,63 +887,67 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
       const tabId = String(payload.tabId ?? '');
       const url = String(payload.url ?? 'about:blank');
       // 等待 guest attach（渲染层建 guest + did-attach 回报）；pending tab
-      // 在此等待而非报错。等不到再抛，快失败不长时间挂起。
+      // 先在其中等待。等不到说明面板尚未挂载——不判失败。
       const entry0 = tabs.get(tabId);
       if (!entry0) throw new Error(`Unknown tab: ${tabId}`);
+      // 乐观登记目标 URL：未挂载的 guest 稍后按它首次加载；已 attach 的
+      // 导航失败时再从真实页面同步，不能假定失败意味着没有提交。
+      const previousUrl = entry0.url;
+      entry0.url = url;
       if (entry0.webContentsId == null) {
+        if (panelSurfaces === 0) return { tab: tabInfo({ ...entry0, url }) };
         try {
           await waitForAttach(tabId, ATTACH_TIMEOUT_MS);
         } catch {
-          throw new Error(`Tab ${tabId} guest is not ready (browser panel may be closed)`);
+          return { tab: tabInfo({ ...entry0, url }) };
         }
       }
       const wc = requireWc(tabId);
-      // settleNavigation 语义：loadURL 带 10s 上限，超时返回结构化
-      // 错误（Python 侧永远不该等到自己的 HTTP 超时——那会变成假象的
-      // "bridge unreachable"）。等待完整 load 事件（≥ domcontentloaded，
-      // 与工具契约一致）；ERR_ABORTED 按已提交确认兜底。
-      const previousUrl = safeGetUrl(wc);
-      try {
-        await withTimeout(wc.loadURL(url), NAVIGATE_TIMEOUT_MS, 'Navigation');
-      } catch (exc) {
-        const message = exc instanceof Error ? exc.message : String(exc);
-        if (message.includes('ERR_ABORTED') || message.includes('(-3)')) {
-          if (await confirmNavigationCommitted(wc, previousUrl)) {
-            activateTab(tabId);
-            await refreshTitle(wc, tabId);
-            const entryOk = tabs.get(tabId);
-            return { tab: entryOk ? tabInfo({ ...entryOk, url: safeGetUrl(wc) }) : null };
-          }
-        }
-        throw exc;
-      }
-      // 导航到哪个 tab，agent 的工作面就在哪个 tab：置为 active 并通知
-      // 渲染层显示它——否则坐标点击/截图的目标页与显示页错位（隐藏 guest
-      // 收不到输入事件，画面层也看不到新页面）
+      // 超时后仍保持真实目标 tab 激活，工具的 finally 可同步当前页面。
       activateTab(tabId);
+      try {
+        await navigationReady(wc, tabId, () => wc.loadURL(url));
+      } catch (error) {
+        // 等待 DOM 就绪超时并不撤销已提交导航。读取浏览器实际 URL：
+        // 未提交的硬失败自然仍是旧 URL，已提交/重定向则保留真正的新页面。
+        entry0.url = safeGetUrl(wc) || previousUrl;
+        throw error;
+      }
       await refreshTitle(wc, tabId);
       const entry = tabs.get(tabId);
       return { tab: entry ? tabInfo({ ...entry, url: safeGetUrl(wc) }) : null };
     },
     async reload(payload) {
-      const wc = requireWc(payload.tabId ? String(payload.tabId) : undefined);
-      await withTimeout(
-        new Promise<void>((resolve) => { wc.once('did-finish-load', resolve); wc.reload(); }),
-        NAVIGATE_TIMEOUT_MS, 'reload',
-      );
-      return {};
+      const tabId = String(payload.tabId ?? '');
+      const wc = await awaitWc(tabId);
+      await navigationReady(wc, tabId, () => wc.reload());
+      await refreshTitle(wc, tabId);
+      const entry = tabs.get(tabId);
+      return { tab: entry ? tabInfo(entry) : null };
     },
     async goBack(payload) {
-      const wc = requireWc(payload.tabId ? String(payload.tabId) : undefined);
-      if (wc.navigationHistory?.canGoBack()) wc.navigationHistory.goBack();
-      else if (wc.canGoBack()) wc.goBack();
-      return {};
+      const tabId = String(payload.tabId ?? '');
+      const wc = await awaitWc(tabId);
+      if (wc.navigationHistory?.canGoBack() || wc.canGoBack()) {
+        await navigationReady(wc, tabId, () => {
+          if (wc.navigationHistory) wc.navigationHistory.goBack(); else wc.goBack();
+        });
+      }
+      await refreshTitle(wc, tabId);
+      const entry = tabs.get(tabId);
+      return { tab: entry ? tabInfo(entry) : null };
     },
     async goForward(payload) {
-      const wc = requireWc(payload.tabId ? String(payload.tabId) : undefined);
-      if (wc.navigationHistory?.canGoForward()) wc.navigationHistory.goForward();
-      else if (wc.canGoForward()) wc.goForward();
-      return {};
+      const tabId = String(payload.tabId ?? '');
+      const wc = await awaitWc(tabId);
+      if (wc.navigationHistory?.canGoForward() || wc.canGoForward()) {
+        await navigationReady(wc, tabId, () => {
+          if (wc.navigationHistory) wc.navigationHistory.goForward(); else wc.goForward();
+        });
+      }
+      await refreshTitle(wc, tabId);
+      const entry = tabs.get(tabId);
+      return { tab: entry ? tabInfo(entry) : null };
     },
     async click(payload) {
       const wc = await awaitWc(payload.tabId ? String(payload.tabId) : undefined);
@@ -956,33 +1135,32 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
       }
       return {};
     },
+    /** 人类滚轮输入（原生 wheel）：边界/不可滚动为正常无操作，无校验。 */
+    async wheel(payload) {
+      const wc = await awaitWc(payload.tabId ? String(payload.tabId) : undefined);
+      dispatchWheel(wc, payload);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return {};
+    },
+    /** 工具滚动：命中点容器链校验 + 补差；完全无效时报错（不留假成功）。 */
     async scroll(payload) {
       const wc = await awaitWc(payload.tabId ? String(payload.tabId) : undefined);
-      const dx = Number(payload.dx ?? 0);
-      const dy = Number(payload.dy ?? 0);
-      const readPos = () => execJs(wc, '(() => ({ x: window.scrollX, y: window.scrollY }))()', false);
-      const moved = (a: { x: number; y: number }, b: { x: number; y: number }) =>
-        Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5;
-      const before = await readPos();
-      // 原生滚轮优先：可作用于光标下的内嵌滚动容器。但 Electron 滚轮 delta
-      // 的符号与幅度遵循平台原生约定（Windows 正值=向上），与 Web 约定相反
-      // 且随页面缩放失真——滚完后按"请求位移 − 实际位移"用 scrollBy 精确
-      // 补差，方向与落点由确定性路径锁定，不依赖滚轮符号约定
-      wc.sendInputEvent({ type: 'mouseWheel', x: Number(payload.x ?? 0), y: Number(payload.y ?? 0), deltaX: dx, deltaY: dy });
-      await new Promise((r) => setTimeout(r, 150));
-      let after = await readPos();
-      const remX = dx - (after.x - before.x);
-      const remY = dy - (after.y - before.y);
-      if (Math.abs(remX) > 0.5 || Math.abs(remY) > 0.5) {
-        await execJs(wc, `window.scrollBy(${remX}, ${remY})`, false);
-        await new Promise((r) => setTimeout(r, 100));
-        after = await readPos();
+      const point = { x: Number(payload.x ?? 0), y: Number(payload.y ?? 0), dx: Number(payload.dx ?? 0), dy: Number(payload.dy ?? 0) };
+      const key = JSON.stringify(`__illusion_scroll_${crypto.randomBytes(12).toString('hex')}`);
+      await execJs(wc, `window[${key}] = (${SCROLL_OBSERVER_SCRIPT})(${JSON.stringify(point)}); 1`, false);
+      try {
+        dispatchWheel(wc, payload);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        let after = await execJs(wc, `window[${key}].read()`, false);
+        if (!after.moved) after = await execJs(wc, `window[${key}].fallback()`, false);
+        if (!after.moved) {
+          const direction = Math.abs(point.dx) >= Math.abs(point.dy) ? 'horizontal' : 'vertical';
+          throw new Error(`Scroll had no effect: the page did not move in the ${direction} direction (dx=${point.dx}, dy=${point.dy}); there is likely nothing to scroll here. Verify the page state with browser_snapshot instead of retrying.`);
+        }
+        return { note: `scrolled to (${Math.round(after.x)}, ${Math.round(after.y)})` };
+      } finally {
+        try { await execJs(wc, `delete window[${key}]`, false); } catch { /* navigation discarded the probe */ }
       }
-      if (!moved(before, after)) {
-        const direction = Math.abs(dx) >= Math.abs(dy) ? 'horizontal' : 'vertical';
-        throw new Error(`Scroll had no effect: the page did not move in the ${direction} direction (dx=${dx}, dy=${dy}); there is likely nothing to scroll here. Verify the page state with browser_snapshot instead of retrying.`);
-      }
-      return { note: `scrolled to (${Math.round(after.x)}, ${Math.round(after.y)})` };
     },
     async screenshot(payload) {
       const wc = await awaitWc(payload.tabId ? String(payload.tabId) : undefined);
@@ -1069,7 +1247,7 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
       try {
         // evaluate 走更宽的 25s 预算（仍短于 Python 侧 30s）：页面脚本可能
         // 合法地跑重活（大画布计算、慢 fetch 链），10s 交互上限会误杀
-        result = await withTimeout(wc.executeJavaScript(code, false), EVAL_TIMEOUT_MS, 'evaluate');
+        result = await evalJs(wc, code, EVAL_TIMEOUT_MS, false);
       } catch (exc) {
         // 整段脚本解析失败 = 语法错误：单独探测取具体 SyntaxError（探测用
         // new Function，严格 CSP 页面会拒绝——此时保留宿主通用消息）
@@ -1145,8 +1323,9 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
     async wait(payload) {
       const seconds = Math.max(0, Math.min(Number(payload.seconds ?? 0), 30));
       if (payload.load === true) {
-        const wc = requireWc(payload.tabId ? String(payload.tabId) : undefined);
-        await withTimeout(settledDomReady(wc), seconds * 1000 + 5000, 'wait load');
+        // 与其余观察 op 一致：面板关闭时快速失败而非等待
+        const wc = await awaitWc(payload.tabId ? String(payload.tabId) : undefined);
+        await navigationReady(wc, String(payload.tabId ?? ''), undefined, seconds * 1000);
       } else {
         await new Promise((r) => setTimeout(r, seconds * 1000));
       }
@@ -1215,6 +1394,7 @@ export function startBrowserHost(options: BrowserHostOptions): BrowserHost {
     getToken: () => token,
     registerGuest,
     removeGuest,
+    setPanelSurfaces,
     openTabFromGuest,
     getTabs(): Array<{ id: string; url: string }> {
       // 不过滤 attach 状态：窗口期内（create 已发、attach 未回）的 tab

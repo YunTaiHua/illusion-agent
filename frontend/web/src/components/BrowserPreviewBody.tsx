@@ -45,6 +45,10 @@ const ZOOM_OPTIONS = ['fit', '50', '75', '100', '125', '150', '200'] as const;
 type Zoom = (typeof ZOOM_OPTIONS)[number];
 /** Fit 画布内边距（与 p-4 一致） */
 const CANVAS_PADDING_PX = 16;
+/** 面板导航加载指示兜底：覆盖双端最长导航预算（30s）+ 状态往返余量 */
+const NAV_BUSY_TIMEOUT_MS = 35000;
+/** 滚轮 deltaMode=1（行模式）一格对应的像素；页模式（2）按视口高换算 */
+const WHEEL_LINE_HEIGHT_PX = 16;
 /** 自由尺寸初始视口：取后端默认逻辑视口（1280×720）——进画布即当前
  *  大小，而非手机的 393×852（进入时尺寸应符合直觉） */
 const DEFAULT_RESPONSIVE_SIZE = { width: 1280, height: 720 };
@@ -112,8 +116,11 @@ export default function BrowserPreviewBody({
   const startBusy = () => {
     setIsLoading(true);
     if (busyTimerRef.current) clearTimeout(busyTimerRef.current);
-    busyTimerRef.current = setTimeout(() => setIsLoading(false), 20000);
+    busyTimerRef.current = setTimeout(() => setIsLoading(false), NAV_BUSY_TIMEOUT_MS);
   };
+  useEffect(() => () => {
+    if (busyTimerRef.current) clearTimeout(busyTimerRef.current);
+  }, []);
   // 桌面内嵌 guest 直驱句柄（human 动作直调 webview 方法）
   const guestRef = useRef<BrowserGuestHandle | null>(null);
   // 自由尺寸模式
@@ -136,10 +143,11 @@ export default function BrowserPreviewBody({
   // 后端推送的导航失败（browser_state.error）
   useEffect(() => {
     setErrorMessage(browserState?.error ?? '');
+    if (browserState?.error) setIsLoading(false);
   }, [browserState?.error]);
 
   // 新画面帧到达 = 页面已加载完成（reload 同 URL 时 URL 不变，靠帧清 spinner，
-  // 否则刷新按钮旋转至 20s 超时才停）
+  // 否则刷新按钮旋转至 NAV_BUSY_TIMEOUT_MS 超时才停）
   useEffect(() => {
     if (frameSnapshot?.jpeg_base64) setIsLoading(false);
   }, [frameSnapshot?.jpeg_base64]);
@@ -397,6 +405,12 @@ export default function BrowserPreviewBody({
         />
       )}
 
+      {mode !== 'desktop' && errorMessage && frame && (
+        <div role="status" className="shrink-0 px-3 py-2 text-xs text-warning break-all">
+          {errorMessage}
+        </div>
+      )}
+
       {/* ============ 画面区 ============
           桌面模式：guest 层恒定挂载——条件分支里卸载它 = 销毁真实
           Chromium guest = 整个浏览器消失 + blink.mojom.Widget 拒绝。
@@ -479,6 +493,12 @@ export default function BrowserPreviewBody({
               <EmptyState lang={lang} starting={starting === true} />
             ) : null}
           </>
+        ) : errorMessage && !frame ? (
+          <LoadErrorState
+            lang={lang}
+            message={errorMessage}
+            onRetry={() => openUrl(activeTab?.url || addressValue)}
+          />
         ) : responsiveMode ? (
           <ResponsiveCanvas
             lang={lang}
@@ -1136,13 +1156,15 @@ function FrameCanvas({ lang, frame, viewportWidth, viewportHeight, pageUrl, send
         if (pos) sendRequest({ type: 'web_browser_interact', browser_action: 'dblclick', x: pos.x, y: pos.y });
       }}
       onWheel={(e) => {
-        if (pickMode) return;
+        if (pickMode || blank || (!e.deltaX && !e.deltaY)) return;
         const pos = pageCoords(e);
         if (!pos) return;
         e.preventDefault();
+        e.stopPropagation();
+        const unit = e.deltaMode === 1 ? WHEEL_LINE_HEIGHT_PX : e.deltaMode === 2 ? viewportHeight : 1;
         sendRequest({
           type: 'web_browser_interact', browser_action: 'scroll',
-          x: pos.x, y: pos.y, dx: e.deltaX, dy: e.deltaY,
+          x: pos.x, y: pos.y, dx: e.deltaX * unit, dy: e.deltaY * unit,
         });
       }}
       onKeyDown={onKeyDown}

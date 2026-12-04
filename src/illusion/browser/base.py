@@ -11,6 +11,7 @@ BrowserControlPort / BrowserCommand 契约：桌面版（Electron <webview> 桥�
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 
@@ -127,6 +128,10 @@ class BrowserBackend(ABC):
         - DesktopBridgeBackend：Electron 主进程 <webview> 控制服务器（桌面模式）
     """
 
+    # 页面导航/DOM 就绪回调（参数 tab_id）：托管端在页面事件时触发，manager
+    # 借此同步右栏状态与画面（含导航工具超时后的晚到加载）；None = 未接线
+    on_page_change: Callable[[str], Awaitable[None]] | None = None
+
     @property
     @abstractmethod
     def mode(self) -> str:
@@ -205,6 +210,10 @@ class BrowserBackend(ABC):
     @abstractmethod
     async def press_key(self, tab_id: str, key: str) -> None:
         """按下按键（Playwright 键名，如 Enter/ArrowDown/Control+a）。"""
+
+    @abstractmethod
+    async def wheel(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> None:
+        """转发人类滚轮输入；页面不可滚动或已到边界均为正常无操作。"""
 
     @abstractmethod
     async def scroll(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> str:

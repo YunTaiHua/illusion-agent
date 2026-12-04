@@ -153,13 +153,23 @@ class BrowserNavigateTool(BaseTool[BrowserNavigateInput]):
                 target = next(
                     (t for t in tabs if host and _url_hostname(t.url) == host), None
                 ) or next((t for t in tabs if t.active), None)
-            if target is None:
-                # 带 URL 建 tab 并等加载（桌面：create-with-url + dom-ready；
-                # 托管：page 创建后 goto），省去建完再 navigate 的二次加载
-                info = await backend.new_tab(url, wait_load=True)
-            else:
-                info = await backend.navigate(target.id, url)
-            # 推送 tab 状态（右栏 Tab 条/URL 栏同步）
+            try:
+                if target is None:
+                    info = await backend.new_tab(url, wait_load=True)
+                else:
+                    info = await backend.navigate(target.id, url)
+            except Exception:
+                # 超时不等于导航未提交：失败也按激活 tab 同步真实页面，
+                # 且同步失败不得掩盖原始导航错误（只记日志后原样上抛）。
+                try:
+                    await manager.notify_state()
+                    current = await backend.get_active_tab()
+                    await manager.panel_capture(current.id)
+                except Exception:
+                    logger.debug("[browser] post-navigation sync failed", exc_info=True)
+                raise
+            # 成功路径契约：info.id 即本次导航的目标 tab，补拍它而非激活 tab
+            #（未来若支持后台 tab 导航，激活 tab 可能是别的页面）。
             await manager.notify_state()
             await manager.panel_capture(info.id)
             return ToolResult(output=f"Navigated: {_tab_line(info)}")
@@ -507,7 +517,18 @@ class BrowserTabsTool(BaseTool[BrowserTabsInput]):
                 lines = [_tab_line(t) + (" (active)" if t.active else "") for t in tabs]
                 return ToolResult(output="Open tabs:\n" + "\n".join(lines))
             if action == "new":
-                info = await backend.new_tab(arguments.url)
+                try:
+                    info = await backend.new_tab(arguments.url, wait_load=True)
+                except Exception:
+                    # 与 browser_navigate 同语义：失败也按激活 tab 同步真实页面，
+                    # 且同步失败不得掩盖原始导航错误（只记日志后原样上抛）。
+                    try:
+                        await manager.notify_state()
+                        current = await backend.get_active_tab()
+                        await manager.panel_capture(current.id)
+                    except Exception:
+                        logger.debug("[browser] post-navigation sync failed", exc_info=True)
+                    raise
                 await manager.notify_state()
                 await manager.panel_capture(info.id)
                 return ToolResult(output=f"Opened new tab: {_tab_line(info)}")

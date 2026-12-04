@@ -2254,23 +2254,26 @@ class WebApiDispatcher:
         await manager.panel_close()
         await self._push_browser_state(manager)
 
-    async def _background_navigate(self, manager: Any, backend: Any, tab_id: str, url: str) -> None:
-        """后台完成面板导航（不阻塞串行 WS 分发循环）。
-
-        导航等待页面加载（桌面桥 loadURL 20s 超时 / 托管 goto），慢站点
-        （github.com 等在本机网络下 20-30s）会把串行循环卡死——期间拾取、
-        URL 栏、tab 状态全部无响应（"启动后长达一分钟不可用"的根因）。
-        导航改后台执行：完成后推状态 + 补拍；失败推 error 态。
-        """
+    async def _background_navigate(
+        self, manager: Any, backend: Any, tab_id: str, url: str = "", *, action: str = "navigate",
+    ) -> None:
+        """导航、刷新及历史切换不占用 WS 分发循环；失败也补推真实画面。"""
         from illusion.browser.base import BrowserCommandError
+        error = None
         try:
-            await backend.navigate(tab_id, url)
+            if action == "navigate":
+                await backend.navigate(tab_id, url)
+            else:
+                await getattr(backend, action)(tab_id)
         except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
-            await self._push_browser_state(manager, error=str(exc))
-            return
-        await self._push_browser_state(manager)
-        await manager.panel_capture(tab_id)
+            error = str(exc)
+            await self._emit(BackendEvent(type="error", message=error))
+        await self._push_browser_state(manager, error=error)
+        if manager.is_open:
+            try:
+                await manager.panel_capture(tab_id)
+            except BrowserCommandError:
+                pass
 
     async def handle_web_browser_navigate(self, request: FrontendRequest) -> None:
         """面板 URL 栏导航（后台执行：立即回执，不等待页面加载）。"""
@@ -2329,7 +2332,6 @@ class WebApiDispatcher:
 
     async def handle_web_browser_back(self, request: FrontendRequest) -> None:
         """面板后退（goBack）。"""
-        from illusion.browser.base import BrowserCommandError
         manager = self._browser_manager(request)
         if manager is None or not manager.is_open:
             return
@@ -2338,18 +2340,11 @@ class WebApiDispatcher:
         if not tab_id:
             tab = await backend.get_active_tab()
             tab_id = tab.id
-        try:
-            await backend.go_back(tab_id)
-        except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
-            await self._push_browser_state(manager, error=str(exc))
-            return
-        await self._push_browser_state(manager)
-        await manager.panel_capture(tab_id)
+        self._host._create_background_task(
+            self._background_navigate(manager, backend, tab_id, action="go_back"))
 
     async def handle_web_browser_forward(self, request: FrontendRequest) -> None:
         """面板前进（goForward）。"""
-        from illusion.browser.base import BrowserCommandError
         manager = self._browser_manager(request)
         if manager is None or not manager.is_open:
             return
@@ -2358,14 +2353,8 @@ class WebApiDispatcher:
         if not tab_id:
             tab = await backend.get_active_tab()
             tab_id = tab.id
-        try:
-            await backend.go_forward(tab_id)
-        except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
-            await self._push_browser_state(manager, error=str(exc))
-            return
-        await self._push_browser_state(manager)
-        await manager.panel_capture(tab_id)
+        self._host._create_background_task(
+            self._background_navigate(manager, backend, tab_id, action="go_forward"))
 
     async def handle_web_browser_pick_start(self, request: FrontendRequest) -> None:
         """启动网页元素拾取：向激活 tab 注入选择器脚本，用户点击/Esc 时返回。
@@ -2420,7 +2409,6 @@ class WebApiDispatcher:
 
     async def handle_web_browser_reload(self, request: FrontendRequest) -> None:
         """面板刷新（页面 reload，而非仅重拍截图）。"""
-        from illusion.browser.base import BrowserCommandError
         manager = self._browser_manager(request)
         if manager is None or not manager.is_open:
             return
@@ -2429,14 +2417,8 @@ class WebApiDispatcher:
         if not tab_id:
             tab = await backend.get_active_tab()
             tab_id = tab.id
-        try:
-            await backend.reload(tab_id)
-        except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
-            await self._push_browser_state(manager, error=str(exc))
-            return
-        await self._push_browser_state(manager)
-        await manager.panel_capture(tab_id)
+        self._host._create_background_task(
+            self._background_navigate(manager, backend, tab_id, action="reload"))
 
     async def handle_web_browser_devtools(self, request: FrontendRequest) -> None:
         """打开调试工具 ⋯ 菜单项；仅桌面桥支持）。"""

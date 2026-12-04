@@ -469,15 +469,82 @@ class TestPressKeySelectAllGuard:
 
 
 class TestScrollGuard:
-    def test_no_effect_error_present(self) -> None:
-        import inspect
+    @pytest.mark.parametrize("native_moved,fallback_moved", [(True, False), (False, True), (False, False)])
+    async def test_tool_checks_container_and_only_falls_back_when_needed(
+        self, native_moved, fallback_moved,
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend, SCROLL_OBSERVER_SCRIPT
+
+        probe = SimpleNamespace(
+            evaluate=AsyncMock(side_effect=[
+                {"moved": native_moved, "x": 0, "y": 100 if native_moved else 0},
+                {"moved": fallback_moved, "x": 0, "y": 100 if fallback_moved else 0},
+            ]),
+            dispose=AsyncMock(),
+        )
+        page = SimpleNamespace(evaluate_handle=AsyncMock(return_value=probe))
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        backend.wheel = AsyncMock()
+        if native_moved or fallback_moved:
+            assert await backend.scroll("t1", 640, 360, 0, 100) == "scrolled to (0, 100)"
+        else:
+            with pytest.raises(BrowserCommandError, match="Scroll had no effect"):
+                await backend.scroll("t1", 640, 360, 0, 100)
+        page.evaluate_handle.assert_awaited_once_with(
+            SCROLL_OBSERVER_SCRIPT, {"x": 640, "y": 360, "dx": 0, "dy": 100},
+        )
+        backend.wheel.assert_awaited_once_with("t1", 640, 360, 0, 100)
+        assert probe.evaluate.await_count == (1 if native_moved else 2)
+        probe.dispose.assert_awaited_once()
+
+    async def test_probe_is_released_when_wheel_fails(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
 
         from illusion.browser.playwright_backend import PlaywrightBackend
-        src = inspect.getsource(PlaywrightBackend.scroll)
-        # P1-3 修复契约：wheel→验证→scrollBy 兜底→无效报错
-        assert "Scroll had no effect" in src
-        assert "window.scrollBy" in src
-        assert "mouse.wheel" in src
+
+        probe = SimpleNamespace(dispose=AsyncMock())
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = SimpleNamespace(evaluate_handle=AsyncMock(return_value=probe))
+        backend.wheel = AsyncMock(side_effect=BrowserCommandError("Target page closed"))
+        with pytest.raises(BrowserCommandError, match="Target page closed"):
+            await backend.scroll("t1", 640, 360, 0, 100)
+        probe.dispose.assert_awaited_once()
+
+    async def test_panel_wheel_does_not_use_tool_guard(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.base import PageState
+
+        backend = SimpleNamespace(
+            get_state=AsyncMock(return_value=PageState(tabs=[TabInfo("t1", active=True)])),
+            wheel=AsyncMock(), scroll=AsyncMock(side_effect=BrowserCommandError("Scroll had no effect")),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        manager.capture_frame = AsyncMock()
+        await manager.interact("scroll", 20, 30, dy=100)
+        backend.wheel.assert_awaited_once_with("t1", 20, 30, 0.0, 100)
+        backend.scroll.assert_not_awaited()
+        manager.capture_frame.assert_awaited_once_with("t1")
+
+    async def test_panel_wheel_keeps_real_browser_errors(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = SimpleNamespace(
+            mouse=SimpleNamespace(move=AsyncMock(side_effect=RuntimeError("Target closed"))),
+        )
+        with pytest.raises(BrowserCommandError, match="Wheel failed: Target closed"):
+            await backend.wheel("t1", 20, 30, 0, 100)
 
 
 class TestEvaluateUndefined:
@@ -625,6 +692,258 @@ def asyncio_run(coro):  # 局部辅助：避免顶部再导 asyncio（文件已�
     import asyncio
 
     return asyncio.run(coro)
+
+
+class TestNavigationRecovery:
+    @pytest.mark.parametrize("new_tab", [False, True])
+    async def test_tool_timeout_synchronizes_state_and_frame(self, tmp_path, new_tab):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.tools.base import ToolExecutionContext
+        from illusion.tools.browser_tools import BrowserNavigateInput, BrowserNavigateTool
+
+        tab = TabInfo("t1", url="https://slow.example", active=True)
+        backend = SimpleNamespace(
+            list_tabs=AsyncMock(return_value=[tab]),
+            navigate=AsyncMock(side_effect=BrowserCommandError("Navigation timed out")),
+            new_tab=AsyncMock(side_effect=BrowserCommandError("Navigation timed out")),
+            get_active_tab=AsyncMock(return_value=tab),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        manager.notify_state = AsyncMock()
+        manager.panel_capture = AsyncMock()
+        result = await BrowserNavigateTool().execute(
+            BrowserNavigateInput(url=tab.url, new_tab=new_tab),
+            ToolExecutionContext(cwd=tmp_path, metadata={"browser_manager": manager}),
+        )
+        assert result.is_error and result.output == "Navigation timed out"
+        manager.notify_state.assert_awaited_once()
+        manager.panel_capture.assert_awaited_once_with("t1")
+
+    async def test_tabs_new_timeout_synchronizes_state_and_frame(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.tools.base import ToolExecutionContext
+        from illusion.tools.browser_tools import BrowserTabsInput, BrowserTabsTool
+
+        backend = SimpleNamespace(
+            new_tab=AsyncMock(side_effect=BrowserCommandError("Navigation timed out")),
+            get_active_tab=AsyncMock(return_value=TabInfo("t1", active=True)),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        manager.notify_state = AsyncMock()
+        manager.panel_capture = AsyncMock()
+        result = await BrowserTabsTool().execute(
+            BrowserTabsInput(action="new", url="https://slow.example"),
+            ToolExecutionContext(cwd=tmp_path, metadata={"browser_manager": manager}),
+        )
+        assert result.is_error and result.output == "Navigation timed out"
+        backend.new_tab.assert_awaited_once_with("https://slow.example", wait_load=True)
+        manager.notify_state.assert_awaited_once()
+        manager.panel_capture.assert_awaited_once_with("t1")
+
+    async def test_late_page_event_restores_state_and_frame(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.base import PageState
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        callbacks = {}
+        page = SimpleNamespace(main_frame=object(), on=lambda name, callback: callbacks.__setitem__(name, callback))
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        tab = TabInfo("t1", url="https://slow.example", active=True)
+        backend.get_state = AsyncMock(return_value=PageState(tabs=[tab]))
+        backend.get_active_tab = AsyncMock(return_value=tab)
+        manager = BrowserManager()
+        manager._backend = backend
+        manager._open = True
+        manager.on_state_change = AsyncMock()
+        manager.capture_frame = AsyncMock()
+        backend.on_page_change = manager._on_page_change
+        backend._watch_page("t1", page)
+        callbacks["framenavigated"](object())
+        assert not backend._page_tasks
+        callbacks["domcontentloaded"](page)
+        await asyncio.gather(*backend._page_tasks)
+        if manager._page_change_flush is not None:
+            await manager._page_change_flush
+        manager.on_state_change.assert_awaited_once()
+        manager.capture_frame.assert_awaited_once_with("t1")
+        manager.capture_frame.reset_mock()
+        manager._open = False
+        callbacks["load"](page)
+        await asyncio.gather(*backend._page_tasks)
+        if manager._page_change_flush is not None:
+            await manager._page_change_flush
+        manager.capture_frame.assert_not_awaited()
+
+    async def test_page_change_events_coalesce_into_single_push(self):
+        """窗口内连发多次页面事件只产生一次状态推送与一次补拍。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.base import PageState
+        from illusion.browser.manager import PAGE_CHANGE_COALESCE_S
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        callbacks = {}
+        page = SimpleNamespace(main_frame=object(), on=lambda name, callback: callbacks.__setitem__(name, callback))
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        tab = TabInfo("t1", url="https://slow.example", active=True)
+        backend.get_state = AsyncMock(return_value=PageState(tabs=[tab]))
+        backend.get_active_tab = AsyncMock(return_value=tab)
+        manager = BrowserManager()
+        manager._backend = backend
+        manager._open = True
+        manager.on_state_change = AsyncMock()
+        manager.capture_frame = AsyncMock()
+        backend.on_page_change = manager._on_page_change
+        backend._watch_page("t1", page)
+        callbacks["framenavigated"](object())
+        callbacks["domcontentloaded"](page)
+        callbacks["load"](page)
+        await asyncio.gather(*backend._page_tasks)
+        # 合并窗口内尚未推送（排水任务还在睡眠）
+        assert manager.on_state_change.await_count == 0
+        assert manager._page_change_flush is not None
+        await asyncio.wait_for(manager._page_change_flush, PAGE_CHANGE_COALESCE_S * 10)
+        manager.on_state_change.assert_awaited_once()
+        manager.capture_frame.assert_awaited_once_with("t1")
+
+    @pytest.mark.parametrize("action", ["navigate", "reload", "go_back", "go_forward"])
+    async def test_navigation_uses_same_dom_ready_budget(self, action):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend, NAVIGATE_TIMEOUT_MS
+
+        page = SimpleNamespace(url="https://slow.example", title=AsyncMock(return_value="Slow"))
+        method = "goto" if action == "navigate" else action
+        setattr(page, method, AsyncMock())
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        args = ("t1", page.url) if action == "navigate" else ("t1",)
+        await getattr(backend, action)(*args)
+        assert getattr(page, method).await_args.kwargs == {
+            "wait_until": "domcontentloaded", "timeout": NAVIGATE_TIMEOUT_MS,
+        }
+        assert NAVIGATE_TIMEOUT_MS == 30000
+
+    async def test_panel_capture_reads_composited_frame_without_dom_wait(self):
+        import base64
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        cdp = SimpleNamespace(send=AsyncMock(return_value={"data": base64.b64encode(b"jpeg").decode()}), detach=AsyncMock())
+        page = SimpleNamespace(context=SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp)), screenshot=AsyncMock())
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        shot = await backend.capture_panel_frame("t1")
+        assert shot.data == b"jpeg"
+        cdp.send.assert_awaited_once_with("Page.captureScreenshot", {
+            "format": "jpeg", "quality": 80, "captureBeyondViewport": False,
+        })
+        cdp.detach.assert_awaited_once()
+        page.screenshot.assert_not_awaited()
+
+    @pytest.mark.parametrize("full_page", [False, True])
+    async def test_screenshot_returns_composited_frame_without_font_wait(self, full_page):
+        import base64
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        async def send(method, _params=None):
+            if method == "Page.getLayoutMetrics":
+                return {"cssContentSize": {"width": 1280, "height": 2400}}
+            return {"data": base64.b64encode(b"frame").decode()}
+
+        cdp = SimpleNamespace(send=AsyncMock(side_effect=send), detach=AsyncMock())
+        page = SimpleNamespace(
+            context=SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp)),
+            screenshot=AsyncMock(side_effect=RuntimeError("waiting for fonts to load")),
+        )
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        shot = await backend.screenshot("t1", full_page=full_page)
+        assert shot.data == b"frame" and shot.mime == "image/jpeg"
+        page.screenshot.assert_not_awaited()
+        method, params = cdp.send.await_args.args
+        assert method == "Page.captureScreenshot"
+        assert params["captureBeyondViewport"] is full_page
+        if full_page:
+            assert params["clip"] == {"x": 0, "y": 0, "width": 1280.0, "height": 2400.0, "scale": 1}
+        else:
+            assert "clip" not in params
+        cdp.detach.assert_awaited_once()
+
+    async def test_screenshot_timeout_reports_no_composited_frame(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        async def never(*_):
+            await asyncio.sleep(30)
+
+        cdp = SimpleNamespace(send=AsyncMock(side_effect=never), detach=AsyncMock())
+        page = SimpleNamespace(context=SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp)))
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = page
+        with pytest.raises(BrowserCommandError, match="no composited frame within 15000ms"):
+            await backend._cdp_screenshot(page, full_page=False, timeout_ms=15000)
+        cdp.detach.assert_awaited_once()
+
+    @pytest.mark.parametrize("action", ["new_tab", "navigate", "reload", "go_back", "go_forward"])
+    async def test_desktop_navigation_http_budget_covers_attach_and_dom_ready(self, action):
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.desktop_bridge import DesktopBridgeBackend
+
+        backend = DesktopBridgeBackend()
+        backend._post = AsyncMock(return_value={"tab": {"id": "t1"}})
+        args = ("https://slow.example",) if action == "new_tab" else (
+            ("t1", "https://slow.example") if action == "navigate" else ("t1",)
+        )
+        await getattr(backend, action)(*args)
+        assert backend._post.await_args.kwargs["timeout"] == 45.0
+
+    async def test_panel_capture_detaches_when_capture_fails(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        cdp = SimpleNamespace(send=AsyncMock(side_effect=RuntimeError("Not ready")), detach=AsyncMock())
+        backend = PlaywrightBackend()
+        backend._pages["t1"] = SimpleNamespace(context=SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp)))
+        assert await backend.capture_panel_frame("t1") is None
+        cdp.detach.assert_awaited_once()
+
+    async def test_browser_close_cancels_page_pushes(self):
+        import asyncio
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        backend = PlaywrightBackend()
+        pending = asyncio.create_task(asyncio.Event().wait())
+        backend._page_tasks.add(pending)
+        await backend.aclose()
+        assert pending.cancelled()
+        assert not backend._page_tasks
 
 
 class TestPlanModeBlocksBrowserInteractions:

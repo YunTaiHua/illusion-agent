@@ -308,6 +308,10 @@ app.whenReady().then(async () => {
   // 注入后端 env，Python 侧 desktop_bridge 据此驱动渲染进程的 <webview> guest。
   // 必须在 Backend.start 之前完成（后端启动时读取 env 决定后端模式）。
   browserHost = startBrowserHost({ getWindow: () => mainWindow });
+  // 渲染进程崩溃/重载会静默丢弃 BrowserGuestSurface 的卸载回报：面板表面
+  // 计数清零（重载完成后由挂载回报 setPanelSurfaces 恢复），导航退回旧
+  // 等待语义而非永远走"面板关闭"快速路径
+  mainWindow.webContents.on('render-process-gone', () => browserHost?.setPanelSurfaces(0));
   try {
     await browserHost.ready;
   } catch (e) {
@@ -450,6 +454,12 @@ ipcMain.on('browser-guest-attached', (_event, tabId: unknown, webContentsId: unk
 });
 ipcMain.on('browser-guest-closed', (_event, tabId: unknown) => {
   if (typeof tabId === 'string') browserHost?.removeGuest(tabId);
+});
+// 面板 guest 表面挂载数量：0 = 面板关闭，导航不再空等 attach
+ipcMain.on('browser-panel-surfaces', (event, count: unknown) => {
+  // 仅接受主窗口自身回报：其它 sender 不得归零全局面板计数
+  if (mainWindow && event.sender !== mainWindow.webContents) return;
+  if (typeof count === 'number') browserHost?.setPanelSurfaces(count);
 });
 
 // ========== 自动更新 IPC（preload 暴露 updater 桥，渲染进程顶栏图标调用） ==========

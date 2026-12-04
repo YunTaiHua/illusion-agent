@@ -844,6 +844,42 @@ class TestBrowserPickAndTabsHandlers:
         backend.navigate.assert_not_awaited()
         dispatcher._host._create_background_task.assert_called_once()
 
+    @pytest.mark.parametrize("action", ["navigate", "reload", "go_back", "go_forward"])
+    async def test_navigation_failure_still_pushes_current_frame(self, tmp_path, action):
+        from illusion.browser.base import BrowserCommandError, PageState
+
+        manager = MagicMock()
+        manager.is_open = True
+        manager.panel_capture = AsyncMock()
+        backend = MagicMock(mode="managed")
+        setattr(backend, action, AsyncMock(side_effect=BrowserCommandError("Navigation timed out")))
+        backend.get_state = AsyncMock(return_value=PageState(tabs=[
+            TabInfo(id="t1", url="https://slow.example", active=True),
+        ]))
+        manager.ensure_started = AsyncMock(return_value=backend)
+        dispatcher = self._make_dispatcher(tmp_path, manager)
+        await dispatcher._background_navigate(manager, backend, "t1", "https://slow.example", action=action)
+        manager.panel_capture.assert_awaited_once_with("t1")
+        events = [call.args[0] for call in dispatcher._host._emit.call_args_list]
+        assert any(event.type == "error" and event.message == "Navigation timed out" for event in events)
+        state = next(event.browser for event in events if event.type == "browser_state")
+        assert state["tabs"][0]["url"] == "https://slow.example"
+        assert state["error"] == "Navigation timed out"
+
+    @pytest.mark.parametrize("request_type,action", [
+        ("web_browser_reload", "reload"), ("web_browser_back", "go_back"),
+        ("web_browser_forward", "go_forward"),
+    ])
+    async def test_history_and_reload_do_not_block_dispatch(self, tmp_path, request_type, action):
+        manager = MagicMock(is_open=True)
+        backend = MagicMock()
+        setattr(backend, action, AsyncMock())
+        manager.ensure_started = AsyncMock(return_value=backend)
+        dispatcher = self._make_dispatcher(tmp_path, manager)
+        await dispatcher.handle(FrontendRequest(type=request_type, tab_id="t1"))
+        getattr(backend, action).assert_not_awaited()
+        dispatcher._host._create_background_task.assert_called_once()
+
     @pytest.mark.asyncio
     async def test_tabs_close_when_closed_is_noop(self, tmp_path):
         """关闭态下的 close/select：不开浏览器、不建 tab（保持既有语义）。"""

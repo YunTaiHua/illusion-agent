@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 BRIDGE_URL_ENV = "ILLUSION_DESKTOP_BROWSER_URL"
 BRIDGE_TOKEN_ENV = "ILLUSION_DESKTOP_BROWSER_TOKEN"
 
+# 桥接导航预算：guest attach（≤ 8s）+ DOM 就绪（双端统一 30s）+ 往返余量。
+# Electron 侧超时会先于本预算返回结构化错误，超预算只剩通道级异常。
+NAVIGATE_BRIDGE_TIMEOUT_S = 45.0
+
 
 def desktop_bridge_available() -> bool:
     """当前进程是否运行在桌面壳注入的桥接环境内。"""
@@ -116,7 +120,7 @@ class DesktopBridgeBackend(BrowserBackend):
         result = await self._post("newTab", {
             "url": validate_url(url) if url else None,
             "waitLoad": wait_load,
-        })
+        }, timeout=NAVIGATE_BRIDGE_TIMEOUT_S)
         return self._tab(result.get("tab", {}))
 
     async def close_tab(self, tab_id: str) -> None:
@@ -135,19 +139,19 @@ class DesktopBridgeBackend(BrowserBackend):
     # ------------------------------------------------------------------
     async def navigate(self, tab_id: str, url: str) -> TabInfo:
         result = await self._post("navigate", {"tabId": tab_id, "url": validate_url(url)},
-                                  timeout=35.0)
+                                  timeout=NAVIGATE_BRIDGE_TIMEOUT_S)
         return self._tab(result.get("tab", {}))
 
     async def reload(self, tab_id: str) -> TabInfo:
-        result = await self._post("reload", {"tabId": tab_id})
+        result = await self._post("reload", {"tabId": tab_id}, timeout=NAVIGATE_BRIDGE_TIMEOUT_S)
         return self._tab(result.get("tab", {}))
 
     async def go_back(self, tab_id: str) -> TabInfo:
-        result = await self._post("goBack", {"tabId": tab_id})
+        result = await self._post("goBack", {"tabId": tab_id}, timeout=NAVIGATE_BRIDGE_TIMEOUT_S)
         return self._tab(result.get("tab", {}))
 
     async def go_forward(self, tab_id: str) -> TabInfo:
-        result = await self._post("goForward", {"tabId": tab_id})
+        result = await self._post("goForward", {"tabId": tab_id}, timeout=NAVIGATE_BRIDGE_TIMEOUT_S)
         return self._tab(result.get("tab", {}))
 
     # ------------------------------------------------------------------
@@ -168,6 +172,10 @@ class DesktopBridgeBackend(BrowserBackend):
 
     async def press_key(self, tab_id: str, key: str) -> None:
         await self._post("pressKey", {"tabId": tab_id, "key": key})
+
+    async def wheel(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> None:
+        """转发人类滚轮输入（原生 wheel；边界/不可滚动为正常无操作）。"""
+        await self._post("wheel", {"tabId": tab_id, "x": x, "y": y, "dx": dx, "dy": dy})
 
     async def scroll(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> str:
         result = await self._post("scroll", {"tabId": tab_id, "x": x, "y": y, "dx": dx, "dy": dy})
@@ -239,8 +247,7 @@ class DesktopBridgeBackend(BrowserBackend):
         return self._viewport
 
     async def wait(self, tab_id: str, seconds: float, load: bool = False) -> None:
-        # Electron 侧预算为 seconds+5s（load 路径），HTTP 超时必须宽于它，
-        # 否则真实的超时错误会被误报为 "bridge unreachable"
+        # Electron 按 seconds 等待 DOM 就绪；HTTP 留余量，保留真实超时原因。
         await self._post("wait", {"tabId": tab_id, "seconds": min(max(seconds, 0.0), 30.0),
                                   "load": load}, timeout=seconds + 15.0)
 

@@ -10,6 +10,7 @@ browser + context，tabs 即 pages。Web 版与 CLI 模式使用此后端。
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -30,9 +31,92 @@ from illusion.browser.executable import resolve_launch_kwargs
 
 logger = logging.getLogger(__name__)
 
-# 操作超时预算（常规 3000ms，导航放宽）
+# 与桌面端统一等待 DOMContentLoaded，不等待图片等资源的完整 load。
 ACTION_TIMEOUT_MS = 3000
-NAVIGATE_TIMEOUT_MS = 15000
+NAVIGATE_TIMEOUT_MS = 30000
+# 截图预算：page.screenshot 会等待字体/布局稳定，页面资源被挂住时会一直等；
+# 改为直接读回已合成画面后，超时上限只约束 CDP 往返本身。
+SCREENSHOT_TIMEOUT_MS = 15000
+FULLPAGE_TIMEOUT_MS = 30000
+
+# 工具滚动探针：采集命中点容器链（同文档/Shadow DOM/同源 iframe）的滚动
+# 基线，read 校验位移并对偏差补差，fallback 在原生滚轮无效时按容器能力
+# 逐级滚动。与桌面端 browserHost.ts 的 SCROLL_OBSERVER_SCRIPT 逐字同源，
+# 漂移由 test_scroll_observer_script_in_sync_with_desktop 拦截。
+SCROLL_OBSERVER_SCRIPT = r"""
+(point) => {
+  const targets = [];
+  const seen = new Set();
+  const collect = (doc, x, y) => {
+    let el = doc.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    if (el && el.tagName === 'IFRAME') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (el.contentDocument) collect(el.contentDocument, x - rect.left - el.clientLeft, y - rect.top - el.clientTop);
+      } catch { /* cross-origin frames remain native-wheel only */ }
+    }
+    while (el) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        targets.push({ el, x: el.scrollLeft, y: el.scrollTop, root: el === doc.scrollingElement });
+      }
+      el = el.parentElement || el.getRootNode().host;
+    }
+    const root = doc.scrollingElement;
+    if (root && !seen.has(root)) {
+      seen.add(root);
+      targets.push({ el: root, x: root.scrollLeft, y: root.scrollTop, root: true });
+    }
+  };
+  collect(document, point.x, point.y);
+  const findChanged = () => targets.find(t => t.el.isConnected && (
+    (point.dx !== 0 && Math.abs(t.el.scrollLeft - t.x) > 0.5) ||
+    (point.dy !== 0 && Math.abs(t.el.scrollTop - t.y) > 0.5)
+  ));
+  const peek = () => {
+    const changed = findChanged();
+    const target = changed || targets[0];
+    return { moved: !!changed, x: target ? target.el.scrollLeft : 0, y: target ? target.el.scrollTop : 0 };
+  };
+  // 滚轮换算（Electron 原生 delta、平滑滚动动画）不一定等于请求的像素数：
+  // 命中容器后按"请求位移 − 实际位移"补差，让工具语义始终是移动 N 像素。
+  const read = async () => {
+    for (let round = 0; round < 4; round += 1) {
+      await new Promise((resolve) => setTimeout(resolve, round === 0 ? 120 : 80));
+      const changed = findChanged();
+      if (!changed) return peek();
+      const remX = point.dx - (changed.el.scrollLeft - changed.x);
+      const remY = point.dy - (changed.el.scrollTop - changed.y);
+      if (Math.abs(remX) <= 0.5 && Math.abs(remY) <= 0.5) break;
+      changed.el.scrollBy({ left: remX, top: remY, behavior: 'instant' });
+    }
+    return peek();
+  };
+  const fallback = async () => {
+    for (const t of targets) {
+      if (!t.el.isConnected) continue;
+      const style = t.el.ownerDocument.defaultView.getComputedStyle(t.el);
+      const scrollX = t.root || /auto|scroll|overlay/.test(style.overflowX);
+      const scrollY = t.root || /auto|scroll|overlay/.test(style.overflowY);
+      const canX = scrollX && (point.dx < 0 ? t.el.scrollLeft > 0 : point.dx > 0 && t.el.scrollLeft + t.el.clientWidth < t.el.scrollWidth);
+      const canY = scrollY && (point.dy < 0 ? t.el.scrollTop > 0 : point.dy > 0 && t.el.scrollTop + t.el.clientHeight < t.el.scrollHeight);
+      if (canX || canY) {
+        t.el.scrollBy({ left: canX ? point.dx : 0, top: canY ? point.dy : 0, behavior: 'instant' });
+        return read();
+      }
+      if ((point.dx && scrollX && /contain|none/.test(style.overscrollBehaviorX)) ||
+          (point.dy && scrollY && /contain|none/.test(style.overscrollBehaviorY))) break;
+    }
+    return read();
+  };
+  return { read, fallback };
+}
+"""
 
 
 class PlaywrightBackend(BrowserBackend):
@@ -51,6 +135,7 @@ class PlaywrightBackend(BrowserBackend):
         self._context: Any = None
         self._pages: dict[str, Any] = {}
         self._pick_pages: dict[str, Any] = {}
+        self._page_tasks: set[asyncio.Task[None]] = set()
         self._counter = 0
         self._active_id: str | None = None
         self._lock = asyncio.Lock()
@@ -102,6 +187,13 @@ class PlaywrightBackend(BrowserBackend):
             # 与 new_tab 的注册存在竞态，会导致同一页面双重编号
 
     async def _teardown(self) -> None:
+        self._pages.clear()
+        tasks = list(self._page_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._page_tasks.clear()
         # 显式标注可调用签名：lambda 在该上下文中获得类型，调用点不再是
         # untyped call（Playwright close/stop 返回 coroutine 或 None）
         closers: list[Callable[[], Awaitable[object] | None]] = [
@@ -126,21 +218,40 @@ class PlaywrightBackend(BrowserBackend):
         async with self._lock:
             await self._teardown()
 
+    def _watch_page(self, tab_id: str, page: Any) -> None:
+        """订阅页面导航/DOM 就绪事件，转发给 on_page_change（右栏同步）。"""
+        def changed(frame: Any = None) -> None:
+            if frame is not None and frame is not page.main_frame:
+                return
+            if self.on_page_change is None or self._pages.get(tab_id) is not page:
+                return
+            task = asyncio.create_task(self._publish_page_change(tab_id, page))
+            self._page_tasks.add(task)
+            task.add_done_callback(self._page_tasks.discard)
+
+        page.on("framenavigated", changed)
+        page.on("domcontentloaded", lambda *_: changed())
+        page.on("load", lambda *_: changed())
+
+    async def _publish_page_change(self, tab_id: str, page: Any) -> None:
+        """带存活校验地触发 on_page_change（tab 已关闭/被替换时静默跳过）。"""
+        try:
+            if self.on_page_change is not None and self._pages.get(tab_id) is page:
+                await self.on_page_change(tab_id)
+        except Exception:
+            logger.debug("[browser] page-change push failed", exc_info=True)
+
     async def _adopt_page(self, page: Any) -> None:
-        # 双保险：已被 new_tab 注册的页面跳过（防御未来重新引入 context 级订阅）
         if any(existing is page for existing in self._pages.values()):
             return
-        try:
-            await page.wait_for_load_state("domcontentloaded", timeout=NAVIGATE_TIMEOUT_MS)
-        except Exception:
-            logger.debug("[browser] adopt page load-wait failed", exc_info=True)
         self._counter += 1
         tab_id = f"t{self._counter}"
         self._pages[tab_id] = page
         self._active_id = tab_id
+        self._watch_page(tab_id, page)
         page.on("dialog", lambda d: asyncio.ensure_future(self._auto_dismiss(d)))
-        # 嵌套 popup 继续收编
         page.on("popup", lambda p: asyncio.ensure_future(self._adopt_page(p)))
+        await self._publish_page_change(tab_id, page)
 
     async def _auto_dismiss(self, dialog: Any) -> None:
         """自动关闭原生对话框（alert/confirm/prompt），避免卡死页面。"""
@@ -164,10 +275,7 @@ class PlaywrightBackend(BrowserBackend):
     async def _tab_info_async(self, tab_id: str, active: bool) -> TabInfo:
         info = self._tab_info(tab_id, active)
         page = self._pages[tab_id]
-        try:
-            info.title = await page.title()
-        except Exception:  # noqa: BLE001
-            info.title = ""
+        info.title = await self._safe_title(page)
         # 导航边界（CDP Page.getNavigationHistory，精确到当前条目位置）
         try:
             cdp = await page.context.new_cdp_session(page)
@@ -182,7 +290,16 @@ class PlaywrightBackend(BrowserBackend):
         return info
 
     async def list_tabs(self) -> list[TabInfo]:
-        return [await self._tab_info_async(tid, tid == self._active_id) for tid in self._pages]
+        # 元数据读取期间页面可能被关闭/替换：取快照遍历，结果落地前再校验
+        # 一次，避免把已失效 tab 混进列表（导航事件竞态窗口）
+        tabs = []
+        for tab_id, page in list(self._pages.items()):
+            if self._pages.get(tab_id) is not page:
+                continue
+            info = await self._tab_info_async(tab_id, tab_id == self._active_id)
+            if self._pages.get(tab_id) is page:
+                tabs.append(info)
+        return tabs
 
     async def new_tab(self, url: str | None = None, wait_load: bool = True) -> TabInfo:
         await self.start()
@@ -194,6 +311,7 @@ class PlaywrightBackend(BrowserBackend):
         tab_id = f"t{self._counter}"
         self._pages[tab_id] = page
         self._active_id = tab_id
+        self._watch_page(tab_id, page)
         if url and wait_load:
             await self.navigate(tab_id, url)
         return await self._tab_info_async(tab_id, True)
@@ -257,7 +375,7 @@ class PlaywrightBackend(BrowserBackend):
 
     async def _safe_title(self, page: Any) -> str:
         try:
-            return str(await page.title())
+            return str(await asyncio.wait_for(page.title(), timeout=ACTION_TIMEOUT_MS / 1000))
         except Exception:  # noqa: BLE001
             return ""
 
@@ -511,45 +629,42 @@ class PlaywrightBackend(BrowserBackend):
         except Exception as exc:
             raise BrowserCommandError(f"Press key failed: {exc}") from exc
 
-    async def scroll(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> str:
-        """滚动页面，返回效果说明；完全无效时报错（不留假成功）。
-
-        路径：wheel（原生滚轮，可作用于光标下的内嵌滚动容器）→ 验证文档
-        是否位移 → 未动则 scrollBy 兜底（文档级滚动；无头 Chromium 的
-        水平滚轮常被忽略，报告 P1-3）→ 再不动则报错说明该方向不可滚。
-        """
+    async def wheel(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> None:
+        """转发人类滚轮输入（原生 wheel；边界/不可滚动为正常无操作）。"""
         page = self._page(tab_id)
         try:
-            before = await page.evaluate(
-                "() => ({ x: window.scrollX, y: window.scrollY })"
-            )
             await page.mouse.move(x, y)
             await page.mouse.wheel(dx, dy)
             await page.wait_for_timeout(150)
-            after = await page.evaluate(
-                "() => ({ x: window.scrollX, y: window.scrollY })"
+        except Exception as exc:
+            raise BrowserCommandError(f"Wheel failed: {exc}") from exc
+
+    async def scroll(self, tab_id: str, x: float, y: float, dx: float, dy: float) -> str:
+        """工具滚动：校验命中点容器链的位移，无效时报错（不留假成功）。
+
+        原生滚轮已生效时按实际位移补差到请求量，不再整页 scrollBy 兜底
+        （旧兜底会把已正确滚动的内嵌容器外的文档推走，报告 P1-3 的变体）。
+        """
+        page = self._page(tab_id)
+        try:
+            probe = await page.evaluate_handle(
+                SCROLL_OBSERVER_SCRIPT, {"x": x, "y": y, "dx": dx, "dy": dy}
             )
-            moved = (abs(after.get("x", 0) - before.get("x", 0)) > 0.5
-                     or abs(after.get("y", 0) - before.get("y", 0)) > 0.5)
-            if not moved:
-                # 兜底：文档级滚动（wheel 对无头 Chromium 的水平分量常静默无效）
-                await page.evaluate(
-                    "(d) => window.scrollBy(d.dx, d.dy)", {"dx": dx, "dy": dy}
-                )
-                await page.wait_for_timeout(100)
-                after = await page.evaluate(
-                    "() => ({ x: window.scrollX, y: window.scrollY })"
-                )
-                moved = (abs(after.get("x", 0) - before.get("x", 0)) > 0.5
-                         or abs(after.get("y", 0) - before.get("y", 0)) > 0.5)
-            if not moved:
+            try:
+                await self.wheel(tab_id, x, y, dx, dy)
+                after = await probe.evaluate("probe => probe.read()")
+                if not after["moved"]:
+                    after = await probe.evaluate("probe => probe.fallback()")
+            finally:
+                await probe.dispose()
+            if not after["moved"]:
                 direction = "horizontal" if abs(dx) >= abs(dy) else "vertical"
                 raise BrowserCommandError(
                     f"Scroll had no effect: the page did not move in the {direction} "
                     f"direction (dx={dx}, dy={dy}); there is likely nothing to scroll "
                     f"here. Verify the page state with browser_snapshot instead of retrying."
                 )
-            return f"scrolled to ({after.get('x', 0):.0f}, {after.get('y', 0):.0f})"
+            return f"scrolled to ({after['x']:.0f}, {after['y']:.0f})"
         except BrowserCommandError:
             raise
         except Exception as exc:
@@ -558,21 +673,78 @@ class PlaywrightBackend(BrowserBackend):
     # ------------------------------------------------------------------
     # 观察
     # ------------------------------------------------------------------
+    async def _cdp_screenshot(self, page: Any, *, full_page: bool, timeout_ms: int) -> bytes:
+        """不经 page.screenshot 直接读取已合成画面（不等待字体/布局）。
+
+        page.screenshot 会等字体加载完成；页面资源被挂住（慢脚本/慢字体）时
+        它一直等到超时——而画面其实早已可见。整页改用 CDP clip 覆盖内容
+        尺寸，也不再临时改视口（改视口会打乱后续坐标点击）。
+        """
+        cdp = None
+        try:
+            cdp = await asyncio.wait_for(
+                page.context.new_cdp_session(page), timeout=ACTION_TIMEOUT_MS / 1000,
+            )
+            params: dict[str, Any] = {
+                "format": "jpeg", "quality": 80, "captureBeyondViewport": full_page,
+            }
+            if full_page:
+                metrics = await asyncio.wait_for(
+                    cdp.send("Page.getLayoutMetrics"), timeout=ACTION_TIMEOUT_MS / 1000,
+                )
+                box = metrics.get("cssContentSize") or metrics.get("contentSize") or {}
+                width = float(box.get("width") or 0)
+                height = float(box.get("height") or 0)
+                if width <= 0 or height <= 0:
+                    raise BrowserCommandError(
+                        "Screenshot failed: the page has no rendered content to capture"
+                    )
+                params["clip"] = {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+            result = await asyncio.wait_for(
+                cdp.send("Page.captureScreenshot", params), timeout=timeout_ms / 1000,
+            )
+            data = str(result.get("data") or "")
+            if not data:
+                raise BrowserCommandError("Screenshot failed: the browser returned an empty frame")
+            return base64.b64decode(data)
+        except asyncio.TimeoutError as exc:
+            raise BrowserCommandError(
+                f"Screenshot failed: no composited frame within {timeout_ms}ms"
+            ) from exc
+        finally:
+            if cdp is not None:
+                try:
+                    await asyncio.wait_for(cdp.detach(), timeout=ACTION_TIMEOUT_MS / 1000)
+                except Exception:
+                    logger.debug("[browser] screenshot cdp detach failed", exc_info=True)
+
     async def screenshot(self, tab_id: str, full_page: bool = False) -> ScreenshotData:
         page = self._page(tab_id)
         try:
-            if full_page:
-                # full_page 截图会把视口临时拉到整页高度且不自动还原——
-                # 之后所有坐标点击/悬停全部错位（视口跟随断掉根因）。
-                # 截完立即恢复原视口尺寸。
-                vp = page.viewport_size
-                data = await page.screenshot(type="jpeg", quality=80, full_page=True)
-                if vp:
-                    await page.set_viewport_size(vp)
-            else:
-                data = await page.screenshot(type="jpeg", quality=80)
+            data = await self._cdp_screenshot(
+                page, full_page=full_page,
+                timeout_ms=FULLPAGE_TIMEOUT_MS if full_page else SCREENSHOT_TIMEOUT_MS,
+            )
+        except BrowserCommandError:
+            raise
         except Exception as exc:
             raise BrowserCommandError(f"Screenshot failed: {exc}") from exc
+        return ScreenshotData(data=data, mime="image/jpeg")
+
+    async def capture_panel_frame(self, tab_id: str) -> ScreenshotData | None:
+        """右栏可视化取帧：页面仍在加载时也直接读回已合成画面。
+
+        失败返回 None（调用方按 tab 未就绪跳过），不抛错——面板打开等
+        路径对新建 tab 补拍，抛错会把"打开浏览器"整体变成失败。
+        """
+        page = self._page(tab_id)
+        try:
+            data = await self._cdp_screenshot(
+                page, full_page=False, timeout_ms=ACTION_TIMEOUT_MS,
+            )
+        except Exception:
+            logger.debug("[browser] panel capture not ready", exc_info=True)
+            return None
         return ScreenshotData(data=data, mime="image/jpeg")
 
     async def snapshot(self, tab_id: str) -> dict[str, object]:
@@ -687,7 +859,7 @@ class PlaywrightBackend(BrowserBackend):
 
     async def get_state(self) -> PageState:
         state = PageState(
-            tabs=[await self._tab_info_async(tid, tid == self._active_id) for tid in self._pages],
+            tabs=await self.list_tabs(),
             viewport_width=self._viewport[0],
             viewport_height=self._viewport[1],
         )

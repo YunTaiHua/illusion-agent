@@ -86,6 +86,10 @@ contextBridge.exposeInMainWorld('illusionDesktop', {
     guestClosed: (tabId: string) => {
       ipcRenderer.send('browser-guest-closed', tabId);
     },
+    /** 面板 guest 表面挂载数量（0 = 面板关闭）：0 时主进程导航不再等 attach */
+    setPanelSurfaces: (count: number) => {
+      ipcRenderer.send('browser-panel-surfaces', count);
+    },
   },
 });
 

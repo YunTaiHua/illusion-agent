@@ -19,6 +19,13 @@ import { PICK_CANCEL_SCRIPT, PICK_ELEMENT_SCRIPT } from '../lib/webElementPicker
 const WEBVIEW_TAG = 'webview';
 const PARTITION = 'persist:illusion-browser';
 
+/** 已挂载的 guest 表面数量：0 = 面板关闭，主进程导航跳过 attach 等待 */
+let mountedSurfaces = 0;
+const reportPanelSurfaces = (delta: number): void => {
+  mountedSurfaces = Math.max(0, mountedSurfaces + delta);
+  window.illusionDesktop?.browser?.setPanelSurfaces?.(mountedSurfaces);
+};
+
 /** 对外暴露的 human 直驱动作（webview 方法直调） */
 export interface BrowserGuestHandle {
   openUrl: (url: string) => void;
@@ -116,6 +123,13 @@ export function BrowserGuestSurface({
   const [guestOrder, setGuestOrder] = useState<string[]>([]);
   // create 指令携带的首挂 URL（带 URL 建 tab：src 一次加载，无二次 navigate）
   const createUrlsRef = useRef<Map<string, string>>(new Map());
+
+  // 面板挂载状态回报：关闭时主进程导航不再空等 attach（重启后首次导航
+  // 白等 8 秒的根因）；挂载后 guest 才能 attach，恢复原有等待语义。
+  useEffect(() => {
+    reportPanelSurfaces(1);
+    return () => reportPanelSurfaces(-1);
+  }, []);
 
   // 主进程 tab 指令订阅 + 现存 tab 同步。面板已锁存常驻（forceMount），
   // 订阅生命周期覆盖全部 create/close；create 携带的首挂 URL 记入
@@ -264,6 +278,8 @@ export function BrowserGuestSurface({
     });
     el.addEventListener('dom-ready', () => {
       readyRef.current.add(tabId);
+      const currentUrl = safeCall(() => el.getURL?.() ?? '', '');
+      navCbRef.current?.(tabId, currentUrl);
       const pending = pendingUrlRef.current.get(tabId);
       if (pending) {
         pendingUrlRef.current.delete(tabId);
