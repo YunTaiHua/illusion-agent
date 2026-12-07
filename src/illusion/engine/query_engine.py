@@ -164,6 +164,8 @@ class QueryEngine:
     # 后台标题生成完成回调：Web 宿主按会话注入，None 表示未注入。
     # 标题生成后调用，用于刷新会话列表使自动命名即时显现。
     _title_on_generated: Callable[[str], Awaitable[None]] | None = None
+    # 后台 agent 在轮次结束后继续上报进度时由宿主注入
+    progress_sink: Callable[[str, str, str], Awaitable[None]] | None = None
 
     # 子代理守卫标记（防级联）：由记忆提取/整合、标题生成、权限审核等
     # 后台子代理置位，其回合结束不得再触发提取/整合/标题生成。
@@ -610,6 +612,9 @@ class QueryEngine:
         """
         if self._agent_sessions is not None:
             await self._agent_sessions.aclose()
+        # 落盘剩余执行过程，避免退出时丢失末尾事件
+        from illusion.ui.execution_progress import close_execution_progress
+        await close_execution_progress(self)
         self._bg_agent_tracker.shutdown()
         try:
             await self._bg_agent_tracker.wait_for_completion(timeout=5.0)
@@ -1096,6 +1101,7 @@ class QueryEngine:
             task_context_provider=lambda: _collect_task_context(
                 self._messages, self._goal_manager
             ),
+            progress_sink=getattr(self, "progress_sink", None),
         )
 
 
