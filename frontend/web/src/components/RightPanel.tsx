@@ -27,7 +27,8 @@ import BrowserSection from './BrowserSection';
 import ToggleSwitch from './ToggleSwitch';
 import {
   AgentTypeIcon, ChartBarIcon, ChevronRightIcon, CpuIcon, LayersIcon, McpIcon, MonitorIcon,
-  MoonIcon, PanelRightIcon, PluginsIcon, RefreshIcon, RulesIcon, SparkleIcon, SunIcon, MaximizeIcon, StopIcon } from './icons';
+  MoonIcon, PanelRightIcon, PluginsIcon, RefreshIcon, RulesIcon, SparkleIcon, SunIcon,
+  TerminalIcon, MaximizeIcon, StopIcon } from './icons';
 import type {
   AgentTaskItem,
   BrowserState,
@@ -172,7 +173,8 @@ export default function RightPanel({
   const totalInputWithCache = contextCached + contextInput;
   const cacheHitRate = totalInputWithCache > 0 ? Math.round(contextCacheRead * 1000 / totalInputWithCache) / 10 : 0;
 
-  const tasksRunning = agentTasks.some((task) => task.can_stop === true);
+  // 两个区块的运行指示互不影响：子智能体只看 agent
+  const tasksRunning = agentTasks.some((task) => task.type === 'agent' && task.can_stop === true);
 
   // 折叠态：整个右栏（含侧边窄条）一并隐藏，展开/主题/上下文圆环由顶部右侧
   // 按钮组（RightPanelControls，见文件底部导出）承载
@@ -221,13 +223,12 @@ export default function RightPanel({
         onOpenAndNavigate={(url) => onOpenAndNavigate?.(url)}
       />
 
-      {/* 智能体与任务（复用 /agent 双数据源：前台 agent + 后台任务通知；随会话切换） */}
+      {/* 子智能体（前后台 agent）：查看过程与停止是独立动作 */}
       <CollapsibleSection
-        title={t(lang, 'agents_title')}
-        count={agentTasks.length}
+        title={t(lang, 'subagents_title')}
+        count={agentTasks.filter((task) => task.type === 'agent').length}
         defaultCollapsed={true}
         running={tasksRunning}
-        focusRequest={backgroundTasksFocus}
         onExpand={onRequestAgentTasks}
         onRefresh={onRequestAgentTasks}
         refreshLabel={t(lang, 'refresh')}
@@ -236,11 +237,35 @@ export default function RightPanel({
           <CpuIcon className="w-3.5 h-3.5" />
         }
       >
-        {agentTasks.length === 0 ? (
+        {agentTasks.filter((task) => task.type === 'agent').length === 0 ? (
           <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_agent_tasks')}</div>
         ) : (
-          agentTasks.map((task) => (
-            <AgentTaskRow key={`${task.type}-${task.id}`} lang={lang} task={task} onView={onViewAgentTask}
+          agentTasks.filter((task) => task.type === 'agent').map((task) => (
+            <AgentTaskRow key={`agent-${task.id}`} lang={lang} task={task} onView={onViewAgentTask}
+              onStop={onStopAgentTask} stopping={stoppingTaskIds?.includes(task.id)} />
+          ))
+        )}
+      </CollapsibleSection>
+
+      {/* 后台任务（真实后台 shell）：原入口与停止按钮不变 */}
+      <CollapsibleSection
+        title={t(lang, 'background_tasks')}
+        count={agentTasks.filter((task) => task.type !== 'agent').length}
+        defaultCollapsed={true}
+        running={agentTasks.some((task) => task.type !== 'agent' && task.can_stop === true)}
+        onExpand={onRequestAgentTasks}
+        onRefresh={onRequestAgentTasks}
+        refreshLabel={t(lang, 'refresh')}
+        topBorder={false}
+        icon={
+          <TerminalIcon className="w-3.5 h-3.5" />
+        }
+      >
+        {agentTasks.filter((task) => task.type !== 'agent').length === 0 ? (
+          <div className="px-2 py-1 text-xs text-content-disabled">{t(lang, 'no_background_tasks')}</div>
+        ) : (
+          agentTasks.filter((task) => task.type !== 'agent').map((task) => (
+            <AgentTaskRow key={`task-${task.id}`} lang={lang} task={task} onView={onViewAgentTask}
               onStop={onStopAgentTask} stopping={stoppingTaskIds?.includes(task.id)} />
           ))
         )}
@@ -483,10 +508,9 @@ export default function RightPanel({
  */
 export function CollapsibleSection({
   title, count, icon, children, defaultCollapsed = true, onExpand, onRefresh, refreshLabel, topBorder = true,
-  running = false, focusRequest = 0,
+  running = false,
 }: {
   title: string;
-  focusRequest?: number;
   count: number;
   /** 有运行中任务：父区块头部显示流动边框 */
   running?: boolean;
@@ -503,13 +527,8 @@ export function CollapsibleSection({
   /** 是否显示区块顶部分隔线（默认显示；右栏各区块间隐藏，仅首个/末个边界保留） */
   topBorder?: boolean;
 }) {
-  const [collapsed, setCollapsed] = useState(focusRequest ? false : defaultCollapsed);
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const sectionRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!focusRequest) return;
-    setCollapsed(false);
-    sectionRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [focusRequest]);
 
   const handleToggle = () => {
     const willExpand = collapsed;
@@ -712,12 +731,21 @@ function AgentTaskRow({ lang, task, onView, onStop, stopping }: {
   return (
     <div className="as-host w-[calc(100%_+_1rem)] flex items-center gap-1.5 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors glass-option-hover"
       title={`${title}${task.summary ? `\n${task.summary}` : ''}`}>
-      <button type="button" onClick={() => onView(task.id)} className="flex flex-1 min-w-0 items-center gap-1.5 py-0.5 text-left cursor-pointer">
-        <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
-        <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
-          {task.title}
-        </AutoScrollText>
-      </button>
+      {task.type === 'agent' ? (
+        <button type="button" onClick={() => onView(task.id)} className="flex flex-1 min-w-0 items-center gap-1.5 py-0.5 text-left cursor-pointer">
+          <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
+          <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
+            {task.title}
+          </AutoScrollText>
+        </button>
+      ) : (
+        <div className="flex flex-1 min-w-0 items-center gap-1.5 py-0.5">
+          <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
+          <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
+            {task.title}
+          </AutoScrollText>
+        </div>
+      )}
       {!task.can_stop && (
         <span className={`shrink-0 min-w-[38px] text-center text-[10px] bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium ${status.cls}`}>
           {status.label}
@@ -861,10 +889,10 @@ export function RightPanelControls({
       </button>
       {backgroundTaskCount > 0 && (
         <button onClick={onOpenBackgroundTasks}
-          title={`${t(lang, 'background_tasks')} (${backgroundTaskCount})`}
-          aria-label={`${t(lang, 'background_tasks')} (${backgroundTaskCount})`}
+          title={`${t(lang, 'background_running')} (${backgroundTaskCount})`}
+          aria-label={`${t(lang, 'background_running')} (${backgroundTaskCount})`}
           className="task-section-running relative w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-content-primary transition-colors cursor-pointer">
-          <CpuIcon className="w-[15px] h-[15px]" />
+          <TerminalIcon className="w-[15px] h-[15px]" />
           <span className="absolute -right-0.5 -top-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-surface-card-alt border border-border-medium text-content-secondary text-[8px] font-bold flex items-center justify-center tabular-nums">
             {backgroundTaskCount}
           </span>

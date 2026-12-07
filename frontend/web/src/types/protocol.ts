@@ -340,6 +340,8 @@ export interface AgentTaskItem {
   can_stop?: boolean;
   execution?: 'foreground' | 'background';
   termination_reason?: string | null;
+  /** 右栏执行详情关联的工具调用 ID（仅 agent） */
+  tool_use_id?: string;
 }
 
 /**
@@ -515,9 +517,9 @@ export interface PreviewTab {
   key: string;
   /** 文件路径（工作区内相对路径或绝对路径，请求原串；浏览器 tab 为页面标题或 URL） */
   path: string;
-  /** 视图类型：'content' 内容 | 'diff' 相对 HEAD 的变更 | 'browser' 内置浏览器 */
-  kind: 'content' | 'diff' | 'browser';
-  /** 预览载荷（读取完成前为 null） */
+  /** 视图类型：'content' | 'diff' | 'browser' | 'execution'（执行详情） */
+  kind: 'content' | 'diff' | 'browser' | 'execution';
+  /** 预览载荷（读取完成前为 null；执行详情为 null） */
   payload: FileContentPayload | null;
   /** 读取中（首个载荷到达前为 true） */
   loading: boolean;
@@ -526,6 +528,23 @@ export interface PreviewTab {
   /** 浏览器 tab 的后端 tab id（kind==='browser'；每个浏览器
    *  tab 一个顶栏标签页、各自挂载 guest 的模型） */
   browserTabId?: string;
+  /** 执行详情关联的工具调用 ID（kind==='execution'） */
+  toolUseId?: string;
+  /** 执行详情的工具名称：agent / bash / powershell */
+  toolName?: string;
+}
+
+/** 执行过程侧车事件（仅用于人类查看，不进入模型上下文）。 */
+export interface ExecutionEvent {
+  ts?: number;
+  type: 'start' | 'progress' | 'result';
+  tool_name?: string;
+  tool_input?: Record<string, unknown>;
+  message?: string;
+  progress_type?: string;
+  output?: string;
+  is_error?: boolean;
+  structured_output?: Record<string, unknown>;
 }
 
 // ---- 前端请求 ----
@@ -562,6 +581,7 @@ export type FrontendRequest =
   | { type: 'web_read_file'; path: string; session_id?: string; cwd?: string }
   | { type: 'web_file_diff'; path: string; session_id?: string; cwd?: string }
   | { type: 'web_request_agent_tasks'; session_id?: string }
+  | { type: 'web_execution_events'; tool_use_id: string; session_id?: string }
   | { type: 'web_request_session_files'; session_id?: string }
   | { type: 'web_read_session_file'; path: string; session_id?: string }
   | { type: 'web_request_file_mentions'; query?: string; request_id?: string; session_id?: string; cwd?: string }
@@ -790,6 +810,8 @@ export interface BackendEvent {
   web_media_content?: FileContentPayload & { error?: string };
   /** web_agent_tasks 推送的智能体与后台任务列表（可选） */
   web_agent_tasks?: AgentTaskItem[];
+  /** web_execution_events 推送的已保存过程事件（可选） */
+  execution_events?: ExecutionEvent[];
   task_id?: string;
   /** web_agents 推送的代理分组列表（global + projects，可选） */
   web_agents?: AgentCatalog;

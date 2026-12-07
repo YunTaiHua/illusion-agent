@@ -39,6 +39,7 @@ import type {
   BrowserState,
   BrowserFrame,
   BrowserPickResult,
+  ExecutionEvent,
   PendingToolCall,
   PluginSnapshot,
   HookEntry,
@@ -461,6 +462,11 @@ export interface WebSocketSessionState {
   gitStatus: GitStatusSnapshot | null;
   /** Git 状态加载中 */
   gitLoading: boolean;
+  /** 执行过程事件（键 `${sessionId}|${toolUseId}`） */
+  executionEvents: Record<string, ExecutionEvent[]>;
+  /** 打开子智能体执行详情（命令与文件工具不走执行详情） */
+  openExecutionTab: (toolUseId: string, title: string, toolName?: string) => void;
+  requestExecutionEvents: (toolUseId: string) => void;
   /** 预览标签页列表（多文件同时打开；随会话隔离，切换会话/目录时清空） */
   previewTabs: PreviewTab[];
   /** 当前激活标签页键（null = 无激活 tab） */
@@ -731,6 +737,45 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     setBrowserOpActive(true);
     if (browserOpTimerRef.current) clearTimeout(browserOpTimerRef.current);
     browserOpTimerRef.current = setTimeout(() => setBrowserOpActive(false), 5000);
+  }, []);
+  // 执行过程事件与后台任务输出：只服务右栏，不进入模型上下文
+  const [executionEvents, setExecutionEvents] = useState<Record<string, ExecutionEvent[]>>({});
+  const executionEventsRef = useRef<Record<string, ExecutionEvent[]>>({});
+  const executionPublishFrameRef = useRef(0);
+  const executionDirtyKeysRef = useRef<Set<string>>(new Set());
+  const appendExecutionEvent = useCallback((sid: string | null | undefined, toolUseId: string | null | undefined, event: ExecutionEvent): void => {
+    if (!sid || !toolUseId) return;
+    const key = `${sid}|${toolUseId}`;
+    const current = executionEventsRef.current[key] ?? [];
+    // 直接在 ref 数组上合并，按动画帧批量发布，避免逐 token 复制整表。
+    // 后到的完整开始参数只替换开始事件，绝不能清空已产生的过程。
+    if (event.type === 'start') {
+      const index = current.findIndex((item) => item.type === 'start');
+      if (index >= 0) current[index] = event;
+      else current.unshift(event);
+    } else {
+      const last = current[current.length - 1];
+      // 连续思考/正文增量合并为一条，保留完整文本且减少条目数量
+      if ((event.progress_type === 'thinking' || event.progress_type === 'text')
+        && last?.type === 'progress'
+        && last.progress_type === event.progress_type) {
+        last.message = `${last.message ?? ''}${event.message ?? ''}`;
+      } else {
+        current.push(event);
+      }
+    }
+    executionEventsRef.current[key] = current;
+    executionDirtyKeysRef.current.add(key);
+    if (executionPublishFrameRef.current) return;
+    executionPublishFrameRef.current = requestAnimationFrame(() => {
+      executionPublishFrameRef.current = 0;
+      const next = { ...executionEventsRef.current };
+      for (const dirtyKey of executionDirtyKeysRef.current) {
+        next[dirtyKey] = [...(executionEventsRef.current[dirtyKey] ?? [])];
+      }
+      executionDirtyKeysRef.current.clear();
+      setExecutionEvents(next);
+    });
   }, []);
   // 预览标签页（多文件同时打开；随会话隔离，激活会话切换时统一清空）
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
@@ -1579,10 +1624,50 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     sendRequest({ type: 'web_request_agent_tasks' });
   }, [sendRequest]);
 
+  // 折叠态后台任务入口需要在任务静默结束时也能清空：有运行中任务时
+  // 周期刷新，无任务时停止轮询。
+  const hasRunningTasks = agentTasks.some((task) => task.can_stop);
+  useEffect(() => {
+    if (!hasRunningTasks) return;
+    const timer = window.setInterval(requestAgentTasks, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningTasks, requestAgentTasks]);
+
   /** 终止单个后台任务；回执由 web_task_stopped 事件结算 */
   const stopAgentTask = useCallback((taskId: string): void => {
     sendRequest({ type: 'web_stop_task', task_id: taskId, request_id: genRequestId('task') });
   }, [sendRequest]);
+
+  /** 拉取工具调用的已保存过程（打开右栏时补齐历史） */
+  const requestExecutionEvents = useCallback((toolUseId: string): void => {
+    if (!toolUseId) return;
+    sendRaw({
+      type: 'web_execution_events', tool_use_id: toolUseId,
+      session_id: activeSessionIdRef.current ?? undefined,
+    });
+  }, [sendRaw]);
+
+  /**
+   * 打开执行详情标签页
+   *
+   * 只对子智能体与命令开放；写入/编辑沿用现有文件与 Git 预览。
+   */
+  const openExecutionTab = useCallback((toolUseId: string, title: string, toolName?: string): void => {
+    if (!toolUseId || toolName !== 'agent') return;
+    const key = `execution|${toolUseId}`;
+    const tabs = previewTabsRef.current;
+    if (!tabs.some((tab) => tab.key === key)) {
+      applyPreviewTabs([
+        ...tabs,
+        {
+          key, path: title || toolName, kind: 'execution', payload: null,
+          loading: false, toolUseId, toolName,
+        },
+      ]);
+    }
+    setActivePreviewKey(key);
+    requestExecutionEvents(toolUseId);
+  }, [applyPreviewTabs, requestExecutionEvents]);
 
   /** 拉取会话内修改文件列表（随活跃会话；显式绑定会话，切会话后由统一刷新重拉） */
   const requestSessionFiles = useCallback((): void => {
@@ -2007,6 +2092,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             return; // 前一条命令收尾，后一条真实 user 仍在等回执
           }
           finishLine(sid);
+          // 轮次结束后刷新任务列表，避免折叠态后台任务按钮保留过期计数
+          requestAgentTasks();
           return;
         }
 
@@ -2054,11 +2141,28 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           const id = oldAnchor?.tool_use_id ?? wireId;
           const pending = view.pendingToolCalls.find((p) => p.tool_use_id === id);
           if (evt.type === 'tool_progress') {
-            if (!pending || !evt.message) return;
+            if (evt.message == null) return;
             const type = evt.progress_type ?? 'status';
+            const toolName = pending?.tool_name ?? oldAnchor?.tool_name ?? name;
+            // 后台 agent 在工具回执之后没有 pending 锚点，按进度类型识别，
+            // 不能依赖 pending/oldAnchor 才能写入右栏过程
+            const isAgentEvent = toolName === 'agent'
+              || ['thinking', 'text', 'tool', 'tool_start', 'tool_result'].includes(type);
+            if (isAgentEvent && (id || wireId)) {
+              appendExecutionEvent(sid, id || wireId, {
+                type: 'progress', message: evt.message, progress_type: type,
+              });
+            }
+            if (!pending || isAgentEvent) return;
+            // 文件工具仍有生成中的内容/diff 预览；Shell 不再流式输出
+            const isChange = toolName === 'write_file' || toolName === 'edit_file';
+            if (!isChange || (type !== 'file_content' && type !== 'file_diff')) return;
             const progress = [...(pending.progressMessages ?? [])];
             const last = progress[progress.length - 1];
-            if ((type === 'thinking' || type === 'text') && last?.type === type) {
+            if (type === 'file_content' || type === 'file_diff') {
+              // 文件预览是累计快照，不重复累加
+              progress.splice(0, progress.length, { type, message: evt.message });
+            } else if (last?.type === type) {
               progress[progress.length - 1] = { type, message: last.message + evt.message };
             } else {
               progress.push({ type, message: evt.message });
@@ -2073,6 +2177,24 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           const toolName = name ?? oldAnchor?.tool_name ?? 'tool';
           const toolId = id || `local-tool-${genRequestId('tool')}`;
           const toolInput = input && Object.keys(input).length ? input : pending?.tool_input ?? oldAnchor?.tool_input;
+          if ((evt.type === 'tool_started' || evt.type === 'tool_input_updated')
+            && toolName === 'agent') {
+            appendExecutionEvent(sid, toolId, {
+              type: 'start', tool_name: toolName, tool_input: toolInput,
+            });
+            // 参数到达后刷新执行详情标签标题，避免一直显示 "Agent"
+            const rawTitle = toolName === 'agent'
+              ? String(toolInput?.description || toolInput?.prompt || '')
+              : String(toolInput?.command || '');
+            const title = rawTitle.trim().replace(/\s+/g, ' ').slice(0, 60);
+            if (title) {
+              const tabKey = `execution|${toolId}`;
+              const tabs = previewTabsRef.current;
+              if (tabs.some((tab) => tab.key === tabKey && tab.path !== title)) {
+                applyPreviewTabs(tabs.map((tab) => tab.key === tabKey ? { ...tab, path: title } : tab));
+              }
+            }
+          }
           if (!oldAnchor) {
             commitAssistant(sid);
             const buf = getBuffer(sid);
@@ -2099,6 +2221,14 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             progress_messages: pending?.progressMessages ?? evt.item?.progress_messages,
             structured_output: evt.structured_output ?? evt.item?.structured_output,
           });
+          if (toolName === 'agent') {
+            appendExecutionEvent(sid, toolId, {
+              type: 'result', tool_name: toolName,
+              output: evt.output ?? evt.item?.text ?? '',
+              is_error: evt.item?.is_error ?? evt.is_error,
+              structured_output: evt.structured_output ?? evt.item?.structured_output,
+            });
+          }
           patchView(sid, { items, pendingToolCalls: view.pendingToolCalls.filter((p) => p !== pending) });
           if (CHANGE_TOOLS.has(toolName) && sid === activeSessionIdRef.current) refreshRightPanel();
           return;
@@ -2514,6 +2644,22 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         }
         return;
       }
+      if (evt.type === 'web_execution_events') {
+        const sid = evt.session_id || activeSessionIdRef.current;
+        const toolUseId = evt.tool_use_id;
+        const incoming = (evt.execution_events as ExecutionEvent[]) ?? [];
+        if (sid && toolUseId) {
+          const key = `${sid}|${toolUseId}`;
+          const existing = executionEventsRef.current[key] ?? [];
+          // 服务端侧车通常更完整；本地已收到更多实时事件时保留本地
+          if (incoming.length >= existing.length) {
+            const next = { ...executionEventsRef.current, [key]: incoming };
+            executionEventsRef.current = next;
+            setExecutionEvents(next);
+          }
+        }
+        return;
+      }
       if (evt.type === 'web_agent_tasks') {
         // 智能体与后台任务（随会话隔离）：归属活跃会话或未标记时应用
         const sid = evt.session_id;
@@ -2524,6 +2670,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       }
       if (evt.type === 'web_task_stopped') {
         if (evt.error) onCommandResultRef.current?.(evt.error, 'error');
+        requestAgentTasks();
         return;
       }
       if (evt.type === 'web_media_content') {
@@ -2821,6 +2968,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       transcriptReplaceTick: view?.transcriptReplaceTick ?? 0,
       requestHistory, forkSession,
       subscribeFileMentions, requestFileMentions,
+      executionEvents, openExecutionTab, requestExecutionEvents,
       previewTabs,
       activePreviewKey,
       activePreviewTab: previewTabs.find((tb) => tb.key === activePreviewKey) ?? null,
@@ -2884,6 +3032,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     browserState, browserFrameStore, browserOpActive, browserStarting, markBrowserOpActive,
     requestHistory, forkSession,
     subscribeFileMentions, requestFileMentions,
+    executionEvents, openExecutionTab, requestExecutionEvents,
     previewTabs, activePreviewKey,
     activatePreviewTab, closePreviewTab, closeOtherPreviewTabs, closeAllPreviewTabs, switchPreviewTabKind,
     requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,

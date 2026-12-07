@@ -931,7 +931,7 @@ export default function App() {
     window.setTimeout(() => setStoppingTaskIds((ids) => ids.filter((id) => id !== taskId)), 10000);
   }, [session.stopAgentTask]);
 
-  /** 后台任务入口：展开右栏并定位到智能体与任务区块 */
+  /** 后台运行入口：展开右栏（包含后台 agent 与后台 shell） */
   const openBackgroundTasks = useCallback(() => {
     setBackgroundTasksFocus(value => value + 1);
     setRightPanelCollapsed(false);
@@ -1080,6 +1080,12 @@ export default function App() {
     if (kind === 'diff') session.openFileDiff(path);
     else session.openSessionFile(path);
   }, [session.openFileDiff, session.openSessionFile]);
+
+  // 执行详情入口：稳定回调，避免聊天工具卡每次渲染都让 memo 失效
+  const handleOpenExecution = useCallback((toolUseId: string, title: string, toolName?: string) => {
+    setPreviewHidden(false);
+    session.openExecutionTab(toolUseId, title, toolName);
+  }, [session.openExecutionTab]);
 
   // 分叉会话（聊天气泡底部 fork 按钮触发）：保留前 N 轮复制为新会话，
   // 后端完成后经 web_restore_completed 自动切换视图
@@ -1468,7 +1474,8 @@ export default function App() {
           turnOutline={session.turnOutline} firstLoadedTurn={session.firstLoadedTurn}
           loadingHistory={session.loadingHistory} onRequestHistory={session.requestHistory}
           transcriptReplaceTick={session.transcriptReplaceTick}
-          onOpenSessionFile={handleOpenSessionFile}>
+          onOpenSessionFile={handleOpenSessionFile}
+          onOpenExecution={handleOpenExecution}>
           {/* 欢迎态：输入框 + 工具栏注入到标题/副标题下方（ChatArea 内渲染） */}
           {welcomeVisible && composer}
         </ChatArea>
@@ -1503,7 +1510,8 @@ export default function App() {
             lang={lang} status={session.status} onToggle={toggleRightPanel}
             showPreviewRestore={previewHidden && session.previewTabs.length > 0}
             onRestorePreview={() => setPreviewHidden(false)}
-            backgroundTaskCount={session.agentTasks.filter((task) => task.can_stop).length}
+            backgroundTaskCount={session.agentTasks.filter((task) => task.can_stop
+              && (task.type !== 'agent' || task.execution === 'background')).length}
             onOpenBackgroundTasks={openBackgroundTasks}
           />
         )}
@@ -1540,7 +1548,15 @@ export default function App() {
           todoItems={session.todoItems}
           agentTasks={session.agentTasks}
           onRequestAgentTasks={() => session.requestAgentTasks()}
-          onViewAgentTask={(id) => session.viewAgentSummary(id)}
+          onViewAgentTask={(id) => {
+            const item = session.agentTasks.find((task) => task.id === id);
+            if (item?.type === 'agent' && item.tool_use_id) {
+              setPreviewHidden(false);
+              session.openExecutionTab(item.tool_use_id, item.title, 'agent');
+              return;
+            }
+            session.viewAgentSummary(id);
+          }}
           onStopAgentTask={handleStopAgentTask} stoppingTaskIds={stoppingTaskIds}
           backgroundTasksFocus={backgroundTasksFocus}
           fileTree={session.fileTree} fileTreeLoadingPaths={session.fileTreeLoadingPaths}
@@ -1627,6 +1643,14 @@ export default function App() {
             pickMode={browserPickMode && session.browserState?.open === true}
             onTogglePickMode={() => setBrowserPickMode((v) => !v)}
             onGuestTabOpened={() => session.openBrowserPreview({ activateNewestBrowserTab: true })}
+            executionSessionId={session.activeSessionId}
+            executionEvents={session.executionEvents}
+            executionStatuses={Object.fromEntries(
+              session.agentTasks
+                .filter((task) => task.tool_use_id)
+                .map((task) => [task.tool_use_id as string, task.status]),
+            )}
+            onRequestExecutionEvents={session.requestExecutionEvents}
             onHideColumn={() => setPreviewHidden(true)} />
         </div>
       )}

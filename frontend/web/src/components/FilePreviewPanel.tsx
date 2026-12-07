@@ -22,8 +22,12 @@ import { normalizeBrowserInput } from '../lib/browserUrl';
 import type { BrowserFrameStore } from '../lib/browserFrameStore';
 import { CopyButton, FilePreviewBody, splitFilePath } from './FileViewerModal';
 import { FileViewModeToggle } from './FileRichPreview';
-import { CloseIcon, FileIcon, GlobeIcon, MinusIcon, PlusIcon, PopOutIcon, TrashIcon } from './icons';
-import type { BrowserState, PreviewTab } from '../types/protocol';
+import {
+  CloseIcon, CpuIcon, FileIcon, GlobeIcon, MinusIcon, PlusIcon, PopOutIcon,
+  TrashIcon,
+} from './icons';
+import ExecutionDetail from './ExecutionDetail';
+import type { BrowserState, ExecutionEvent, PreviewTab } from '../types/protocol';
 
 /**
  * FilePreviewPanel 组件属性接口
@@ -83,6 +87,14 @@ interface FilePreviewPanelProps {
   onTogglePickMode?: () => void;
   /** 用户点击（target=_blank）产生的新浏览器 tab 已创建：激活它 */
   onGuestTabOpened?: () => void;
+  /** 当前活跃会话 ID（执行详情按会话隔离） */
+  executionSessionId?: string | null;
+  /** 执行过程事件（键 `${sessionId}|${toolUseId}`） */
+  executionEvents?: Record<string, ExecutionEvent[]>;
+  /** 执行详情对应的任务状态（键 tool_use_id；用于后台 Agent 完成态） */
+  executionStatuses?: Record<string, string>;
+  /** 轮询执行过程（跨进程后台 Agent 只能通过侧车增量刷新） */
+  onRequestExecutionEvents?: (toolUseId: string) => void;
 }
 
 /**
@@ -97,6 +109,7 @@ export default function FilePreviewPanel({
   onOpenContent, onOpenDiff, onPopOut, onHideColumn,
   browserState, browserFrameStore, browserOpActive, browserStarting, isDesktop, sendRequest, onPickResult,
   onOpenBrowser, pickMode, onTogglePickMode, onGuestTabOpened,
+  executionSessionId, executionEvents, executionStatuses, onRequestExecutionEvents,
 }: FilePreviewPanelProps) {
   // 浏览器 Tab：主体由 BrowserPreviewBody 全权渲染（工具栏 + 画面区），
   // 文件专属头部（路径/复制/Diff 切换）不适用
@@ -110,6 +123,10 @@ export default function FilePreviewPanel({
     return <aside className="panel-card panel-card-right-stack preview-card flex flex-col h-full shrink-0 overflow-hidden select-none" style={{ width: `${width}px` }} />;
   }
   const isBrowserTab = activePreview.kind === 'browser';
+  const isExecutionTab = activePreview.kind === 'execution';
+  const executionKey = activePreview.toolUseId && executionSessionId
+    ? `${executionSessionId}|${activePreview.toolUseId}` : '';
+  const activeExecutionEvents = executionKey ? (executionEvents?.[executionKey] ?? []) : [];
   // 浏览器层展示的 tab：激活时为当前浏览器 tab（内容与顶栏一致），
   // 文件 tab 激活时保持第一个浏览器 tab 常驻（保活，display 隐藏）
   const browserTabInStrip = isBrowserTab
@@ -165,6 +182,8 @@ export default function FilePreviewPanel({
               >
                 {isBrowser ? (
                   <GlobeIcon className="w-3.5 h-3.5 shrink-0 text-primary" />
+                ) : tab.kind === 'execution' ? (
+                  <CpuIcon className="w-3.5 h-3.5 shrink-0 text-primary" />
                 ) : (
                   <FileIcon className="w-3.5 h-3.5 shrink-0" color={fileIconColor(tab.path)} />
                 )}
@@ -230,7 +249,7 @@ export default function FilePreviewPanel({
 
       {/* 头部：激活 tab 的完整路径 + 视图切换/复制/弹窗/关闭（浏览器 Tab 无文件头部，
           由 BrowserPreviewBody 自带工具栏） */}
-      {!isBrowserTab && (
+      {!isBrowserTab && !isExecutionTab && (
       <div className="px-4 pt-2.5 pb-3 border-b border-border-light shrink-0">
         <div className="flex items-center gap-1.5">
           <div className="flex-1 min-w-0">
@@ -304,7 +323,20 @@ export default function FilePreviewPanel({
             />
           </div>
         )}
-        {!isBrowserTab && (
+        {isExecutionTab && (
+          <div className="absolute inset-0 overflow-hidden select-text">
+            <ExecutionDetail
+              lang={lang}
+              tab={activePreview}
+              events={activeExecutionEvents}
+              taskStatus={activePreview.toolUseId
+                ? executionStatuses?.[activePreview.toolUseId]
+                : undefined}
+              onRequestExecutionEvents={onRequestExecutionEvents}
+            />
+          </div>
+        )}
+        {!isBrowserTab && !isExecutionTab && (
           <div className="absolute inset-0 overflow-hidden select-text">
             <FilePreviewBody lang={lang} payload={payload ?? { path: activePreview.path }} loading={activePreview.loading} viewMode={richViewMode} />
           </div>
