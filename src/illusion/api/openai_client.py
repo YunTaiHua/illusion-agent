@@ -40,6 +40,7 @@ from illusion.api.client import (
     ApiStreamEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
+    ApiToolInputDeltaEvent,
 )
 from illusion.api.compat import (
     THINKING_PASSBACK_PLACEHOLDER,
@@ -1104,6 +1105,7 @@ class OpenAICompatibleClient:
                             "arguments": "",
                             "extra_content": None,
                             "started": False,
+                            "emitted_arguments": 0,
                         }
                     entry = collected_tool_calls[idx]
                     if tc_delta.id and not entry["id"]:
@@ -1117,12 +1119,20 @@ class OpenAICompatibleClient:
                             entry["name"] = tc_delta.function.name
                         if tc_delta.function.arguments:
                             entry["arguments"] += tc_delta.function.arguments
-                    # 名称和 ID 可能分别到达，同一 index 两者齐全才预告一次。
-                    if entry["name"] and entry["id"] and not entry["started"]:
-                        entry["started"] = True
-                        yield ApiToolCallStartedEvent(
-                            tool_name=entry["name"], tool_use_id=entry["id"],
-                        )
+                    # 身份齐全后先发开始事件，再补发累计参数；首段即使
+                    # 早于 ID 到达也不会丢失。
+                    if entry["name"] and entry["id"]:
+                        if not entry["started"]:
+                            entry["started"] = True
+                            yield ApiToolCallStartedEvent(
+                                tool_name=entry["name"], tool_use_id=entry["id"],
+                            )
+                        partial = entry["arguments"][entry["emitted_arguments"]:]
+                        if partial:
+                            entry["emitted_arguments"] = len(entry["arguments"])
+                            yield ApiToolInputDeltaEvent(
+                                tool_use_id=entry["id"], delta=partial, tool_name=entry["name"],
+                            )
 
             # chunk 中的使用量（如果 provider 发送；兼容 Moonshot 的
             # choices[0] 非标准位置）
@@ -1479,6 +1489,13 @@ class OpenAICompatibleClient:
                     idx = event.output_index
                     if idx in collected_tool_calls:
                         collected_tool_calls[idx]["arguments"] += event.delta
+                        entry = collected_tool_calls[idx]
+                        if entry["id"] and event.delta:
+                            yield ApiToolInputDeltaEvent(
+                                tool_use_id=entry["id"],
+                                delta=event.delta,
+                                tool_name=entry["name"],
+                            )
 
                 elif isinstance(event, ResponseFunctionCallArgumentsDoneEvent):
                     idx = event.output_index

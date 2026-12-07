@@ -60,6 +60,7 @@ from illusion.api.client import (
     ApiStreamEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
+    ApiToolInputDeltaEvent,
 )
 from illusion.api.codex_client import (
     _format_error_message,
@@ -459,6 +460,8 @@ class ResponsesApiClient:
 
         content: list[ContentBlock] = []
         current_text_parts: list[str] = []
+        # output_index → (call_id, name)：参数增量只携带索引
+        tool_calls_by_index: dict[int, tuple[str, str]] = {}
         collected_reasoning = ""
         # 最近一个已完成的 reasoning item（配对给其后的 function_call）
         pending_reasoning_item: dict[str, Any] | None = None
@@ -504,11 +507,23 @@ class ResponsesApiClient:
                         if isinstance(item, dict) and item.get("type") == "function_call":
                             tool_name = item.get("name", "")
                             tool_use_id = item.get("call_id", "") or item.get("id", "")
+                            if isinstance(event.get("output_index"), int):
+                                tool_calls_by_index[event["output_index"]] = (tool_use_id, tool_name)
                             if tool_name:
                                 yield ApiToolCallStartedEvent(
                                     tool_name=tool_name,
                                     tool_use_id=tool_use_id,
                                 )
+                    elif event_type == "response.function_call_arguments.delta":
+                        delta = event.get("delta")
+                        if isinstance(delta, str) and delta:
+                            index = event.get("output_index")
+                            tool_use_id, tool_name = tool_calls_by_index.get(
+                                index if isinstance(index, int) else -1, ("", ""),
+                            )
+                            yield ApiToolInputDeltaEvent(
+                                tool_use_id=tool_use_id, delta=delta, tool_name=tool_name,
+                            )
                     elif event_type == "response.output_item.done":
                         item = event.get("item")
                         if not isinstance(item, dict):

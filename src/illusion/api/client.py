@@ -175,8 +175,20 @@ class ApiToolCallStartedEvent:
     tool_use_id: str = ""
 
 
+@dataclass(frozen=True)
+class ApiToolInputDeltaEvent:
+    """尚未定稿的工具参数片段，仅用于展示，不据此执行工具。"""
+
+    tool_use_id: str
+    delta: str
+    tool_name: str = ""
+
+
 # 流事件联合类型
-ApiStreamEvent = ApiTextDeltaEvent | ApiMessageCompleteEvent | ApiRetryEvent | ApiToolCallStartedEvent
+ApiStreamEvent = (
+    ApiTextDeltaEvent | ApiMessageCompleteEvent | ApiRetryEvent
+    | ApiToolCallStartedEvent | ApiToolInputDeltaEvent
+)
 
 
 class SupportsStreamingMessages(Protocol):
@@ -548,6 +560,8 @@ class AnthropicApiClient:
             # 通过 output_config.effort 控制推理深度（兼容 Claude、DeepSeek、StepFun 等）
             params["output_config"] = {"effort": effort_val}
 
+        # 内容块索引 → (ID, 名称)：参数增量只携带索引，需要回查身份
+        tool_blocks: dict[int, tuple[str, str]] = {}
         try:
             async with self._client.messages.stream(
                 **params, extra_headers=extra_headers
@@ -558,6 +572,12 @@ class AnthropicApiClient:
                     if event_type == "content_block_start":
                         block = getattr(event, "content_block", None)
                         if getattr(block, "type", None) == "tool_use":
+                            index = getattr(event, "index", -1)
+                            if isinstance(index, int) and index >= 0:
+                                tool_blocks[index] = (
+                                    getattr(block, "id", ""),
+                                    getattr(block, "name", ""),
+                                )
                             yield ApiToolCallStartedEvent(
                                 tool_name=getattr(block, "name", ""),
                                 tool_use_id=getattr(block, "id", ""),
@@ -577,6 +597,20 @@ class AnthropicApiClient:
                         thinking = getattr(delta, "thinking", "") or getattr(delta, "text", "")
                         if thinking:
                             yield ApiTextDeltaEvent(text="", reasoning=thinking)
+                        continue
+                    if delta_type == "input_json_delta":
+                        partial = getattr(delta, "partial_json", "")
+                        if not partial:
+                            continue
+                        index = getattr(event, "index", -1)
+                        tool_use_id, tool_name = tool_blocks.get(
+                            index if isinstance(index, int) else -1, ("", ""),
+                        )
+                        yield ApiToolInputDeltaEvent(
+                            tool_use_id=tool_use_id,
+                            delta=partial,
+                            tool_name=tool_name,
+                        )
 
                 # 获取最终消息
                 final_message = await stream.get_final_message()
