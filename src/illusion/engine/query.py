@@ -40,6 +40,7 @@ from illusion.api.client import (
     ApiRetryEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
+    ApiToolInputDeltaEvent,
     SupportsStreamingMessages,
 )
 from illusion.api.effort import EffortLevel
@@ -78,6 +79,11 @@ from illusion.tools.base import (
     ToolExecutionContext,
     ToolRegistry,
     format_input_error,
+)
+from illusion.tools.diff_utils import (
+    FILE_CHANGE_TOOLS,
+    MAX_PREVIEW_INPUT_BYTES,
+    file_change_preview,
 )
 from illusion.utils.file_state_cache import FileStateCache
 
@@ -696,6 +702,9 @@ class QueryContext:
     # 并发 drain 队列；且并发场景下进度消息意义有限（用户更关心整体完成情况）。
     # 如需支持，需改造为 wait(FIRST_COMPLETED) + 共享队列（消息带 tool_use_id 区分）。
     progress_queue: asyncio.Queue[tuple[str, str, str]] | None = None
+    # 轮次结束后仍可能有后台 agent 上报进度：队列不存在时交给宿主注入
+    # 的接收器直接持久化并推送。
+    progress_sink: Callable[[str, str, str], Awaitable[None]] | None = None
     # 最后一次 API 调用的真实用量（含缓存分项）及消息数快照。
     # 由 QueryEngine 创建 QueryContext 时从自身快照复制；
     # run_query 内压缩成功后会被清除，防止用压缩前的 context_size 重复压缩。
@@ -857,6 +866,13 @@ async def run_query(
 
         final_message: ConversationMessage | None = None
         usage = UsageSnapshot()
+        # 只有写入/编辑需要参数期内容预览。原始参数留在引擎内部，
+        # 下游只收到处理后的代码或 diff。
+        preview_inputs: dict[str, str] = {}
+        preview_tools: dict[str, str] = {}
+        visible_previews: dict[str, tuple[str, str, str]] = {}
+        # 文件预览节流：记录上次发送的内容长度与时间，避免逐 token 全量重发
+        preview_emit: dict[str, tuple[int, float]] = {}
 
         try:
             # 流式请求模型响应
@@ -890,8 +906,41 @@ async def run_query(
                         )
                     ), None
                     continue
+                if isinstance(event, ApiToolInputDeltaEvent):
+                    tool_id = event.tool_use_id
+                    tool_name = event.tool_name or preview_tools.get(tool_id, "")
+                    if not tool_id or tool_name not in FILE_CHANGE_TOOLS or not event.delta:
+                        continue
+                    partial = preview_inputs.get(tool_id, "")
+                    if len(partial) + len(event.delta) > MAX_PREVIEW_INPUT_BYTES:
+                        continue
+                    partial += event.delta
+                    preview_inputs[tool_id] = partial
+                    # 在解析 JSON / 计算 diff 之前先节流，避免每 token
+                    # 同步重算完整参数造成 O(n²) 开销
+                    last_len, last_at = preview_emit.get(tool_id, (0, 0.0))
+                    now = time.monotonic()
+                    if last_len and len(partial) - last_len < 512 and now - last_at < 0.25:
+                        continue
+                    preview = file_change_preview(tool_name, partial)
+                    previous = visible_previews.get(tool_id)
+                    if preview is not None and preview != previous:
+                        path, preview_type, content = preview
+                        if previous is None or previous[0] != path:
+                            yield ToolExecutionStarted(
+                                tool_name=tool_name,
+                                tool_input={"file_path": path},
+                                tool_use_id=tool_id,
+                            ), None
+                        visible_previews[tool_id] = preview
+                        preview_emit[tool_id] = (len(partial), now)
+                        yield ToolProgressEvent(
+                            tool_use_id=tool_id, message=content, progress_type=preview_type,
+                        ), None
+                    continue
                 if isinstance(event, ApiToolCallStartedEvent):
                     # 模型开始生成工具调用时立即通知前端，无需等待完整参数
+                    preview_tools[event.tool_use_id] = event.tool_name
                     yield ToolExecutionStarted(
                         tool_name=event.tool_name,
                         tool_input={},
@@ -1071,10 +1120,9 @@ async def run_query(
                 ), None
                 tool_results_list.append(result)
             else:
-                # 多个工具：并发执行
-                # 注意：此路径不创建 progress_queue，故 _execute_tool_call 注入的
-                # on_progress 为 None，agent 工具前台模式在并发场景下不会上报子代理
-                # 进度。这是设计决策（见 QueryContext.progress_queue 注释）。
+                # 多个工具：并发执行。共享进度队列让任何工具的增量都
+                # 在完成前按到达顺序交付。
+                context.progress_queue = asyncio.Queue()
                 for tc in tool_calls:
                     # 始终发送带完整 tool_input 的 ToolExecutionStarted，
                     # 由下游（backend_host）通过 tool_use_id 去重避免前端重复显示
@@ -1111,21 +1159,60 @@ async def run_query(
                     for tool in (context.tool_registry.get(tc.name) for tc in tool_calls)
                 )
                 for i, tc in enumerate(tool_calls):
-                    previous = tasks[-1] if directory_change and tasks else None
-                    tasks.append(asyncio.ensure_future(_ordered(i, tc, previous)))
+                    previous_task = tasks[-1] if directory_change and tasks else None
+                    tasks.append(asyncio.ensure_future(_ordered(i, tc, previous_task)))
+                progress_get_task: asyncio.Task[Any] | None = None
                 try:
-                    for coro in asyncio.as_completed(tasks):
-                        idx, result, hook_ctxs, tool_meta = await coro
-                        all_hook_ctxs.extend(hook_ctxs)
-                        tool_results_list[idx] = result
-                        yield ToolExecutionCompleted(
-                            tool_name=tool_calls[idx].name,
-                            output=result.text_content,
-                            is_error=result.is_error,
-                            tool_use_id=tool_calls[idx].id,
-                            structured_output=tool_meta or None,
+                    pending_tasks: set[asyncio.Task[Any]] = set(tasks)
+                    while pending_tasks:
+                        assert context.progress_queue is not None
+                        progress_get_task = asyncio.ensure_future(context.progress_queue.get())
+                        done, _ = await asyncio.wait(
+                            pending_tasks | {progress_get_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if progress_get_task in done:
+                            if not progress_get_task.cancelled():
+                                tid, msg, ptype = progress_get_task.result()
+                                yield ToolProgressEvent(
+                                    tool_use_id=tid, message=msg, progress_type=ptype,
+                                ), None
+                        else:
+                            # 工具完成但进度读取未返回：取消本次等待，
+                            # 避免孤儿 get 任务偷走后续进度
+                            progress_get_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await progress_get_task
+                        progress_get_task = None
+                        while not context.progress_queue.empty():
+                            tid, msg, ptype = context.progress_queue.get_nowait()
+                            yield ToolProgressEvent(
+                                tool_use_id=tid, message=msg, progress_type=ptype,
+                            ), None
+                        for task in [task for task in tasks if task in done and task in pending_tasks]:
+                            pending_tasks.discard(task)
+                            idx, result, hook_ctxs, tool_meta = await task
+                            all_hook_ctxs.extend(hook_ctxs)
+                            tool_results_list[idx] = result
+                            yield ToolExecutionCompleted(
+                                tool_name=tool_calls[idx].name,
+                                output=result.text_content,
+                                is_error=result.is_error,
+                                tool_use_id=tool_calls[idx].id,
+                                structured_output=tool_meta or None,
+                            ), None
+                    assert context.progress_queue is not None
+                    while not context.progress_queue.empty():
+                        tid, msg, ptype = context.progress_queue.get_nowait()
+                        yield ToolProgressEvent(
+                            tool_use_id=tid, message=msg, progress_type=ptype,
                         ), None
                 finally:
+                    if progress_get_task is not None and not progress_get_task.done():
+                        progress_get_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await progress_get_task
+                    context.progress_queue = None
                     # 关键：取消所有未完成 task，避免孤儿 task 泄漏
                     pending = [task for task in tasks if not task.done()]
                     for task in pending:
@@ -1489,6 +1576,8 @@ async def _execute_tool_call(
     async def _emit_progress(message: str, progress_type: str = "status") -> None:
         if context.progress_queue is not None:
             await context.progress_queue.put((tool_use_id, message, progress_type))
+        elif context.progress_sink is not None:
+            await context.progress_sink(tool_use_id, message, progress_type)
 
     directory_changed = False
 

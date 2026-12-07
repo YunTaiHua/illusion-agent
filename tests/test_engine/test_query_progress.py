@@ -204,3 +204,59 @@ async def test_run_query_no_progress_events_for_plain_tool(tmp_path: Path):
     assert len(progress_events) == 0, f"read_file 不应产生进度事件，实际 {len(progress_events)}"
     # 验证工具正常完成
     assert any(isinstance(e, ToolExecutionCompleted) for e in events)
+
+
+class _ProgressToolA(_ProgressTool):
+    """并发场景的第一个进度工具。"""
+
+    name = "progress_a"
+
+
+class _ProgressToolB(_ProgressTool):
+    """并发场景的第二个进度工具。"""
+
+    name = "progress_b"
+
+
+@pytest.mark.asyncio
+async def test_parallel_tools_stream_progress_before_completion(tmp_path: Path):
+    """并发路径：每个工具的进度都应在自己的完成事件之前交付。"""
+    registry = ToolRegistry()
+    registry.register(_ProgressToolA())
+    registry.register(_ProgressToolB())
+
+    api_client = _FakeApiClient(
+        [
+            ConversationMessage(
+                role="assistant",
+                content=[
+                    TextBlock(text="Calling both."),
+                    ToolUseBlock(id="toolu_a", name="progress_a", input={}),
+                    ToolUseBlock(id="toolu_b", name="progress_b", input={}),
+                ],
+            ),
+            ConversationMessage(role="assistant", content=[TextBlock(text="Done.")]),
+        ]
+    )
+
+    context = _build_context(tmp_path, registry)
+    context.api_client = api_client  # type: ignore[assignment]
+    messages = [ConversationMessage.from_user_text("run both tools")]
+
+    events: list = []
+    async for event, _usage in run_query(context, messages):
+        events.append(event)
+
+    progress = [e for e in events if isinstance(e, ToolProgressEvent)]
+    assert len(progress) == 6
+    assert {e.tool_use_id for e in progress} == {"toolu_a", "toolu_b"}
+    for tool_id in ("toolu_a", "toolu_b"):
+        completed_idx = next(
+            i for i, e in enumerate(events)
+            if isinstance(e, ToolExecutionCompleted) and e.tool_use_id == tool_id
+        )
+        last_progress_idx = max(
+            i for i, e in enumerate(events)
+            if isinstance(e, ToolProgressEvent) and e.tool_use_id == tool_id
+        )
+        assert last_progress_idx < completed_idx

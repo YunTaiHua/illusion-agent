@@ -81,3 +81,38 @@ def test_change_metadata_update_counts_diff() -> None:
     assert meta["insertions"] == 2
     assert meta["deletions"] == 1
     assert meta["is_create"] is False
+
+
+def test_file_change_preview_edit_returns_diff_not_json() -> None:
+    """编辑参数预览只输出替换代码差异，不暴露参数键名。"""
+    from illusion.tools.diff_utils import file_change_preview
+
+    preview = file_change_preview(
+        "edit_file",
+        '{"file_path":"src/a.py","old_string":"old line","new_string":"new line"',
+    )
+    assert preview is not None
+    path, kind, content = preview
+    assert path == "src/a.py"
+    assert kind == "file_diff"
+    assert "new line" in content
+    assert "file_path" not in content
+    assert "old_string" not in content
+
+
+def test_file_change_preview_write_returns_content() -> None:
+    """写入预览只输出文件正文。"""
+    from illusion.tools.diff_utils import file_change_preview
+
+    preview = file_change_preview(
+        "write_file",
+        '{"file_path":"b.txt","content":"hello world',
+    )
+    assert preview == ("b.txt", "file_content", "hello world")
+
+
+def test_file_change_preview_ignores_read_tools() -> None:
+    """读取等普通工具不生成参数预览。"""
+    from illusion.tools.diff_utils import file_change_preview
+
+    assert file_change_preview("read_file", '{"file_path":"a.py"}') is None

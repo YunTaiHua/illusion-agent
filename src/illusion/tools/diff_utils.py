@@ -15,7 +15,46 @@
 
 from __future__ import annotations
 
+import difflib
 from typing import Any
+
+from pydantic_core import from_json
+
+FILE_CHANGE_TOOLS = frozenset({"write_file", "edit_file", "write", "edit"})
+MAX_PREVIEW_INPUT_BYTES = 128 * 1024
+
+
+def file_change_preview(tool_name: str, partial_json: str) -> tuple[str, str, str] | None:
+    """把尚未定稿的变更参数转成代码或差异，不返回参数 JSON。
+
+    仅解析已有的参数片段，不读取或修改目标文件。编辑预览只显示实际
+    替换的代码，写入预览直接返回文件正文。
+    """
+    if tool_name not in FILE_CHANGE_TOOLS or len(partial_json) > MAX_PREVIEW_INPUT_BYTES:
+        return None
+    try:
+        arguments = from_json(partial_json, allow_partial="trailing-strings")
+    except ValueError:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    path = arguments.get("file_path", arguments.get("path", ""))
+    if not isinstance(path, str) or not path:
+        return None
+    if tool_name in {"write_file", "write"}:
+        content = arguments.get("content")
+        return (path, "file_content", content) if isinstance(content, str) else None
+    old = arguments.get("old_string", arguments.get("old_str"))
+    new = arguments.get("new_string", arguments.get("new_str"))
+    if not isinstance(old, str) or not isinstance(new, str):
+        return None
+    # 不做超大文本的同步 diff，避免阻塞事件循环
+    if len(old) + len(new) > MAX_PREVIEW_INPUT_BYTES:
+        return None
+    diff = "\n".join(difflib.unified_diff(
+        old.splitlines(), new.splitlines(), fromfile=path, tofile=path, lineterm="",
+    ))
+    return (path, "file_diff", diff) if diff else None
 
 
 def count_diff_lines(diff_text: str) -> tuple[int, int]:
