@@ -107,10 +107,11 @@ interface LiveProcessProps {
   streamingReasoning?: string;
   reasoningStreaming?: boolean;
   liveContentRef?: (node: HTMLDivElement | null) => void;
+  onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
 }
 
 /** 动态工具占用调用开始时的转录位置。折叠只隐藏已完成的条目。 */
-const TaskCompleteSection = memo(function TaskCompleteSection({
+export const TaskCompleteSection = memo(function TaskCompleteSection({
   streaming,
   lang,
   items,
@@ -121,6 +122,7 @@ const TaskCompleteSection = memo(function TaskCompleteSection({
   streamingReasoning,
   reasoningStreaming,
   liveContentRef,
+  onOpenExecution,
 }: LiveProcessProps & {
   streaming: boolean;
   lang: UiLanguage;
@@ -146,22 +148,22 @@ const TaskCompleteSection = memo(function TaskCompleteSection({
       if (item.role === "tool") {
         const call = id ? pending.get(id) : undefined;
         if (call) {
-          nodes.push(<PendingToolBubble key={`tool:${id}`} call={call} />);
+          nodes.push(<PendingToolBubble key={`tool:${id}`} call={call} lang={lang} onOpenExecution={onOpenExecution} />);
           pending.delete(call.tool_use_id);
         } else if (!id || (!completed.has(id) && !(item.sourceToolId && completed.has(item.sourceToolId)))) {
           nodes.push(<InterruptedToolBubble key={`tool:${id ?? messageIndex}`} item={item} lang={lang} />);
         }
       } else if (open && item.role !== "plan") {
         const key = item.role === "tool_result" && id ? `tool:${id}` : `message:${messageIndex++}`;
-        nodes.push(<MessageBubble key={key} item={item} toolInputMap={toolInputMap} lang={lang} showActions={false} />);
+        nodes.push(<MessageBubble key={key} item={item} toolInputMap={toolInputMap} lang={lang} showActions={false} onOpenExecution={onOpenExecution} />);
       }
     }
     // 恢复或老快照可能只有在途工具数据，没有对应的开始条目。
     for (const call of pending.values()) {
-      nodes.push(<PendingToolBubble key={`tool:${call.tool_use_id}`} call={call} />);
+      nodes.push(<PendingToolBubble key={`tool:${call.tool_use_id}`} call={call} lang={lang} onOpenExecution={onOpenExecution} />);
     }
     return nodes;
-  }, [items, pendingToolCalls, open, toolInputMap, lang]);
+  }, [items, pendingToolCalls, open, toolInputMap, lang, onOpenExecution]);
 
   const { handleContextMenu: handleContentContextMenu } = useContentCollapse(
     () => setOpenOverride(false),
@@ -247,6 +249,8 @@ interface TurnViewProps extends LiveProcessProps {
   hasTopGap: boolean;
   /** 点击变更文件打开预览：added/modified 传 'diff'，否则 + 'content'（引用稳定） */
   onOpenSessionFile: (path: string, kind: "content" | "diff") => void;
+  /** 打开右栏执行详情（仅子智能体与命令） */
+  onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
 }
 
 /**
@@ -394,6 +398,8 @@ interface ChatAreaProps {
   transcriptReplaceTick: number;
   /** 点击变更文件打开预览：added/modified 传 'diff'，否则 + 'content'（引用稳定） */
   onOpenSessionFile: (path: string, kind: "content" | "diff") => void;
+  /** 打开右栏执行详情（仅子智能体与命令） */
+  onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
   /** 欢迎态注入到标题下方的内容（输入框 + 工具栏卡片；非欢迎态不渲染） */
   children?: ReactNode;
 }
@@ -429,6 +435,7 @@ export default function ChatArea({
   onRequestHistory,
   transcriptReplaceTick,
   onOpenSessionFile,
+  onOpenExecution,
   children,
 }: ChatAreaProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -1163,6 +1170,7 @@ export default function ChatArea({
                     onForkTurn={!isCommandTurn ? stableOnForkTurn : undefined}
                     hasTopGap={visIdx > 0}
                     onOpenSessionFile={onOpenSessionFile}
+                    onOpenExecution={onOpenExecution}
                   />
                 );
               })}
@@ -1218,7 +1226,7 @@ export default function ChatArea({
   );
 }
 
-function ThinkingIndicator({ lang }: { lang: UiLanguage }) {
+export function ThinkingIndicator({ lang }: { lang: UiLanguage }) {
   return (
     <div className="flex items-center gap-2.5 py-1">
       <span className="flex gap-1">

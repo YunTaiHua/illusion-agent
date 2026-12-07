@@ -269,28 +269,33 @@ body {
   color: var(--text-secondary);
   user-select: none;
 }
-/* 复制按钮 */
+/* 代码块自动换行（默认不换行，保留横向滚动） */
+.code-block-wrap pre.code-wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* 代码块功能按钮：尺寸与悬浮态与工具摘要区按钮一致 */
 .code-copy-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
   color: var(--text-disabled);
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 11px;
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
 }
 .code-copy-btn:hover {
   background: var(--bg-hover);
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 .code-copy-btn svg {
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
 }
 .code-copy-btn .copy-check {
   display: none;
@@ -301,6 +306,12 @@ body {
 .code-copy-btn.copied .copy-check {
   display: inline-flex;
 }
+/* 等宽字体禁用连字：避免 / > < 等字符在路径、diff 中被合并成连字 */
+.font-mono, pre, code, .hljs {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+
 /* 外层 <pre> 容器 */
 .prose pre {
   border-radius: 0 0 6px 6px;
@@ -309,6 +320,9 @@ body {
   background: var(--code-block-bg, #f8f9fb);
   margin: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb, var(--border-medium)) transparent;
   padding: 8px 12px;
 }
 /* 独立代码块（无顶栏时恢复完整圆角） */
@@ -383,10 +397,10 @@ pre code.hljs,
 .preview-scroll::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb, var(--border-medium));
   border-radius: 4px;
-  border: 1.5px solid transparent;
-  background-clip: content-box;
+  border: 0;
+  background-clip: border-box;
 }
-.preview-scroll::-webkit-scrollbar-thumb:hover { background-color: var(--text-secondary, #999); background-clip: content-box; }
+.preview-scroll::-webkit-scrollbar-thumb:hover { background-color: var(--text-secondary, #999); background-clip: border-box; }
 .preview-scroll::-webkit-scrollbar-corner { background: var(--bg-card, transparent); }
 
 /* 主聊天区滚动条：顶部活动范围截断（132px），与右栏折叠时的顶部按钮区不重叠。

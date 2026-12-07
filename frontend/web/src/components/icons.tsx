@@ -115,6 +115,49 @@ export function CpuIcon({ className }: { className?: string }) {
   );
 }
 
+/** 复制结果图标（单个方块 + 加号）。 */
+export function CopyResultIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+      <path d="M12 8v8M8 12h8" />
+    </svg>
+  );
+}
+
+/** 编辑工具图标（铅笔）。 */
+export function PencilIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10Z" />
+      <path d="m14 6 3 3" />
+    </svg>
+  );
+}
+
+/** 通用工具图标。 */
+export function WrenchIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L4 16.7V20h3.3l5.3-5.3a4 4 0 0 0 5.1-5.4l-2.6 2.6-2.3-2.3Z" />
+    </svg>
+  );
+}
+
+/**
+ * 终端图标（后台命令任务区块使用）。
+ *
+ * 圆角终端窗口 + 提示符与光标，与智能体的 CPU 图标区分实体类型。
+ */
+export function TerminalIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <path d="m7 9 3 3-3 3m6 0h4" />
+    </svg>
+  );
+}
+
 /**
  * 智能体/任务类型图标（智能体与任务行行首使用）。
  *

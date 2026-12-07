@@ -145,6 +145,53 @@ function CodeCopyButton({ text }: { text: string }) {
   );
 }
 
+/** 代码块换行切换按钮。 */
+function CodeWrapButton({ wrap, onToggle, lang }: { wrap: boolean; onToggle: () => void; lang: UiLanguage }) {
+  return (
+    <button
+      className="code-copy-btn"
+      onClick={onToggle}
+      title={wrap ? t(lang, 'disable_wrap') : t(lang, 'enable_wrap')}
+      aria-label={wrap ? t(lang, 'disable_wrap') : t(lang, 'enable_wrap')}
+    >
+      <span className="copy-icon">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 5h14M3 9h10a3 3 0 0 1 0 6h-3m2-2-2 2 2 2M3 13h2" />
+        </svg>
+      </span>
+    </button>
+  );
+}
+
+/**
+ * Markdown 代码块：语言标签、换行切换与复制按钮。
+ *
+ * 默认不换行并保留横向滚动；打开换行后按容器宽度折行。
+ */
+function CodeBlock({ lang, language, rawText, preProps, children }: {
+  lang: UiLanguage;
+  language: string;
+  rawText: string;
+  preProps: React.ComponentPropsWithoutRef<'pre'>;
+  children: React.ReactNode;
+}) {
+  const [wrap, setWrap] = useState(false);
+  return (
+    <div className="code-block-wrap">
+      <div className="code-block-header">
+        <span className="code-lang-label">{language}</span>
+        <div className="flex items-center gap-2">
+          <CodeCopyButton text={rawText} />
+          <CodeWrapButton wrap={wrap} onToggle={() => setWrap(!wrap)} lang={lang} />
+        </div>
+      </div>
+      <pre {...preProps} className={`${preProps.className ?? ''} ${wrap ? 'code-wrap' : ''}`}>
+        {trimCodeTrailingLines(children)}
+      </pre>
+    </div>
+  );
+}
+
 /** 媒体卡：本地/外链图片统一展示，点击在应用内放大 */
 function MediaImage({ src, alt, docDir, lang }: {
   src?: string; alt?: string; docDir?: string; lang: UiLanguage;
@@ -266,13 +313,9 @@ function buildComponents(lang: UiLanguage, docDir?: string) {
       const language = extractLanguage((codeChild?.props as Record<string, unknown>) || {}) || 'text';
       const rawText = extractText(codeChild?.props?.children ?? children);
       return (
-        <div className="code-block-wrap">
-          <div className="code-block-header">
-            <span className="code-lang-label">{language}</span>
-            <CodeCopyButton text={rawText} />
-          </div>
-          <pre {...rest}>{trimCodeTrailingLines(children)}</pre>
-        </div>
+        <CodeBlock lang={lang} language={language} rawText={rawText} preProps={rest}>
+          {children}
+        </CodeBlock>
       );
     },
     img: ({ src, alt }: React.ComponentPropsWithoutRef<'img'>) => (

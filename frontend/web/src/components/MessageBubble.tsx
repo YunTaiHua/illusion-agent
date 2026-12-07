@@ -11,7 +11,7 @@
  * @module MessageBubble
  */
 
-import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   parsePromptWebElementContexts,
   type WebElementContextComposerAttachment,
@@ -23,6 +23,7 @@ import MarkdownContent from "./MarkdownContent";
 import remarkSuperscript from "../remarkSuperscript";
 import { t, type UiLanguage } from "../i18n";
 import { useSmoothReveal } from "../hooks/useSmoothReveal";
+import { CodeView, DiffView } from "./FileViewerModal";
 import { toolDisplayName } from "../utils/toolDisplayName";
 import { renderAnsi } from "../utils/ansi";
 import { openImagePreview } from "../utils/imagePreview";
@@ -31,10 +32,149 @@ import { parseToolResultStat } from "../utils/turnGrouping";
 import {
   CheckIcon,
   CopyIcon,
+  CopyResultIcon,
+  CpuIcon,
+  FileIcon,
   GitForkIcon,
+  PencilIcon,
   RegenerateIcon,
   RewindIcon,
+  SearchIcon,
+  TerminalIcon,
+  WrenchIcon,
 } from "./icons";
+
+/** 右栏执行详情只用于子智能体；命令与文件工具不提供右栏过程。 */
+function supportsExecutionDetail(name: string): boolean {
+  return name === "agent";
+}
+
+/** 工具摘要区图标：按工具类别区分，避免所有工具共用文件图标。 */
+function ToolKindIcon({ name, className }: { name: string; className?: string }) {
+  const lower = name.toLowerCase();
+  const iconClass = className ?? "w-4 h-4";
+  if (lower === "agent") return <CpuIcon className={iconClass} />;
+  if (lower === "bash" || lower === "powershell") return <TerminalIcon className={iconClass} />;
+  if (lower === "write" || lower === "write_file" || lower === "edit" || lower === "edit_file") {
+    return <PencilIcon className={iconClass} />;
+  }
+  if (lower === "read" || lower === "read_file") return <FileIcon className={iconClass} />;
+  if (lower === "grep" || lower === "search" || lower === "glob") {
+    return <SearchIcon className={iconClass} />;
+  }
+  if (lower.startsWith("browser_") || lower === "web_fetch") return <GlobeIcon className={iconClass} />;
+  return <WrenchIcon className={iconClass} />;
+}
+
+/** 摘要区的小型复制按钮。 */
+function CopyMini({ text, label, kind }: { text: string; label: string; kind: "summary" | "result" }) {
+  const [copied, setCopied] = useState(false);
+  if (!text) return null;
+  const Icon = kind === "summary" ? CopyIcon : CopyResultIcon;
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1200);
+        }).catch(() => undefined);
+      }}
+      className="shrink-0 w-5 h-5 flex items-center justify-center rounded text-content-disabled hover:text-content-primary hover:bg-black/5 transition-colors cursor-pointer"
+    >
+      {copied ? <CheckIcon className="w-3 h-3" /> : <Icon className="w-3 h-3" />}
+      <span className="sr-only">{label}</span>
+    </button>
+  );
+}
+
+/** 工具结果卡：摘要区 + 结果区，摘要后跟复制与展开动作。 */
+function ToolCard({
+  lang,
+  name,
+  summaryNode,
+  copySummary,
+  copyResult,
+  diffStat,
+  status,
+  renderResult,
+  hasResult,
+  onExpand,
+}: {
+  lang: UiLanguage;
+  name: string;
+  summaryNode: React.ReactNode;
+  copySummary: string;
+  copyResult: string;
+  diffStat?: { insertions: number; deletions: number } | null;
+  status: "running" | "completed" | "failed";
+  renderResult: (wrap: boolean) => React.ReactNode;
+  hasResult: boolean;
+  onExpand?: () => void;
+}) {
+  const [wrap, setWrap] = useState(false);
+  return (
+    <div className="mt-1.5 ml-3.5 overflow-hidden rounded-lg border border-border-light bg-surface-card">
+      <div
+        className="flex items-center gap-2 px-3 py-2 min-h-[38px]"
+        title={copySummary}
+      >
+        <span className={`shrink-0 ${status === "failed" ? "text-danger" : "text-content-secondary"}`}>
+          <ToolKindIcon name={name} />
+        </span>
+        <div className="min-w-0 flex-1 truncate text-sm text-content-secondary">
+          {summaryNode}
+        </div>
+        {diffStat && (diffStat.insertions > 0 || diffStat.deletions > 0) && (
+          <span className="shrink-0 font-mono text-[11px] font-bold whitespace-nowrap">
+            {diffStat.insertions > 0 && <span className="text-diff-add">+{diffStat.insertions}</span>}
+            {diffStat.insertions > 0 && diffStat.deletions > 0 && <span> </span>}
+            {diffStat.deletions > 0 && <span className="text-diff-del">-{diffStat.deletions}</span>}
+          </span>
+        )}
+        {status === "running" && (
+          <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-primary animate-pulse-scale" />
+        )}
+        <CopyMini text={copySummary} label={t(lang, "copy_summary")} kind="summary" />
+        <CopyMini text={copyResult} label={t(lang, "copy_result")} kind="result" />
+        {hasResult && (
+          <button
+            type="button"
+            title={wrap ? t(lang, "disable_wrap") : t(lang, "enable_wrap")}
+            aria-label={wrap ? t(lang, "disable_wrap") : t(lang, "enable_wrap")}
+            onClick={(e) => { e.stopPropagation(); setWrap(!wrap); }}
+            className="shrink-0 w-5 h-5 flex items-center justify-center rounded text-content-disabled hover:text-content-primary hover:bg-black/5 transition-colors cursor-pointer"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 6h16M4 11h12a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M4 16h3" />
+            </svg>
+          </button>
+        )}
+        {onExpand && (
+          <button
+            type="button"
+            title={t(lang, "view_process")}
+            aria-label={t(lang, "view_process")}
+            onClick={(e) => { e.stopPropagation(); onExpand(); }}
+            className="shrink-0 w-5 h-5 flex items-center justify-center rounded text-content-disabled hover:text-primary hover:bg-black/5 transition-colors cursor-pointer"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5" />
+            </svg>
+          </button>
+        )}
+      </div>
+      {hasResult && (
+        <div className="border-t border-border-light bg-surface-card-alt">
+          {renderResult(wrap)}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /**
  * MessageBubble 组件属性接口
@@ -61,6 +201,8 @@ interface MessageBubbleProps {
   /** 助手气泡底部附加区块（渲染于正文之后、操作按钮之前，如单轮变更条；
    * 元素引用需由调用方 memo 保证，避免破坏本组件 memo） */
   footer?: React.ReactNode;
+  /** 打开右栏执行详情（仅子智能体与命令） */
+  onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
 }
 
 /**
@@ -205,6 +347,7 @@ function MessageBubble({
   showActions = true,
   actionsDisabled,
   footer,
+  onOpenExecution,
 }: MessageBubbleProps) {
   if (item.role === "user") {
     // 拾取元素块（# Web page elements:）单独美化渲染，正文走原纯文本路径
@@ -283,6 +426,9 @@ function MessageBubble({
         toolInput={toolInput}
         structuredOutput={item.structured_output}
         media={item.media}
+        lang={lang}
+        toolUseId={item.tool_use_id}
+        onOpenExecution={onOpenExecution}
       />
     );
   }
@@ -330,43 +476,6 @@ function isUnifiedDiffText(text: string): boolean {
 }
 
 /**
- * 统一 diff 文本渲染组件
- *
- * 按行渲染并为 diff 行着色（与 terminal 端行为一致）：
- * - `+` 新增：绿色
- * - `-` 删除：红色
- * - `@@` 块头：蓝色
- * 上下文行、`---`/`+++` 文件头保持默认色。
- */
-function DiffLines({ text }: { text: string }) {
-  return (
-    <>
-      {text.split(/\r?\n/).map((line, i) => {
-        // unified diff 的格式标记是行首第一个字符：+ 新增 / - 删除 / 空格 上下文。
-        // 不能 trimStart 后再判断，否则上下文行内容本身以 - / + 开头时
-        // （如无序列表 "- item"）会被误染成红/绿色
-        let color = "";
-        if (line.startsWith("+") && !line.startsWith("+++")) {
-          color = "text-diff-add";
-        } else if (line.startsWith("-") && !line.startsWith("---")) {
-          color = "text-diff-del";
-        } else if (line.startsWith("@@")) {
-          color = "text-diff-hunk";
-        }
-        return (
-          <div
-            key={i}
-            className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${color}`}
-          >
-            {line || "\u00A0"}
-          </div>
-        );
-      })}
-    </>
-  );
-}
-
-/**
  * 工具结果气泡组件
  *
  * 显示工具执行结果，支持展开/折叠查看详情。
@@ -393,6 +502,9 @@ export const ToolResultBubble = memo(function ToolResultBubble({
   toolInput,
   structuredOutput,
   media,
+  lang = "zh-CN",
+  toolUseId,
+  onOpenExecution,
 }: {
   name: string;
   text: string;
@@ -401,6 +513,12 @@ export const ToolResultBubble = memo(function ToolResultBubble({
   structuredOutput?: Record<string, unknown>;
   /** 附带媒体（browser_screenshot 等工具的截图；图片网格展示） */
   media?: { mime: string; data: string };
+  /** UI 语言 */
+  lang?: UiLanguage;
+  /** 工具调用 ID（仅子智能体与命令提供详情入口） */
+  toolUseId?: string;
+  /** 打开右栏执行详情 */
+  onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   // summarizeInput 用原名做大小写不敏感匹配，显示名用映射后的友好名
@@ -410,67 +528,85 @@ export const ToolResultBubble = memo(function ToolResultBubble({
     name === "agent" && toolInput
       ? getAgentDisplayName(toolInput)
       : toolDisplayName(name);
-  // 任务完成后直接用最终结果替换：流式阶段已累积展示思考过程，
-  // 完成后仅以最终结果（text）作为正文，不再保留/判断思考过程
-  const hasContent = !!text;
-  // 统一 diff 且无 ANSI 转义码时按行着色渲染；错误结果与 terminal 一致整行走错误色，
-  // 不启用 diff 着色（text 可能为空，需先守卫避免崩溃）
+  // 统一 diff 且无 ANSI 转义码时按行着色渲染
   const isDiff =
     !!text && !isError && !text.includes("\x1b[") && isUnifiedDiffText(text);
-  // 变更工具（edit_file/write_file）的增删行数：优先 structured_output
-  // （直播，工具 metadata 精确值），回退结果文本解析（恢复路径），
-  // 两条路径口径与单轮变更条一致
   const diffStat =
     !isError && (name === "edit_file" || name === "write_file")
       ? parseToolResultStat(text ?? "", structuredOutput)
       : null;
+  // 写入结果展示为全新增 diff；编辑缺少统一 diff 时用替换内容构造。
+  const filePath = String(toolInput?.file_path || toolInput?.path || "");
+  const writeContent = name === "write_file" && !isError
+    ? (typeof toolInput?.content === "string"
+        ? toolInput.content
+        : (isDiff ? null : text.replace(/^Created[^\n]*\n+/, "")))
+    : null;
+  const oldString = name === "edit_file" && !isError && typeof toolInput?.old_string === "string"
+    ? toolInput.old_string
+    : null;
+  const newString = name === "edit_file" && !isError && typeof toolInput?.new_string === "string"
+    ? toolInput.new_string
+    : null;
+  const synthesizedDiff = writeContent !== null
+    ? [
+        `--- /dev/null`,
+        `+++ ${filePath || "file"}`,
+        `@@ -0,0 +1,${writeContent.split(/\r?\n/).length} @@`,
+        ...writeContent.split(/\r?\n/).map((line) => `+${line}`),
+      ].join("\n")
+    : oldString !== null && newString !== null
+      ? (() => {
+          const oldLines = oldString.split(/\r?\n/);
+          const newLines = newString.split(/\r?\n/);
+          return [
+            `--- ${filePath || "file"}`,
+            `+++ ${filePath || "file"}`,
+            `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+            ...oldLines.map((line) => `-${line}`),
+            ...newLines.map((line) => `+${line}`),
+          ].join("\n");
+        })()
+      : null;
+  // 优先使用真实 unified diff；缺失时才用参数构造预览
+  const resultText = isDiff ? text : (synthesizedDiff ?? text);
+  const resultIsDiff = isDiff || (!!synthesizedDiff && !isError);
+  const isAgent = name === "agent";
+  const agentText = isAgent ? text.replace(/^Agent '[^\n]*\n+/, '') : text;
+  // 卡片摘要只展示位置/参数，不重复工具名，也不做灰体缩小
+  const summaryText = fullInputSummary(name, toolInput, summary || displayName);
+  const summaryNode = <span className={isError ? "text-danger" : "text-content-primary"}>{summaryText}</span>;
+  // read 结果去掉工具自带行号，交给 CodeView 统一渲染
+  const readContent = name === "read_file" || name === "read"
+    ? text.split(/\r?\n/).map((line) => line.replace(/^\s*\d+\t/, "")).join("\n")
+    : text;
+  // 保留 Read 工具的真实起始行号（offset > 0 时不能从 1 重新编号）
+  const readStartLine = (() => {
+    const match = text.match(/^\s*(\d+)\t/m);
+    return match ? Math.max(1, parseInt(match[1] ?? "1", 10)) : 1;
+  })();
+  const hasResult = !!resultText || !!media?.data;
+  const copySummary = summaryText;
 
   return (
     <div data-tool-row className="py-1">
       <button
-        onClick={() => hasContent && setOpen(!open)}
-        className={`flex items-start text-base transition-colors cursor-pointer text-left ${hasContent ? "text-content-secondary hover:text-content-primary" : ""}`}
+        type="button"
+        onClick={() => hasResult && setOpen(!open)}
+        title={copySummary}
+        className={`flex items-start text-base transition-colors text-left ${hasResult ? "cursor-pointer text-content-secondary hover:text-content-primary" : "text-content-secondary"}`}
       >
-        {/* 圆点右移 3px 使其对称轴（7px）与大脑图标重合；文本缩进不变
-            （3px + 8px + 9px = 14px + 6px = 20px）；mt-2 垂直居中。
-            dot-settle 落定动画：动态阶段脉冲缩放可能停在半程相位，完成瞬间
-            由本静态圆点接管并平滑放大回原尺寸，缩放动作完整收尾不突兀 */}
-        <span
-          className={`inline-block w-2 h-2 rounded-full shrink-0 mt-2 ml-[3px] mr-[9px] animate-dot-settle ${isError ? "bg-danger" : "bg-primary"}`}
-        />
+        <span className={`inline-block w-2 h-2 rounded-full shrink-0 mt-2 ml-[3px] mr-[9px] animate-dot-settle ${isError ? "bg-danger" : "bg-primary"}`} />
         <span className="flex-1 min-w-0 break-all">
-          <span className={isError ? "text-danger" : "text-content-primary"}>
-            {displayName}
-          </span>
-          {/* 预览行在展开/折叠时均保留，展开后与结果正文并存；字号介于工具名与正文之间 */}
+          <span className={isError ? "text-danger" : "text-content-primary"}>{displayName}</span>
           {summary && (
-            <span
-              className={`text-sm ${isError ? "text-danger" : "text-content-disabled"}`}
-            >
-              （{summary}）
-            </span>
+            <span className={`text-sm ${isError ? "text-danger" : "text-content-disabled"}`}> （{summary}）</span>
           )}
-          {isError && (
-            <span className="text-xs text-danger font-medium"> ERROR</span>
-          )}
-          {/* 该次编辑的增删行数（着色加粗数字，无分隔符；无法统计时不显示） */}
-          {diffStat && (diffStat.insertions > 0 || diffStat.deletions > 0) && (
-            <span className="ml-1.5 font-mono text-xs font-bold whitespace-nowrap">
-              {diffStat.insertions > 0 && (
-                <span className="text-diff-add">+{diffStat.insertions}</span>
-              )}
-              {diffStat.insertions > 0 && diffStat.deletions > 0 && (
-                <span> </span>
-              )}
-              {diffStat.deletions > 0 && (
-                <span className="text-diff-del">-{diffStat.deletions}</span>
-              )}
-            </span>
-          )}
+          {isError && <span className="text-xs text-danger font-medium"> ERROR</span>}
         </span>
       </button>
-      {/* 浏览器截图：标题行下方直接展示（默认可见，点击放大预览） */}
-      {media?.data && (
+      {/* 截图等媒体默认可见，不依赖展开结果卡 */}
+      {!open && media?.data && (
         <div className="mt-1 ml-3.5">
           <img
             src={`data:${media.mime || 'image/jpeg'};base64,${media.data}`}
@@ -481,52 +617,63 @@ export const ToolResultBubble = memo(function ToolResultBubble({
           />
         </div>
       )}
-      {open && hasContent && (
-        <div
-          className={`mt-1 ml-3.5 p-2.5 font-mono text-xs leading-relaxed max-h-96 overflow-y-auto scrollbar-hidden rounded-lg select-text ${isError ? "text-danger bg-danger/5 border border-danger/20" : "text-content-primary bg-surface-card-alt border border-border-light"}`}
-        >
-          {text &&
-            (isDiff ? (
-              <DiffLines text={text} />
-            ) : (
-              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                {renderAnsi(text)}
-              </div>
-            ))}
-        </div>
+      {open && hasResult && (
+        <ToolCard
+          lang={lang}
+          name={name}
+          summaryNode={summaryNode}
+          copySummary={copySummary}
+          copyResult={(name === "read_file" || name === "read") ? readContent : resultText}
+          diffStat={diffStat}
+          status={isError ? "failed" : "completed"}
+          hasResult={hasResult}
+          renderResult={(wrap) => (
+            <>
+              {media?.data && (
+                <div className="px-3 pt-2">
+                  <img
+                    src={`data:${media.mime || 'image/jpeg'};base64,${media.data}`}
+                    alt={text || name}
+                    onClick={() => openImagePreview(`data:${media.mime || 'image/jpeg'};base64,${media.data}`)}
+                    className="max-w-sm w-full rounded-lg border border-border-light cursor-zoom-in select-none"
+                    draggable={false}
+                  />
+                </div>
+              )}
+              {isAgent ? (
+                <div className="max-h-72 overflow-auto preview-scroll px-3 py-2.5 prose prose-sm max-w-full select-text text-content-primary [overflow-wrap:anywhere]">
+                  <MarkdownContent text={agentText} lang={lang} remarkPlugins={[remarkSuperscript]} />
+                </div>
+              ) : (name === "read_file" || name === "read") ? (
+                <CodeView
+                  content={readContent}
+                  path={filePath}
+                  truncated={false}
+                  truncatedLabel=""
+                  wrap={wrap}
+                  showFade={false}
+                  autoHeight
+                  startLine={readStartLine}
+                />
+              ) : resultIsDiff ? (
+                <DiffView content={resultText} emptyHint={t(lang, "no_process_events")} truncated={false} truncatedLabel="" wrap={wrap} showFade={false} autoHeight />
+              ) : (
+                <div className={`max-h-72 overflow-auto preview-scroll px-3 py-2.5 font-mono text-xs leading-relaxed select-text ${isError ? "text-danger" : "text-content-primary"} ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}`}>
+                  {renderAnsi(text)}
+                </div>
+              )}
+            </>
+          )}
+          onExpand={
+            toolUseId && onOpenExecution && supportsExecutionDetail(name)
+              ? () => onOpenExecution(toolUseId, summary || displayName, name)
+              : undefined
+          }
+        />
       )}
     </div>
   );
 });
-
-/**
- * 流式进度消息渲染（供 PendingToolBubble 使用）
- *
- * thinking/text 为增量流式片段（token 级累积），
- * tool/status 为完整消息，加 ▸ 前缀。
- */
-function ProgressMessages({
-  messages,
-}: {
-  messages: Array<{ message: string; type?: string }>;
-}) {
-  return (
-    <>
-      {messages.map((msg, i) => (
-        <div key={i} className="py-px">
-          {msg.message.split("\n").map((line, li) => (
-            <div key={li}>
-              {li === 0 && msg.type !== "thinking" && msg.type !== "text" && (
-                <span className="text-primary/70 mr-1">▸</span>
-              )}
-              {line || "\u00A0"}
-            </div>
-          ))}
-        </div>
-      ))}
-    </>
-  );
-}
 
 /**
  * 右键内容区域快速折叠的公共逻辑（对齐思考过程的右键折叠）
@@ -685,12 +832,21 @@ export const ThinkingBlock = memo(function ThinkingBlock({
  */
 export const PendingToolBubble = memo(function PendingToolBubble({
   call,
+  lang = "zh-CN",
+  onOpenExecution,
 }: {
   call: PendingToolCall;
+  /** UI 语言 */
+  lang?: UiLanguage;
+  /** 打开右栏执行详情（仅子智能体与命令） */
+  onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
 }) {
-  // 工具执行中默认展开（可实时查看执行过程；仅 agent 工具会上报进度消息，
-  // 普通工具无进度时展开态只显示标题行）；完成后由 ToolResultBubble 折叠展示
-  const [open, setOpen] = useState(true);
+  // 命令与文件变更展示流式结果；Agent 在聊天中只显示摘要，过程在右栏。
+  const isAgent = call.tool_name === "agent";
+  const isFileChange = call.tool_name === "write_file" || call.tool_name === "edit_file";
+  // 参数（描述/类型）到达后才算真正启动，此前不允许打开右栏
+  const agentStarted = isAgent && !!call.tool_input && Object.keys(call.tool_input).length > 0;
+  const [open, setOpen] = useState(false);
   // 与 terminal 端 BlinkingToolIndicator 对齐：tool_input 未到达时 summary 为空，
   // 只显示工具名；到达后始终在同一行显示命令摘要，不随进度区折叠而隐藏
   const summary = call.tool_input
@@ -702,59 +858,64 @@ export const PendingToolBubble = memo(function PendingToolBubble({
       ? getAgentDisplayName(call.tool_input as Record<string, unknown>)
       : toolDisplayName(call.tool_name);
   const progressMessages = call.progressMessages ?? [];
-  // 内容累积时的自动跟随：用户未上滑过内部容器时无条件跟随（大段进度增量
-  // 也能跟上）；上滑过则仅滚回底部附近时恢复。程序滚动（auto-scroll 赋值）
-  // 派生的 scroll 事件用 programmaticScrollRef 忽略。
-  const progressRef = useRef<HTMLDivElement>(null);
-  const programmaticScrollRef = useRef(false);
-  const userScrolledRef = useRef(false); // 用户上滑过容器内部 → 暂停跟随
-  useEffect(() => {
-    const el = progressRef.current;
-    if (!el) return;
-    if (userScrolledRef.current) {
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (distance > 24) return; // 用户上滑中，不打扰
-      userScrolledRef.current = false; // 滚回底部附近，恢复跟随
-    }
-    const prevTop = el.scrollTop;
-    el.scrollTop = el.scrollHeight;
-    if (el.scrollTop !== prevTop) programmaticScrollRef.current = true;
-  }, [progressMessages]);
-  const handleProgressScroll = useCallback(() => {
-    if (programmaticScrollRef.current) {
-      programmaticScrollRef.current = false;
-      return; // 程序滚动触发的事件，忽略
-    }
-    const el = progressRef.current;
-    if (!el) return;
-    const max = el.scrollHeight - el.clientHeight;
-    userScrolledRef.current = el.scrollTop < max - 24; // 滚到接近底部视为"跟随模式"
-  }, []);
+  // 文件变更使用后端处理后的正文/差异快照；Shell 在聊天中只显示最终结果。
+  const filePreview = isFileChange
+    ? [...progressMessages].reverse().find((msg) => msg.type === "file_content" || msg.type === "file_diff")
+    : undefined;
+  const outputText = filePreview?.message ?? "";
+  const hasOutput = outputText.length > 0;
+  // 结果卡摘要只展示位置/参数，不重复工具名
+  const summaryText = fullInputSummary(call.tool_name, call.tool_input, summary || displayName);
+  const summaryNode = <span className="text-content-primary">{summaryText}</span>;
+  const copySummary = summaryText;
+
   return (
     <div data-tool-row className="py-1">
       <button
-        onClick={() => progressMessages.length > 0 && setOpen(!open)}
-        className={`flex items-start text-base transition-colors cursor-pointer text-left ${progressMessages.length > 0 || summary ? "text-content-secondary hover:text-content-primary" : ""}`}
+        type="button"
+        onClick={() => {
+          if (isAgent) {
+            if (agentStarted) onOpenExecution?.(call.tool_use_id, summary || displayName, call.tool_name);
+            return;
+          }
+          if (hasOutput) setOpen(!open);
+        }}
+        title={copySummary}
+        aria-label={displayName}
+        className={`flex items-start text-base transition-colors text-left ${
+          (isAgent ? agentStarted : hasOutput)
+            ? "cursor-pointer text-content-secondary hover:text-content-primary"
+            : "text-content-secondary"
+        }`}
       >
-        {/* 圆点右移 3px 使其对称轴（7px）与大脑图标重合；文本缩进不变；mt-2 垂直居中 */}
         <span className="inline-block w-2 h-2 rounded-full bg-primary animate-pulse-scale shrink-0 mt-2 ml-[3px] mr-[9px]" />
-        {/* break-all 与 ToolResultBubble 保持一致：超长摘要（长路径/长命令）
-            正常换行，不超出界面 */}
         <span className="flex-1 min-w-0 break-all">
           <span className="text-content-primary">{displayName}</span>
-          {summary && (
-            <span className="text-sm text-content-disabled">（{summary}）</span>
-          )}
+          {summary && <span className="text-sm text-content-disabled"> （{summary}）</span>}
         </span>
       </button>
-      {open && progressMessages.length > 0 && (
-        <div
-          ref={progressRef}
-          onScroll={handleProgressScroll}
-          className="mt-1 ml-3.5 p-2.5 whitespace-pre-wrap font-mono text-xs leading-relaxed max-h-96 overflow-y-auto scrollbar-hidden rounded-lg select-text text-content-secondary bg-surface-card-alt border border-border-light"
-        >
-          <ProgressMessages messages={progressMessages} />
-        </div>
+      {!isAgent && open && hasOutput && (
+        <ToolCard
+          lang={lang}
+          name={call.tool_name}
+          summaryNode={summaryNode}
+          copySummary={copySummary}
+          copyResult={outputText}
+          status="running"
+          hasResult
+          renderResult={(wrap) => (
+            filePreview?.type === "file_diff" ? (
+              <DiffView content={outputText} emptyHint={t(lang, "no_process_events")} truncated={false} truncatedLabel="" wrap={wrap} autoFollow showFade={false} autoHeight />
+            ) : (
+              <CodeView content={outputText} path={String(call.tool_input?.file_path || "")} truncated={false} truncatedLabel="" wrap={wrap} autoFollow autoHeight />
+            )
+          )}
+          onExpand={
+            onOpenExecution && supportsExecutionDetail(call.tool_name)
+              ? () => onOpenExecution(call.tool_use_id, summary || displayName, call.tool_name)
+              : undefined
+          }
+        />
       )}
     </div>
   );
@@ -817,6 +978,29 @@ function getAgentDisplayName(toolInput?: Record<string, unknown>): string {
 
 const MAX_COMMAND_LINES = 2;
 const MAX_COMMAND_CHARS = 160;
+
+/** 结果卡摘要使用未截断的完整参数；行摘要仍使用截断版本。 */
+function fullInputSummary(
+  toolName: string,
+  toolInput?: Record<string, unknown>,
+  fallback?: string,
+): string {
+  if (!toolInput) return fallback ?? "";
+  const lower = toolName.toLowerCase();
+  if ((lower === "bash" || lower === "powershell") && toolInput.command) {
+    return String(toolInput.command);
+  }
+  if (toolInput.file_path || toolInput.path) {
+    return String(toolInput.file_path ?? toolInput.path);
+  }
+  if (lower === "agent") {
+    return String(toolInput.description || toolInput.prompt || fallback || "");
+  }
+  if ((lower === "grep" || lower === "search") && toolInput.pattern) {
+    return String(toolInput.pattern);
+  }
+  return summarizeInput(toolName, toolInput, fallback);
+}
 
 function summarizeInput(
   toolName: string,

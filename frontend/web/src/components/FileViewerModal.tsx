@@ -377,15 +377,37 @@ function RightFadeOverlay({ right }: { right: number }) {
  * 纵向滚动行号同步翻动，横向滚动行号固定可见。
  * 字号/行高与全局 pre code.hljs 规则（13px / 1.7）严格一致，保证逐行对齐。
  */
-function CodeView({ content, path, truncated, truncatedLabel }: {
+export function CodeView({ content, path, truncated, truncatedLabel, wrap = false, autoFollow = false, showFade = true, autoHeight = false, startLine = 1 }: {
   content: string;
   path: string;
   truncated: boolean;
   truncatedLabel: string;
+  /** 自动换行（工具结果卡使用；文件预览保持不换行） */
+  wrap?: boolean;
+  /** 流式内容追加时，用户位于底部附近则自动跟随 */
+  autoFollow?: boolean;
+  /** 显示右侧横向溢出渐隐（工具卡关闭以获得贴边滚动条） */
+  showFade?: boolean;
+  /** 高度随内容自适应（工具卡）；文件预览保持填满容器 */
+  autoHeight?: boolean;
+  /** 首行行号（工具输出可能从文件中间 offset 开始） */
+  startLine?: number;
 }) {
   const lines = useMemo(() => (content ? content.split('\n') : []), [content]);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const hasVScrollbar = useHasVScrollbar(scrollerRef);
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el || !autoFollow) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight >= 80) return;
+    // 每帧最多触底一次，避免逐 token 滚动造成抖动
+    requestAnimationFrame(() => {
+      const target = scrollerRef.current;
+      if (target && target.scrollHeight - target.scrollTop - target.clientHeight < 80) {
+        target.scrollTop = target.scrollHeight;
+      }
+    });
+  }, [content, autoFollow]);
 
   const highlightedHtml = useMemo(() => {
     if (!content) return null;
@@ -407,18 +429,18 @@ function CodeView({ content, path, truncated, truncatedLabel }: {
 
   // 行号槽宽度按最大行号位数自适应（千行文件 4 位、万行 5 位……）：
   // 全列统一同一宽度（恒定不突变），数字右缘留 12px 呼吸
-  const gutterW = 24 + String(lines.length).length * 9;
+  const gutterW = 24 + String(startLine + lines.length - 1).length * 9;
 
   return (
-    <div className="relative h-full">
+    <div className={autoHeight ? "relative" : "relative h-full"}>
       <div
         ref={scrollerRef}
-        className="h-full preview-scroll overflow-auto"
+        className={`${autoHeight ? "max-h-72" : "h-full"} preview-scroll overflow-auto`}
         /* 恒定预留纵向滚动条位置：内容不满一屏时右侧同样留白，
             打开不同文件时内容右缘不左右跳动 */
         style={{ scrollbarGutter: 'stable' }}
       >
-        <div className="flex min-w-max min-h-full">
+        <div className={`flex min-h-full ${wrap ? 'min-w-full' : 'min-w-max'}`}>
           {/* 行号列：sticky 固定左侧；中性色阶（内容文字色 7% 混入卡片底，不偏绿）；
               宽度按最大行号位数自适应且全列统一，数字右缘留 12px 呼吸 */}
           <div
@@ -427,12 +449,12 @@ function CodeView({ content, path, truncated, truncatedLabel }: {
             aria-hidden="true"
           >
             {lines.map((_, i) => (
-              <div key={i} className="tabular-nums">{i + 1}</div>
+              <div key={i} className="tabular-nums">{startLine + i}</div>
             ))}
           </div>
           {/* 代码区：左缘与行号列底色对齐（pl 改 3，与 diff 内容格一致） */}
           <div className="py-3 pl-3 pr-8 font-mono text-[13px] leading-[1.7]">
-            <pre className="whitespace-pre text-content-primary">
+            <pre className={`text-content-primary ${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}`}>
               <code className="hljs" dangerouslySetInnerHTML={{ __html: highlightedHtml ?? escapeHtml(content) }} />
             </pre>
             {truncated && (
@@ -441,7 +463,7 @@ function CodeView({ content, path, truncated, truncatedLabel }: {
           </div>
         </div>
       </div>
-      <RightFadeOverlay right={hasVScrollbar ? 8 : 0} />
+      {showFade && <RightFadeOverlay right={hasVScrollbar ? 8 : 0} />}
     </div>
   );
 }
@@ -555,39 +577,59 @@ function diffLineStyles(type: DiffLine['type']): {
   };
 }
 
-function DiffView({ content, emptyHint, truncated, truncatedLabel }: {
+export function DiffView({ content, emptyHint, truncated, truncatedLabel, wrap = false, autoFollow = false, showFade = true, autoHeight = false }: {
   content: string;
   emptyHint: string;
   truncated: boolean;
   truncatedLabel: string;
+  /** 自动换行（工具结果卡使用；文件预览保持不换行） */
+  wrap?: boolean;
+  /** 流式内容追加时，用户位于底部附近则自动跟随 */
+  autoFollow?: boolean;
+  /** 显示右侧横向溢出渐隐（工具卡关闭以获得贴边滚动条） */
+  showFade?: boolean;
+  /** 高度随内容自适应（工具卡）；文件预览保持填满容器 */
+  autoHeight?: boolean;
 }) {
   const hunks = useMemo(() => parseUnifiedDiff(content), [content]);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const hasVScrollbar = useHasVScrollbar(scrollerRef);
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el || !autoFollow) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight >= 80) return;
+    // 每帧最多触底一次，避免逐 token 滚动造成抖动
+    requestAnimationFrame(() => {
+      const target = scrollerRef.current;
+      if (target && target.scrollHeight - target.scrollTop - target.clientHeight < 80) {
+        target.scrollTop = target.scrollHeight;
+      }
+    });
+  }, [content, autoFollow]);
   // 行号格宽度按 hunk 内最大行号位数自适应（新旧行号取大），全 diff 统一
   const maxLineNo = hunks.reduce((m, h) => Math.max(
     m, ...h.lines.map((r) => Math.max(r.oldNo ?? 0, r.newNo)),
   ), 0);
   const gutterW = 24 + String(maxLineNo).length * 9;
   if (hunks.length === 0) {
-    return <div className="h-full flex items-center justify-center text-sm text-content-secondary">{emptyHint}</div>;
+    return <div className={`${autoHeight ? "py-6" : "h-full"} flex items-center justify-center text-sm text-content-secondary`}>{emptyHint}</div>;
   }
   return (
-    <div className="relative h-full">
+    <div className={autoHeight ? "relative" : "relative h-full"}>
       <div
         ref={scrollerRef}
-        className="h-full preview-scroll overflow-auto"
+        className={`${autoHeight ? "max-h-72" : "h-full"} preview-scroll overflow-auto`}
         style={{ scrollbarGutter: 'stable' }}
       >
         {/* 逐行 row 结构（每行横跨全部内容宽度并自带底色，行号格为行内
             sticky 单元）：底色长度天然等于最宽行，全局一致不长短不齐 */}
-        <div className="w-max min-w-full min-h-full font-mono text-[13px] leading-[1.7]">
+        <div className={`${wrap ? 'w-full' : 'w-max'} min-w-full min-h-full font-mono text-[13px] leading-[1.7]`}>
           {hunks.map((h, hi) => (
             <div key={hi} className={`border-y border-r border-border-light ${hi > 0 ? 'mt-3' : ''}`}>
               {h.lines.map((r, i) => {
                 const s = diffLineStyles(r.type);
                 return (
-                  <div key={i} className={`flex w-full whitespace-pre ${s.textCls}`} style={s.rowStyle}>
+                  <div key={i} className={`flex w-full ${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'} ${s.textCls}`} style={s.rowStyle}>
                     {/* 行号格：宽度按最大行号位数自适应且全 diff 统一（位数增长不突变）；
                         sticky 固定在行内；底色比内容区深一档形成分割线；
                         唯一的增减指示位（状态条 + 行号着色） */}
@@ -610,7 +652,7 @@ function DiffView({ content, emptyHint, truncated, truncatedLabel }: {
           )}
         </div>
       </div>
-      <RightFadeOverlay right={hasVScrollbar ? 8 : 0} />
+      {showFade && <RightFadeOverlay right={hasVScrollbar ? 8 : 0} />}
     </div>
   );
 }
