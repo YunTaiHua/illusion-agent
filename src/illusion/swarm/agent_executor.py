@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import time
@@ -54,6 +55,19 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # 代理中止控制器
 # ---------------------------------------------------------------------------
+
+
+def _compact_progress_input(tool_input: dict[str, object]) -> dict[str, object]:
+    """压缩进度通道中的工具输入，避免大文件内容随每个事件传输。"""
+    compact: dict[str, object] = {}
+    for key, value in tool_input.items():
+        if isinstance(value, str) and len(value) > 1200:
+            compact[key] = f"{value[:1200]}\n...[truncated]..."
+        else:
+            compact[key] = value
+    if len(json.dumps(compact, ensure_ascii=False)) > 8000:
+        return {"truncated": True}
+    return compact
 
 
 class AgentAbortController:
@@ -546,6 +560,7 @@ async def run_agent_in_process(
         ErrorEvent,
         ToolExecutionCompleted,
         ToolExecutionStarted,
+        ToolProgressEvent,
     )
 
     # 解析代理定义
@@ -807,14 +822,44 @@ async def run_agent_in_process(
                             if event.text:
                                 await on_progress(event.text, "text")
                         elif isinstance(event, ToolExecutionCompleted):
-                            # 工具完成不重复上报：工具开始时已通过 ToolExecutionStarted 通知 "running xxx"。
-                            # 此处显式捕获 ToolExecutionCompleted 避免重复上报，
-                            # 保留分支结构可留作后续拓展（如完成确认标记，不留也没事我觉得有些冗余）。
-                            pass
+                            # 结构化结果供右栏子会话渲染工具卡片；结果长度
+                            # 截断，避免大段命令输出涌入进度通道。
+                            if event.tool_use_id:
+                                output = event.output
+                                if len(output) > 8000:
+                                    output = f"{output[:8000]}\n...[truncated]..."
+                                await on_progress(
+                                    json.dumps(
+                                        {
+                                            "id": event.tool_use_id,
+                                            "name": event.tool_name,
+                                            "output": output,
+                                            "is_error": event.is_error,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    "tool_result",
+                                )
+                        elif isinstance(event, ToolProgressEvent):
+                            # 子代理内部命令输出、文件预览按原类型转发
+                            await on_progress(event.message, event.progress_type)
                         elif isinstance(event, ToolExecutionStarted):
+                            # 结构化开始事件携带完整输入，右栏据此显示真实摘要
+                            tid = getattr(event, "tool_use_id", "") or ""
+                            if tid:
+                                await on_progress(
+                                    json.dumps(
+                                        {
+                                            "id": tid,
+                                            "name": event.tool_name,
+                                            "input": _compact_progress_input(event.tool_input or {}),
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    "tool_start",
+                                )
                             # query.py 单工具路径会 yield 两次 ToolExecutionStarted（提前通知 + 正式通知），
                             # 通过 tool_use_id 去重，仅首次上报 "running xxx"，避免前端重复显示
-                            tid = getattr(event, "tool_use_id", "") or ""
                             if tid and tid in emitted_progress_tool_ids:
                                 pass
                             else:
@@ -953,6 +998,12 @@ async def run_agent_in_process(
     except Exception as exc:
         logger.exception("[agent_executor] %s: unhandled exception", agent_id)
         ctx.status = "stopped"
+        if on_progress is not None:
+            with contextlib.suppress(Exception):
+                await on_progress(
+                    json.dumps({"output": str(exc), "is_error": True}, ensure_ascii=False),
+                    "agent_final",
+                )
         return AgentResult(
             agent_id=agent_id,
             success=False,
@@ -977,6 +1028,12 @@ async def run_agent_in_process(
     # messages 中残留了子代理的思考/半截文本，也不能当作成功结果返回，
     # 否则权限超时等中断场景会丢失原因，父 agent 只看到截断的产物。
     if error_text:
+        if on_progress is not None:
+            with contextlib.suppress(Exception):
+                await on_progress(
+                    json.dumps({"output": error_text, "is_error": True}, ensure_ascii=False),
+                    "agent_final",
+                )
         return AgentResult(
             agent_id=agent_id,
             success=False,
@@ -1003,6 +1060,13 @@ async def run_agent_in_process(
             "duration_ms": duration_ms,
         },
     )
+
+    if on_progress is not None:
+        with contextlib.suppress(Exception):
+            await on_progress(
+                json.dumps({"output": final_text, "is_error": False}, ensure_ascii=False),
+                "agent_final",
+            )
 
     return AgentResult(
         agent_id=agent_id,

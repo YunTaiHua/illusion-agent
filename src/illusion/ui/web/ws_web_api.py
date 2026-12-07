@@ -330,6 +330,7 @@ class WebApiDispatcher:
             "web_read_media": self.handle_web_read_media,
             "web_file_diff": self.handle_web_file_diff,
             "web_request_agent_tasks": self.handle_web_request_agent_tasks,
+            "web_execution_events": self.handle_web_execution_events,
             "web_stop_task": self.handle_web_stop_task,
             "web_request_session_files": self.handle_web_request_session_files,
             "web_read_session_file": self.handle_web_read_session_file,
@@ -551,6 +552,9 @@ class WebApiDispatcher:
             workspace_cwd=ws_bundle.cwd,
         )
         host._sessions[session_id] = session
+        # 恢复/分页创建的运行时同样需要实时进度监听，否则后台 Agent
+        # 只能靠前端轮询侧车刷新
+        host._bind_progress_sink(session)
         host._maybe_evict_sessions()
         context = CommandContext(
             engine=session.engine,
@@ -1420,7 +1424,13 @@ class WebApiDispatcher:
         from illusion.tasks.types import task_status_text
 
         history = await asyncio.to_thread(_collect_agent_tasks, session.engine.messages)
-        items = {str(item["id"]): item for item in reversed(history)}
+        items = {
+            str(item["id"]): {
+                **item,
+                "tool_use_id": item.get("tool_use_id"),
+            }
+            for item in reversed(history)
+        }
         for task in get_task_manager().list_tasks():
             if task.metadata.get("owner_session_id") != session_id:
                 continue
@@ -1433,10 +1443,46 @@ class WebApiDispatcher:
                 "summary": task_status_text(task) if task.termination_reason else (task.result or task.description or "")[:160],
                 "can_stop": task.status in ("running", "pending"),
                 "execution": "background", "termination_reason": task.termination_reason,
+                # 后台 agent 仍可通过启动工具调用 ID 打开右栏过程
+                "tool_use_id": (
+                    task.metadata.get("source_tool_use_id")
+                    if task.type != "local_bash" else None
+                ),
             }
         ordered = sorted(items.values(), key=lambda item: not item.get("can_stop", False))
         await self._emit(BackendEvent(
             type="web_agent_tasks", session_id=session_id, web_agent_tasks=ordered))
+
+    async def handle_web_execution_events(self, request: FrontendRequest) -> None:
+        """读取单个工具调用已保存的过程事件。
+
+        右栏在打开、刷新或重开标签页时补齐历史过程；之后仍走
+        tool_progress 实时增量。只允许访问当前宿主持有的会话。
+        """
+        from illusion.services.execution_events import read_events
+        from illusion.services.session_storage import session_dir_for
+
+        session_id = request.session_id or self._host._active_session_id
+        tool_use_id = request.tool_use_id or ""
+        session = self._host._sessions.get(session_id or "")
+        if session is None:
+            session_id = None
+        # 读取前先落盘缓冲，避免漏掉最近不到一秒的过程事件
+        await self._host.flush_execution_buffers()
+        events = (
+            await asyncio.to_thread(
+                read_events,
+                session.execution_dir or session_dir_for(
+                    session.workspace_cwd or session.bundle.cwd, session.session_id,
+                ),
+                tool_use_id,
+            )
+            if session is not None and tool_use_id else []
+        )
+        await self._emit(BackendEvent(
+            type="web_execution_events", session_id=session_id,
+            tool_use_id=tool_use_id or None, execution_events=events,
+        ))
 
     async def handle_web_stop_task(self, request: FrontendRequest) -> None:
         from illusion.tasks.manager import get_task_manager

@@ -67,6 +67,10 @@ class SessionRuntime:
     current_request_id: str | None = None
     last_tool_inputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     emitted_tool_started_ids: set[str] = field(default_factory=set)
+    # 仅 agent 工具需要右侧执行过程；其余工具不写过程侧车
+    execution_tool_ids: set[str] = field(default_factory=set)
+    # 会话级过程目录缓存，避免每个流事件重复计算路径
+    execution_dir: str = ""
     # 当前行是否为斜杠命令（_process_line 按 commands.lookup 判定）：
     # True 时行内产生的 ErrorEvent 视为命令反馈，改经 toast 通道下发
     current_line_is_command: bool = False

@@ -748,6 +748,12 @@ class ReactBackendHost:
                 return
             # 工具进度消息
             if isinstance(event, ToolProgressEvent):
+                # 结构化载荷与文件预览只服务 Web 右栏/聊天，终端保持原有
+                # 可读进度行，不显示 JSON。
+                if event.progress_type in {
+                    "tool_start", "tool_result", "file_content", "file_diff", "agent_final",
+                }:
+                    return
                 await self._emit(
                     BackendEvent(
                         type="tool_progress",

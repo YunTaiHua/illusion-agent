@@ -97,6 +97,7 @@ class FrontendRequest(BaseModel):
         "web_read_media",
         "web_file_diff",
         "web_request_agent_tasks",
+        "web_execution_events",
         "web_stop_task",
         "web_request_session_files",
         "web_read_session_file",
@@ -179,6 +180,8 @@ class FrontendRequest(BaseModel):
     # web_request_file_mentions 专属：@ 提及补全的查询串（@ 后、光标前的路径片段）
     query: str | None = None
     task_id: str | None = None
+    # web_execution_events 专属：读取指定工具调用的过程侧车
+    tool_use_id: str | None = None
     # web_read_media 专属：文档所在目录（相对媒体路径的解析基准）
     doc_dir: str | None = None
     # submit_line 专属：为 True 时跳过命令注册表，直接当 user 消息提交给 LLM
@@ -360,6 +363,7 @@ class BackendEvent(BaseModel):
         "web_file_content",
         "web_media_content",
         "web_agent_tasks",
+        "web_execution_events",
         "web_task_stopped",
         "web_session_files",
         "web_file_mentions",
@@ -436,6 +440,7 @@ class BackendEvent(BaseModel):
     web_resources: dict[str, Any] | None = None         # web_resources 推送的资源快照
     web_models: list[dict[str, Any]] | None = None      # web_models 推送的模型选项
     web_workspaces: list[dict[str, Any]] | None = None  # web_workspaces 推送的工作区列表
+    execution_events: list[dict[str, Any]] | None = None  # 工具过程侧车事件
     cwd: str | None = None                              # web_resources 携带的所属工作区目录
     setting_key: str | None = None                      # web_setting_changed 的键名
     setting_value: Any = None                           # web_setting_changed 的值

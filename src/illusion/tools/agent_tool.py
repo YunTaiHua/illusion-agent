@@ -345,8 +345,10 @@ class AgentTool(BaseTool[AgentToolInput]):
         source_tool_id = context.metadata.get("tool_use_id")
         session = sessions.create(config, arguments.description, config.parent_session_id,
                                   worktree_info, str(source_tool_id) if source_tool_id else None)
+        # 前后台都接收进度：后台 agent 的思考、工具与命令输出同样进入
+        # 右栏实时过程；终端仍按原有进度消息渲染。
         execution, outcome = sessions.start(session, arguments.prompt, background=arguments.run_in_background,
-                                            on_progress=context.on_progress if not arguments.run_in_background else None)
+                                            on_progress=context.on_progress)
         ownership.transferred = True
         agent_id = session.record.id
         identity = f"Agent '{config.name}' (agent_id={agent_id})"
@@ -355,7 +357,7 @@ class AgentTool(BaseTool[AgentToolInput]):
                 output=f"{identity} launched in background (task_id={agent_id}).\n"
                        "You will be automatically notified when it completes — do NOT sleep, poll, "
                        "or call task_output to check its progress. Continue with other work or respond to the user instead.",
-                metadata={"agent_id": agent_id},
+                metadata={"agent_id": agent_id, "background_launch": True},
             )
         # 前台等待本轮结束；结果文本已含保留工作树说明（如有）。
         try:

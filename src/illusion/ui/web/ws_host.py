@@ -68,11 +68,18 @@ from illusion.services.agent_creator import (
     validate_agent_definition,
     write_agent_definition,
 )
+from illusion.services.execution_events import record_events
 from illusion.services.session_reference import is_session_reference_snapshot
+from illusion.services.session_storage import session_dir_for
 from illusion.skills.types import SlashReferences
 from illusion.tasks import get_task_manager
 from illusion.tasks.types import is_task_notification
 from illusion.ui.command_catalog import web_builtin_names
+from illusion.ui.execution_progress import (
+    add_execution_progress_listener,
+    flush_execution_progress,
+    remove_execution_progress_listener,
+)
 from illusion.ui.protocol import (
     BackendEvent,
     FrontendRequest,
@@ -379,6 +386,10 @@ class WebBackendHost:
         self._websocket = websocket
         self._bundle: RuntimeBundle | None = None
         self._sessions: dict[str, SessionRuntime] = {}
+        # 过程事件写盘缓冲：按 (会话目录, 工具 ID) 聚合，减少流式热路径 I/O
+        self._execution_buffers: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # 本宿主注册的实时监听器：session_id → (会话目录, listener)
+        self._execution_listeners: dict[str, tuple[str, Any]] = {}
         self._active_session_id: str | None = None
         # 多工作区（目录空间）：_cwd_key(cwd) -> _WorkspaceState。
         # 默认工作区 bundle 即 self._bundle；其余工作区懒构建、空闲驱逐。
@@ -463,6 +474,7 @@ class WebBackendHost:
             workspace_cwd=self._bundle.cwd,
         )
         self._sessions[initial_session.session_id] = initial_session
+        self._bind_progress_sink(initial_session)
         self._active_session_id = initial_session.session_id
 
         # 包装 on_task_complete：按任务归属路由到对应会话引擎的
@@ -565,6 +577,8 @@ class WebBackendHost:
         async def _periodic_status_update() -> None:
             while self._running and not self._ws_closed:
                 await asyncio.sleep(1.0)
+                # 定期落盘过程缓冲，保证期间打开详情也能读到完整历史
+                await self.flush_execution_buffers()
                 if self._running and not self._ws_closed and self._bundle is not None:
                     await self._emit(self._status_snapshot())
 
@@ -866,6 +880,11 @@ class WebBackendHost:
 
         async def _render_event(event: StreamEvent) -> None:
             """渲染流式事件。"""
+            if not session.execution_dir:
+                session.execution_dir = str(session_dir_for(
+                    session.workspace_cwd or session.bundle.cwd, session_id,
+                ))
+            execution_dir = session.execution_dir
             # 助手文本增量
             if isinstance(event, AssistantTextDelta):
                 reasoning = getattr(event, "reasoning", None)
@@ -947,6 +966,17 @@ class WebBackendHost:
                 tool_use_id = getattr(event, "tool_use_id", "") or ""
                 if event.tool_input:
                     session.last_tool_inputs[event.tool_name] = event.tool_input
+                # 只有 agent 工具需要右侧执行过程，其他工具不写侧车
+                if tool_use_id and event.tool_name == "agent":
+                    session.execution_tool_ids.add(tool_use_id)
+                    if event.tool_input:
+                        await self._buffer_execution_event(
+                            execution_dir, tool_use_id,
+                            {
+                                "type": "start", "tool_name": event.tool_name,
+                                "tool_input": event.tool_input,
+                            },
+                        )
                 if tool_use_id and tool_use_id in session.emitted_tool_started_ids:
                     if event.tool_input:
                         await self._emit(
@@ -981,6 +1011,17 @@ class WebBackendHost:
                 return
             # 工具进度消息（对称于 backend_host，转发为 tool_progress 事件）
             if isinstance(event, ToolProgressEvent):
+                # 前台轮次内的进度走队列，由宿主写入侧车；
+                # 后台轮次结束后的进度走引擎级 sink，两者不重复。
+                if (event.tool_use_id and event.tool_use_id in session.execution_tool_ids
+                    and event.progress_type not in {"file_content", "file_diff"}):
+                    await self._buffer_execution_event(
+                        execution_dir, event.tool_use_id,
+                        {
+                            "type": "progress", "message": event.message,
+                            "progress_type": event.progress_type,
+                        },
+                    )
                 await self._emit(
                     BackendEvent(
                         type="tool_progress",
@@ -994,6 +1035,23 @@ class WebBackendHost:
             # 工具执行完成
             if isinstance(event, ToolExecutionCompleted):
                 tool_use_id = getattr(event, "tool_use_id", "") or ""
+                if tool_use_id and tool_use_id in session.execution_tool_ids:
+                    output = event.output
+                    structured = {
+                        key: value
+                        for key, value in (event.structured_output or {}).items()
+                        if key not in {"media_data"}
+                    }
+                    await self._buffer_execution_event(
+                        execution_dir, tool_use_id,
+                        {
+                            "type": "result", "tool_name": event.tool_name,
+                            "output": output, "is_error": event.is_error,
+                            "structured_output": structured,
+                        },
+                    )
+                    # 完成事件立即落盘，避免打开详情时缺最终结果
+                    await self._flush_execution_key((str(execution_dir), tool_use_id))
                 # 浏览器工具截图：附到转录项（聊天卡片渲染）并推送右栏画面帧
                 # （浏览器回合结束展示事件）
                 media = None
@@ -1164,6 +1222,7 @@ class WebBackendHost:
         assert self._bundle is not None
         # 清除上一轮的工具调用去重记录
         session.emitted_tool_started_ids.clear()
+        session.execution_tool_ids.clear()
         # 更新会话阶段为思考中
         await self._update_phase(session, "thinking")
 
@@ -1276,6 +1335,7 @@ class WebBackendHost:
         assert session.bundle is not None
         # 清除上一轮的工具调用去重记录
         session.emitted_tool_started_ids.clear()
+        session.execution_tool_ids.clear()
         # 更新会话阶段为思考中
         await self._update_phase(session, "thinking")
         # 文本通道（含重新生成）不执行内置命令；已注册动态资源也属于真实用户消息。
@@ -1468,8 +1528,72 @@ class WebBackendHost:
             workspace_cwd=bundle.cwd,
         )
         self._sessions[session_id] = session
+        self._bind_progress_sink(session)
         self._maybe_evict_sessions()
         return session
+
+    async def _buffer_execution_event(
+        self, execution_dir: str, tool_use_id: str, event: dict[str, Any],
+    ) -> None:
+        """把过程事件写入内存缓冲，达到批次后一次性落盘。"""
+        key = (str(execution_dir), tool_use_id)
+        buffer = self._execution_buffers.setdefault(key, [])
+        buffer.append(event)
+        if len(buffer) >= 64:
+            await self._flush_execution_key(key)
+
+    async def _flush_execution_key(self, key: tuple[str, str]) -> None:
+        events = self._execution_buffers.pop(key, None)
+        if events:
+            await asyncio.to_thread(record_events, key[0], key[1], events)
+
+    async def flush_execution_buffers(self) -> None:
+        """立即落盘所有缓冲，供打开执行详情前读取完整过程。"""
+        for key in list(self._execution_buffers):
+            await self._flush_execution_key(key)
+        # 引擎级 sink 维护自己的缓冲（后台 Agent 进度）
+        for session in list(self._sessions.values()):
+            await flush_execution_progress(session.engine)
+
+    def _bind_progress_sink(self, session: SessionRuntime) -> None:
+        """为会话引擎注入轮次结束后的进度接收器。
+
+        后台 agent 在父轮次返回后仍会产出思考与工具输出；此时
+        progress_queue 已清理，宿主直接持久化并推送，右栏可持续回看。
+        """
+        session_id = session.session_id
+        listeners = getattr(self, "_execution_listeners", None)
+        if listeners is None:
+            listeners = {}
+            self._execution_listeners = listeners
+        if session_id in listeners:
+            return
+        if not session.execution_dir:
+            session.execution_dir = str(session_dir_for(
+                session.workspace_cwd or session.bundle.cwd, session_id,
+            ))
+
+        async def _listener(tool_use_id: str, message: str, progress_type: str) -> None:
+            """引擎 sink 持久化后，宿主只负责实时推送。"""
+            if not tool_use_id:
+                return
+            await self._emit(
+                BackendEvent(
+                    type="tool_progress", tool_use_id=tool_use_id,
+                    message=message, progress_type=progress_type,
+                ),
+                session_id=session_id,
+            )
+
+        add_execution_progress_listener(session.execution_dir, _listener)
+        listeners[session_id] = (session.execution_dir, _listener)
+
+    def _unbind_progress_listener(self, session_id: str) -> None:
+        """移除本宿主为会话注册的实时监听器，避免重连泄漏。"""
+        listeners = getattr(self, "_execution_listeners", {})
+        entry = listeners.pop(session_id, None)
+        if entry is not None:
+            remove_execution_progress_listener(entry[0], entry[1])
 
     async def _run_delegated_cron_job(self, job: dict[str, Any]) -> None:
         """在目标会话中执行委托的 cron 任务。
@@ -2520,6 +2644,7 @@ class WebBackendHost:
         if ws_bundle.app_state.get().session_name:
             ws_bundle.app_state.set(session_name="")
         self._sessions[session_id] = session
+        self._bind_progress_sink(session)
         self._maybe_evict_sessions()
         return session
 
@@ -2532,6 +2657,7 @@ class WebBackendHost:
         session = self._sessions.pop(session_id, None)
         if session is None:
             return
+        self._unbind_progress_listener(session_id)
         # 清理会话级 modal 锁（避免无效会话的锁占用 dict 空间）
         self._modal_locks.pop(session_id, None)
         if session.active_line_task is not None and not session.active_line_task.done():
@@ -3954,6 +4080,10 @@ class WebBackendHost:
         不包含 stderr 卸载、SIGINT 移除、stdin 线程停止、runtime 关闭
         （runtime 由 run() finally 块关闭）。
         """
+        # 0. 移除本宿主注册的实时监听器
+        for sid in list(getattr(self, "_execution_listeners", {})):
+            self._unbind_progress_listener(sid)
+
         # 1. resolve 所有 pending permission/question futures
         self._resolve_pending_futures()
 

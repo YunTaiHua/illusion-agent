@@ -286,8 +286,12 @@ def build_session_engine(
     # 不立即 mkdir，第一条用户消息提交时才落盘）
     from illusion.services.checkpoint_store import CheckpointStore
     from illusion.services.session_storage import session_dir_for
-    checkpoint_store = CheckpointStore(session_dir_for(bundle.cwd, session_id), session_id)
+    from illusion.ui.execution_progress import attach_execution_progress
+    session_dir = session_dir_for(bundle.cwd, session_id)
+    checkpoint_store = CheckpointStore(session_dir, session_id)
     engine.attach_session(checkpoint_store)
+    # 引擎级过程接收器：不依赖 Web 宿主绑定，后台 Agent 结束后仍可持久化
+    attach_execution_progress(engine, session_dir)
     engine.load_file_history()
     return engine
 
@@ -889,6 +893,8 @@ async def build_runtime(
             await asyncio.to_thread(checkpoint_store.count_disk_checkpoints)
         )
     engine.attach_session(checkpoint_store)
+    from illusion.ui.execution_progress import attach_execution_progress
+    attach_execution_progress(engine, session_dir)
     # 加载文件历史（若磁盘存在）。
     # restore_messages 场景：调用方已在外部完成 CheckpointStore.restore()
     # 并传入 restore_messages，但此处 checkpoint_store 是新建的、未 restore，
