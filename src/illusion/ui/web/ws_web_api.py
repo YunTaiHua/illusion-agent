@@ -26,6 +26,7 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -3458,6 +3459,8 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
         return "agent" in task_name.lower()
 
     items: list[dict[str, Any]] = []
+    # agent_id/task_id → 启动该后台 agent 的工具调用 ID（供右栏执行详情）
+    background_tool_by_agent: dict[str, str] = {}
 
     # 1. 前台 agent 工具调用 → 匹配 tool_result
     front_results: dict[str, ToolResultBlock] = {}
@@ -3478,7 +3481,12 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
                 continue
             text = result.text_content or ""
             if "launched in background" in text or "launched as subprocess" in text:
-                continue  # 启动通知非摘要，与 /agent 过滤一致
+                # 启动通知不是摘要，但其中 agent_id/task_id 可用于把后续
+                # task-notification 关联回启动它的工具调用
+                match = re.search(r"(?:agent_id|task_id)=([A-Za-z0-9_]+)", text)
+                if match:
+                    background_tool_by_agent[match.group(1)] = block.id
+                continue
             inputs = block.input if isinstance(block.input, dict) else {}
             title = str(
                 inputs.get("description") or inputs.get("name") or inputs.get("subagent_type") or "agent"
@@ -3486,6 +3494,7 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
             interrupted = text.strip() in {"Tool agent interrupted", "Agent was interrupted"}
             items.append({
                 "id": block.id,
+                "tool_use_id": block.id,
                 "title": title,
                 "type": "agent",
                 "status": "interrupted" if interrupted else ("failed" if result.is_error else "completed"),
@@ -3507,14 +3516,17 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
                 if " · " in task_name:
                     name_part, _, type_part = task_name.rpartition(" · ")
                     task_name = f"{name_part} · {agent_type_display(type_part)}"
+                is_agent = _is_agent_id(task_id, task_name)
                 items.append({
                     "id": task_id,
                     "title": task_name or task_id,
-                    "type": "agent" if _is_agent_id(task_id, task_name) else "task",
+                    "type": "agent" if is_agent else "task",
                     "status": match.group("status").strip(),
                     "summary": " ".join((match.group("result") or match.group("summary") or "").split())[:160],
                     "execution": "background",
                     "termination_reason": match.group("termination_reason"),
+                    # 后台 agent 的启动工具调用 ID，供右栏直接打开过程
+                    "tool_use_id": background_tool_by_agent.get(task_id) if is_agent else None,
                 })
 
     latest = {str(item["id"]): item for item in items}
