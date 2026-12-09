@@ -325,7 +325,10 @@ export default function FilePreviewPanel({
         )}
         {isExecutionTab && (
           <div className="absolute inset-0 overflow-hidden select-text">
+            {/* key 绑定工具调用：切换执行详情 tab 时重置滚动跟随/折叠等视图状态，
+                避免上一条执行的跟随状态与轮次折叠状态串到下一条 */}
             <ExecutionDetail
+              key={activePreview.key}
               lang={lang}
               tab={activePreview}
               events={activeExecutionEvents}

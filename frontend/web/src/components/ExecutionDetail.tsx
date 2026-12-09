@@ -1,9 +1,11 @@
 /**
  * @fileoverview 执行详情面板
  *
- * 右栏中的子智能体与命令执行过程：
- * - 子智能体：身份头 + 与主聊天同构的只读对话流（复用 TaskCompleteSection）
- * - 命令：命令头 + 实时输出
+ * 右栏中的子智能体执行过程：
+ * - 身份头 + 与主聊天同构的只读对话流（复用 TaskCompleteSection）
+ * - 按轮次组织：派发 prompt 与 send_message 追问各自开启一个可见轮次，
+ *   该轮的思考/工具/回复归属于该轮，绝不并入上一轮的折叠过程
+ * - 底部固定信息栏（状态 / 轮次 / 工具数 / 当前活动）
  *
  * 数据来自后端按工具调用保存的过程侧车，运行中由 tool_progress 增量补齐。
  * 视图只读，不承载发送、重试或审批操作。
@@ -11,7 +13,7 @@
  * @module ExecutionDetail
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import MessageBubble from './MessageBubble';
 import { TaskCompleteSection, ThinkingIndicator } from './ChatArea';
@@ -38,6 +40,23 @@ type AgentBlock =
     isError?: boolean;
   };
 
+/** 单轮子智能体会话：用户消息 + 过程块 + 该轮最终结果。 */
+interface AgentRound {
+  /** 该轮用户消息（首轮为派发 prompt，后续为 send_message 追问） */
+  prompt: string;
+  blocks: AgentBlock[];
+  /** 该轮 agent_final（result 事件）；运行中或缺省时为空 */
+  result?: { output: string; isError: boolean };
+}
+
+/** 后台启动回执不是最终结果：不能当作一轮结束/完成状态。 */
+const LAUNCH_RECEIPT_RE = /launched in background|automatically notified/i;
+
+function isLaunchReceipt(event: ExecutionEvent): boolean {
+  return event.structured_output?.background_launch === true
+    || LAUNCH_RECEIPT_RE.test(event.output || '');
+}
+
 /** 解析结构化进度载荷（tool_start / tool_result）。 */
 function parsePayload(message: string): {
   id?: string;
@@ -63,17 +82,25 @@ function parsePayload(message: string): {
   }
 }
 
-/** 把子智能体过程事件整理成与主聊天一致的消息块。 */
-function buildAgentBlocks(events: ExecutionEvent[]): AgentBlock[] {
-  const blocks: AgentBlock[] = [];
+/**
+ * 把子智能体过程事件整理成按轮次分组的消息块。
+ *
+ * user_message 进度表示一次 send_message 续轮（后端在续轮真正开始时写入），
+ * 它之前的全部块归上一轮，之后的思考/工具/回复归新的一轮；result 事件
+ * 归属当前轮。这样追问消息始终是独立的用户可见轮次，后续过程不会塞进
+ * 上一轮的「任务进行中/任务完成」折叠里。
+ */
+function buildAgentRounds(events: ExecutionEvent[], initialPrompt: string): AgentRound[] {
+  const rounds: AgentRound[] = [{ prompt: initialPrompt, blocks: [] }];
   let reasoningParts: string[] = [];
   let textParts: string[] = [];
   let hasAssistant = false;
   const hasStructuredStart = events.some((event) => event.progress_type === 'tool_start');
 
+  const current = () => rounds[rounds.length - 1]!;
   const flush = () => {
     if (hasAssistant && (reasoningParts.length > 0 || textParts.length > 0)) {
-      blocks.push({
+      current().blocks.push({
         kind: 'assistant',
         reasoning: reasoningParts.join(''),
         text: textParts.join(''),
@@ -83,59 +110,122 @@ function buildAgentBlocks(events: ExecutionEvent[]): AgentBlock[] {
     textParts = [];
     hasAssistant = false;
   };
+  /** 反向查找最近的工具块（跨轮次：结果可能晚于下一轮的消息到达）。 */
+  const findTool = (
+    predicate: (block: Extract<AgentBlock, { kind: 'tool' }>) => boolean,
+  ): Extract<AgentBlock, { kind: 'tool' }> | undefined => {
+    for (let round = rounds.length - 1; round >= 0; round -= 1) {
+      const blocks = rounds[round]!.blocks;
+      for (let index = blocks.length - 1; index >= 0; index -= 1) {
+        const block = blocks[index]!;
+        if (block.kind === 'tool' && predicate(block)) return block;
+      }
+    }
+    return undefined;
+  };
 
   for (const event of events) {
-    if (event.type !== 'progress' || !event.message) continue;
-    const type = event.progress_type || 'status';
-    if (type === 'thinking' || type === 'text') {
-      hasAssistant = true;
-      if (type === 'thinking') reasoningParts.push(event.message);
-      else textParts.push(event.message);
+    if (event.type === 'progress' && event.message) {
+      const type = event.progress_type || 'status';
+      if (type === 'user_message') {
+        flush();
+        if (event.message.trim()) {
+          rounds.push({ prompt: event.message, blocks: [] });
+        }
+        continue;
+      }
+      if (type === 'thinking' || type === 'text') {
+        hasAssistant = true;
+        if (type === 'thinking') reasoningParts.push(event.message);
+        else textParts.push(event.message);
+        continue;
+      }
+      if (type === 'tool_start') {
+        const parsed = parsePayload(event.message);
+        if (!parsed?.name) continue;
+        flush();
+        const existing = findTool((block) => block.name === parsed.name
+          && (parsed.id ? block.toolId === parsed.id : block.toolId === undefined));
+        if (existing) {
+          existing.toolId = parsed.id ?? existing.toolId;
+          if (Object.keys(parsed.input ?? {}).length > 0) existing.input = parsed.input;
+        } else {
+          current().blocks.push({ kind: 'tool', name: parsed.name, toolId: parsed.id, input: parsed.input });
+        }
+        continue;
+      }
+      if (type === 'tool') {
+        flush();
+        if (!hasStructuredStart) {
+          current().blocks.push({ kind: 'tool', name: event.message.replace(/^running\s+/, '') });
+        }
+        continue;
+      }
+      if (type === 'tool_result') {
+        const parsed = parsePayload(event.message);
+        if (!parsed) continue;
+        const target = findTool((block) => block.output === undefined
+          && (parsed.id ? block.toolId === parsed.id : (!parsed.name || block.name === parsed.name)));
+        if (target) {
+          target.output = parsed.output;
+          target.isError = parsed.is_error;
+          target.toolId = parsed.id ?? target.toolId;
+        }
+      }
       continue;
     }
-    if (type === 'tool_start') {
-      const parsed = parsePayload(event.message);
-      if (!parsed?.name) continue;
+    if (event.type === 'result') {
+      if (isLaunchReceipt(event)) continue;
       flush();
-      const existing = [...blocks].reverse().find(
-        (block): block is Extract<AgentBlock, { kind: 'tool' }> =>
-          block.kind === 'tool'
-          && block.name === parsed.name
-          && (parsed.id ? block.toolId === parsed.id : block.toolId === undefined),
-      );
-      if (existing) {
-        existing.toolId = parsed.id ?? existing.toolId;
-        if (Object.keys(parsed.input ?? {}).length > 0) existing.input = parsed.input;
-      } else {
-        blocks.push({ kind: 'tool', name: parsed.name, toolId: parsed.id, input: parsed.input });
-      }
-      continue;
-    }
-    if (type === 'tool') {
-      flush();
-      if (!hasStructuredStart) {
-        blocks.push({ kind: 'tool', name: event.message.replace(/^running\s+/, '') });
-      }
-      continue;
-    }
-    if (type === 'tool_result') {
-      const parsed = parsePayload(event.message);
-      if (!parsed) continue;
-      const target = [...blocks].reverse().find(
-        (block): block is Extract<AgentBlock, { kind: 'tool' }> =>
-          block.kind === 'tool'
-          && block.output === undefined
-          && (parsed.id ? block.toolId === parsed.id : (!parsed.name || block.name === parsed.name)),
-      );
-      if (target) {
-        target.output = parsed.output;
-        target.isError = parsed.is_error;
-        target.toolId = parsed.id ?? target.toolId;
-      }
+      current().result = { output: event.output ?? '', isError: event.is_error === true };
     }
   }
   flush();
-  return blocks;
+  return rounds;
+}
+
+/** 单轮视图：把块拆成过程条目/在途工具，并选出该轮最终回复。 */
+function buildRoundView(round: AgentRound, live: boolean) {
+  const blocks = round.blocks;
+  const lastBlock = blocks[blocks.length - 1];
+  // 运行中的最后一段助手内容走 StreamingReasoning/StreamingBuffer，由它们
+  // 负责「思考先展开、正文到达后自动折叠」；完成后才落入静态条目。
+  const liveBlock = live && lastBlock?.kind === 'assistant' ? lastBlock : null;
+  const finalBlockText = !live && lastBlock?.kind === 'assistant' ? lastBlock.text : '';
+  // 已渲染的最终回复从折叠过程中排除，避免重复显示。
+  const processBlocks = (liveBlock || finalBlockText) ? blocks.slice(0, -1) : blocks;
+  const items: TranscriptItem[] = [];
+  const pending: PendingToolCall[] = [];
+  const inputs = new Map<string, Record<string, unknown>>();
+  processBlocks.forEach((block, index) => {
+    if (block.kind === 'assistant') {
+      items.push({
+        role: 'assistant', text: block.text,
+        reasoning: block.reasoning || undefined,
+      });
+      return;
+    }
+    if (block.output !== undefined) {
+      items.push({
+        role: 'tool_result', text: block.output, tool_name: block.name,
+        tool_use_id: block.toolId, is_error: block.isError,
+      });
+      if (block.toolId && block.input) inputs.set(block.toolId, block.input);
+      return;
+    }
+    const toolId = block.toolId ?? `agent-tool-${index}`;
+    pending.push({ tool_name: block.name, tool_use_id: toolId, tool_input: block.input });
+    if (block.input) inputs.set(toolId, block.input);
+  });
+  const resultText = (round.result?.output ?? '')
+    .replace(/^Agent '[^\n]*\n+/, '')
+    .trim();
+  const finalText = resultText || finalBlockText.trim();
+  // 最终回复的思考过程：完成后仍保留在折叠区内（与主聊天一致，展开可见）
+  const finalReasoning = live ? undefined : (lastBlock?.kind === 'assistant'
+    ? lastBlock.reasoning.trim() || undefined
+    : undefined);
+  return { liveBlock, items, pending, inputs, finalText, finalReasoning };
 }
 
 /**
@@ -149,10 +239,6 @@ export default function ExecutionDetail({ lang, tab, events, taskStatus, onReque
     () => [...events].reverse().find((event) => event.type === 'start' && event.tool_input),
     [events],
   );
-  const result = useMemo(
-    () => [...events].reverse().find((event) => event.type === 'result'),
-    [events],
-  );
   const input = start?.tool_input ?? {};
   const toolName = String(start?.tool_name || tab.toolName || 'tool');
   // 命令与文件工具不再提供右栏执行详情
@@ -163,7 +249,6 @@ export default function ExecutionDetail({ lang, tab, events, taskStatus, onReque
       lang={lang}
       events={events}
       input={input}
-      result={result}
       taskStatus={taskStatus}
       toolUseId={tab.toolUseId}
       onRequestExecutionEvents={onRequestExecutionEvents}
@@ -171,12 +256,11 @@ export default function ExecutionDetail({ lang, tab, events, taskStatus, onReque
   );
 }
 
-/** 子智能体详情：头 + 复用主聊天的过程折叠与消息组件。 */
-function AgentDetail({ lang, events, input, result, taskStatus, toolUseId, onRequestExecutionEvents }: {
+/** 子智能体详情：头 + 按轮次复用的过程折叠与消息组件 + 固定底栏。 */
+function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExecutionEvents }: {
   lang: UiLanguage;
   events: ExecutionEvent[];
   input: Record<string, unknown>;
-  result?: ExecutionEvent;
   taskStatus?: string;
   toolUseId?: string;
   onRequestExecutionEvents?: (toolUseId: string) => void;
@@ -189,124 +273,144 @@ function AgentDetail({ lang, events, input, result, taskStatus, toolUseId, onReq
   const prompt = String(input.prompt || '');
   const description = String(input.description || '');
   const background = input.run_in_background === true;
-  // 后台 agent 的“工具结果”只是启动回执，不应当作最终回复或完成状态
-  const launchReceipt = background && (
-    result?.structured_output?.background_launch === true
-    || (!!result?.output && /launched in background|automatically notified/i.test(result.output))
+  const lastResult = useMemo(
+    () => [...events].reverse().find((event) => event.type === 'result' && !isLaunchReceipt(event)),
+    [events],
   );
-  const effectiveResult = launchReceipt ? undefined : result;
-  // 跨进程运行时实时事件无法到达 Web 宿主，运行中通过侧车轮询刷新；
-  // 已有真正最终结果后停止。
-  const hasFinalResult = events.some((event) => event.type === 'result'
-    && event.structured_output?.background_launch !== true
-    && !/launched in background|automatically notified/i.test(event.output || ''));
-  useEffect(() => {
-    if (!toolUseId || !onRequestExecutionEvents || hasFinalResult) return;
-    let count = 0;
-    let timer: number | undefined;
-    const refresh = () => {
-      count += 1;
-      if (count > 160) {
-        if (timer !== undefined) window.clearInterval(timer);
-        return;
-      }
-      onRequestExecutionEvents(toolUseId);
-    };
-    refresh();
-    timer = window.setInterval(refresh, 750);
-    return () => { if (timer !== undefined) window.clearInterval(timer); };
-  }, [toolUseId, onRequestExecutionEvents, hasFinalResult]);
   // 任务列表是后台 Agent 完成态的唯一来源（启动回执不是最终结果）
   const externalStatus = normalizeTaskStatus(taskStatus);
   // 无任何过程事件（侧车过期/尚未写入）时不能冒充运行中
-  const status = externalStatus ?? (effectiveResult
-    ? (effectiveResult.is_error ? 'failed' : 'completed')
+  const status = externalStatus ?? (lastResult
+    ? (lastResult.is_error ? 'failed' : 'completed')
     : events.length > 0 ? 'running' : 'unknown');
-  const blocks = useMemo(() => buildAgentBlocks(events), [events]);
-  const promptItem = useMemo<TranscriptItem>(() => ({ role: 'user', text: prompt }), [prompt]);
+  const running = status === 'running';
+  const finished = status === 'completed' || status === 'failed';
 
-  const lastBlock = blocks[blocks.length - 1];
-  // 运行中最后一段助手内容走 StreamingReasoning/StreamingBuffer，由它们
-  // 负责“思考先展开、正文到达后自动折叠”；完成后才落入静态条目。
-  const liveBlock = status === 'running' && lastBlock?.kind === 'assistant' ? lastBlock : null;
-  const completedFinal = !liveBlock && lastBlock?.kind === 'assistant' ? lastBlock.text : '';
-  const finalText = (
-    (effectiveResult?.output || '').replace(/^Agent '[^\n]*\n+/, '').trim()
-    || completedFinal.trim()
-  );
-  // 运行中的最后一段助手内容已通过 streamingReasoning/assistantBuffer
-  // 单独渲染，静态条目必须排除它，避免每个 token 重复显示。
-  const processBlocks = useMemo(
-    () => ((liveBlock || completedFinal) ? blocks.slice(0, -1) : blocks),
-    [blocks, liveBlock, completedFinal],
-  );
-  const { items, pending, toolInputMap } = useMemo(() => {
-    const processItems: TranscriptItem[] = [];
-    const pendingCalls: PendingToolCall[] = [];
-    const inputs = new Map<string, Record<string, unknown>>();
-    processBlocks.forEach((block, index) => {
-      if (block.kind === 'assistant') {
-        processItems.push({
-          role: 'assistant', text: block.text,
-          reasoning: block.reasoning || undefined,
-        });
-        return;
-      }
-      if (block.output !== undefined) {
-        processItems.push({
-          role: 'tool_result', text: block.output, tool_name: block.name,
-          tool_use_id: block.toolId, is_error: block.isError,
-        });
-        if (block.toolId && block.input) inputs.set(block.toolId, block.input);
-        return;
-      }
-      const toolUseId = block.toolId ?? `agent-tool-${index}`;
-      pendingCalls.push({
-        tool_name: block.name, tool_use_id: toolUseId, tool_input: block.input,
-      });
-      if (block.input) inputs.set(toolUseId, block.input);
-    });
-    return { items: processItems, pending: pendingCalls, toolInputMap: inputs };
-  }, [processBlocks]);
-  // 与主聊天一致：只有没有在途工具、也没有实时内容时才等待模型
-  const showThinking = status === 'running' && !liveBlock && pending.length === 0;
-  const scrollRef = useRef<HTMLDivElement>(null);
-  // 已完成的执行从顶部开始阅读；运行中默认跟随最新过程
-  const followingRef = useRef(status === 'running');
-  const initializedRef = useRef(false);
-  const programmaticRef = useRef(false);
-  const smoothUntilRef = useRef(0);
-  const scrollFrameRef = useRef(0);
-  const [showJump, setShowJump] = useState(false);
+  // 运行中轮询侧车：不设次数上限（跨进程 Agent 没有实时事件，长任务必须
+  // 持续刷新）；长时间运行降低频率，避免高频轮询压垮宿主。任务结束后
+  // 停止；send_message 续轮使任务重新 running 时本 effect 自动重启。
   useEffect(() => {
+    if (!toolUseId || !onRequestExecutionEvents || finished) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let count = 0;
+    const tick = () => {
+      if (cancelled) return;
+      count += 1;
+      onRequestExecutionEvents(toolUseId);
+      timer = window.setTimeout(tick, count < 160 ? 750 : 2000);
+    };
+    onRequestExecutionEvents(toolUseId);
+    timer = window.setTimeout(tick, 750);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [toolUseId, onRequestExecutionEvents, finished]);
+
+  const rounds = useMemo(() => buildAgentRounds(events, prompt), [events, prompt]);
+  const views = useMemo(
+    () => rounds.map((round, index) => buildRoundView(round, running && index === rounds.length - 1)),
+    [rounds, running],
+  );
+  const lastView = views[views.length - 1];
+  // 与主聊天一致：只有没有在途工具、也没有实时内容时才等待模型
+  const showThinking = running && !!lastView
+    && !lastView.liveBlock && lastView.pending.length === 0;
+
+  // === 滚动跟随 ===
+  // 内容增长触发（ResizeObserver）而不是按事件条数：连续思考/正文增量会被
+  // 合并进同一条事件，按条数触发会在长思考期间完全失去跟随。
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(status === 'running');
+  // 仅平滑「回到底部」动画期间忽略滚动事件（动画中段 scrollTop 介于起点
+  // 与底部之间，会被误判为用户上滑）。即时自动贴底不需要抑制：它产生的
+  // 滚动事件 distance≈0，本就会维持跟随；用户上滑的滚动事件则立即打断。
+  const smoothScrollUntilRef = useRef(0);
+  const [showJump, setShowJump] = useState(false);
+
+  const scrollToBottom = (smooth: boolean) => {
     const el = scrollRef.current;
     if (!el) return;
-    if (!initializedRef.current) {
-      initializedRef.current = true;
-      if (followingRef.current) el.scrollTop = el.scrollHeight;
-      return;
-    }
-    // 用户已上滑、或离底部很远时，绝不被新事件强制拉回底部
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (performance.now() < smoothUntilRef.current) return;
-    if (!followingRef.current || distance > 200) {
-      if (distance > 80) {
-        followingRef.current = false;
-        setShowJump(true);
-      }
-      return;
-    }
-    if (scrollFrameRef.current) return;
-    programmaticRef.current = true;
-    // 每帧最多触底一次，避免逐 token 触底造成抖动
-    scrollFrameRef.current = requestAnimationFrame(() => {
-      scrollFrameRef.current = 0;
-      el.scrollTop = el.scrollHeight;
-      programmaticRef.current = false;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  };
+  useLayoutEffect(() => {
+    if (followRef.current) scrollToBottom(false);
+    // 仅挂载时初始化：标签页切换由外层 key 重置整个详情组件
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const content = contentRef.current;
+    const el = scrollRef.current;
+    if (!content || !el) return;
+    let raf = 0;
+    const observer = new ResizeObserver(() => {
+      if (!followRef.current || raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!followRef.current) return;
+        scrollToBottom(false);
+      });
     });
-  }, [events.length]);
-  const streamingReasoning = liveBlock?.reasoning || undefined;
-  const assistantBuffer = liveBlock?.text || undefined;
+    observer.observe(content);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, []);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // 平滑滚动动画期间的事件不参与「用户脱离底部」判定
+    if (performance.now() < smoothScrollUntilRef.current) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const following = distance <= 80;
+    followRef.current = following;
+    setShowJump(!following);
+  };
+
+  const jumpToBottom = () => {
+    followRef.current = true;
+    setShowJump(false);
+    smoothScrollUntilRef.current = performance.now() + 500;
+    scrollToBottom(true);
+  };
+
+  // === 底栏摘要 ===
+  const toolCount = useMemo(() => rounds.reduce(
+    (total, round) => total + round.blocks.filter((block) => block.kind === 'tool').length,
+    0,
+  ), [rounds]);
+  const lastToolName = useMemo(() => {
+    for (let round = rounds.length - 1; round >= 0; round -= 1) {
+      const blocks = rounds[round]!.blocks;
+      for (let index = blocks.length - 1; index >= 0; index -= 1) {
+        const block = blocks[index]!;
+        if (block.kind === 'tool') return block.name;
+      }
+    }
+    return '';
+  }, [rounds]);
+  const activity = running
+    ? (lastView?.liveBlock?.text
+      ? t(lang, 'agent_footer_replying')
+      : lastView?.liveBlock?.reasoning
+        ? t(lang, 'agent_footer_thinking')
+        : lastView?.pending.length
+          ? t(lang, 'agent_footer_running_tool').replace('{name}', lastView.pending[lastView.pending.length - 1]!.tool_name)
+          : t(lang, 'agent_footer_waiting'))
+    : (lastToolName ? t(lang, 'agent_footer_latest').replace('{name}', lastToolName) : '');
+  const statusLabel = status === 'completed'
+    ? t(lang, 'agent_footer_completed')
+    : status === 'failed'
+      ? t(lang, 'agent_footer_failed')
+      : status === 'unknown'
+        ? t(lang, 'agent_footer_unknown')
+        : t(lang, 'agent_footer_running');
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -324,56 +428,66 @@ function AgentDetail({ lang, events, input, result, taskStatus, toolUseId, onReq
           <StatusBadge status={status} />
         </div>
       </div>
-      <div className="relative min-h-0 flex-1 overflow-hidden flex flex-col">
+      <div className="relative min-h-0 flex-1 flex flex-col">
         <div
           ref={scrollRef}
-          onScroll={(event) => {
-            if (programmaticRef.current) return;
-            if (performance.now() < smoothUntilRef.current) return;
-            const el = event.currentTarget;
-            // 与主聊天一致：距底部 80px 内恢复跟随，超出则显示回到底部
-            const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-            followingRef.current = distance <= 80;
-            setShowJump(distance > 80);
-          }}
-          className="min-h-0 flex-1 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]"
+          onScroll={handleScroll}
+          className="agent-detail-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]"
         >
-        <div className="flex flex-col gap-1">
-          {prompt && <MessageBubble item={promptItem} lang={lang} showActions={false} />}
-          {(items.length > 0 || pending.length > 0 || status === 'running') && (
-            <TaskCompleteSection
-              streaming={status === 'running'}
-              lang={lang}
-              items={items}
-              toolInputMap={toolInputMap}
-              pendingToolCalls={pending}
-              streamingReasoning={streamingReasoning}
-              assistantBuffer={assistantBuffer}
-              reasoningStreaming={!!streamingReasoning && !assistantBuffer}
-            />
-          )}
-          {showThinking && <div className="mt-2"><ThinkingIndicator lang={lang} /></div>}
-          {items.length === 0 && pending.length === 0 && !finalText && status !== 'running' && (
-            <div className="py-10 text-center text-xs text-content-disabled">
-              {t(lang, 'no_process_events')}
-            </div>
-          )}
-          {finalText && (
-            <MessageBubble item={{ role: 'assistant', text: finalText }} lang={lang} showActions={false} />
-          )}
-        </div>
+          <div ref={contentRef} className="flex flex-col gap-1">
+            {rounds.map((round, index) => {
+              const view = views[index]!;
+              const live = running && index === rounds.length - 1;
+              return (
+                <Fragment key={index}>
+                  {round.prompt && (
+                    <div className={index > 0 ? "pt-4" : undefined}>
+                      {/* 追问轮次与前一轮回复之间留出顶隙，避免用户消息和
+                          上一轮 LLM 回复挤在一块 */}
+                      <MessageBubble
+                        item={{ role: 'user', text: round.prompt }}
+                        lang={lang}
+                        showActions={false}
+                      />
+                    </div>
+                  )}
+                  {(view.items.length > 0 || view.pending.length > 0 || live || !!view.finalReasoning) && (
+                    <TaskCompleteSection
+                      streaming={live}
+                      lang={lang}
+                      items={view.items}
+                      toolInputMap={view.inputs}
+                      pendingToolCalls={view.pending}
+                      finalReasoning={view.finalReasoning}
+                      streamingReasoning={live ? view.liveBlock?.reasoning || undefined : undefined}
+                      assistantBuffer={live ? view.liveBlock?.text || undefined : undefined}
+                      reasoningStreaming={live
+                        ? !!view.liveBlock?.reasoning && !view.liveBlock?.text
+                        : undefined}
+                    />
+                  )}
+                  {live && showThinking && <div className="mt-2"><ThinkingIndicator lang={lang} /></div>}
+                  {view.finalText && (
+                    <MessageBubble
+                      item={{ role: 'assistant', text: view.finalText }}
+                      lang={lang}
+                      showActions={false}
+                    />
+                  )}
+                </Fragment>
+              );
+            })}
+            {events.length === 0 && status !== 'running' && (
+              <div className="py-10 text-center text-xs text-content-disabled">
+                {t(lang, 'no_process_events')}
+              </div>
+            )}
+          </div>
         </div>
         {showJump && (
           <button
             type="button"
-            onClick={() => {
-              const el = scrollRef.current;
-              if (!el) return;
-              followingRef.current = true;
-              setShowJump(false);
-              smoothUntilRef.current = performance.now() + 500;
-              el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-            }}
+            onClick={jumpToBottom}
             title={t(lang, 'scroll_to_bottom')}
             aria-label={t(lang, 'scroll_to_bottom')}
             className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-9 h-9 flex items-center justify-center rounded-full glass-surface text-content-secondary hover:text-content-primary shadow-lg transition-all duration-200 hover:scale-110 active:scale-95 cursor-pointer"
@@ -384,6 +498,22 @@ function AgentDetail({ lang, events, input, result, taskStatus, toolUseId, onReq
           </button>
         )}
       </div>
+      {/* 固定底栏：过程区下方常驻，顶部细边框。运行中显示当前活动，
+          结束后显示最近工具；轮次/工具数始终可见。 */}
+      <footer className="shrink-0 border-t border-border-light px-5 py-2 flex items-center gap-2 text-[11px] text-content-secondary select-none">
+        <span className="shrink-0 font-medium">{statusLabel}</span>
+        {rounds.length > 1 && (
+          <>
+            <span className="shrink-0 text-content-disabled">·</span>
+            <span className="shrink-0">{t(lang, 'agent_footer_round').replace('{n}', String(rounds.length))}</span>
+          </>
+        )}
+        <span className="shrink-0 text-content-disabled">·</span>
+        <span className="shrink-0 tabular-nums">{t(lang, 'agent_footer_tools').replace('{n}', String(toolCount))}</span>
+        {activity && (
+          <span className="ml-auto min-w-0 truncate text-right text-content-disabled" title={activity}>{activity}</span>
+        )}
+      </footer>
     </div>
   );
 }
