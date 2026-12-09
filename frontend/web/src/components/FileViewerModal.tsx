@@ -373,9 +373,67 @@ function RightFadeOverlay({ right }: { right: number }) {
 }
 
 /**
+ * 把整段高亮 HTML 拆成逐逻辑行（跨行 span 在行尾闭合、下一行重新打开）。
+ *
+ * hljs 生成的标签可能跨行（多行字符串/注释）：按行渲染行号时不能简单
+ * split('\n')，否则每行的 span 栈会错位、后续行整片丢失高亮。这里在
+ * 每个换行处按当前打开标签栈补闭合，并在下一行原样重开（保留 class）。
+ *
+ * 输入契约：只接受 hljs.highlight 的输出或 escapeHtml 后的纯文本——
+ * 标签解析按「下一个 >」终结、不支持属性值含 > / HTML 注释 / 跨行标签，
+ * 传入任意原始 HTML 会破坏 span 栈。行数与 content.split('\n') 严格一致。
+ *
+ * @param html - 完整高亮 HTML（或转义后的纯文本）
+ * @returns 每个逻辑行对应的 HTML 片段
+ */
+function splitHtmlLines(html: string): string[] {
+  if (!html) return [];
+  const lines: string[] = [];
+  const stack: string[] = [];
+  let current = '';
+  let index = 0;
+  const closeStack = () => stack.slice().reverse()
+    .map((tag) => `</${tag.match(/^<\s*([a-zA-Z0-9-]+)/)?.[1] ?? 'span'}>`)
+    .join('');
+  while (index < html.length) {
+    const ch = html[index]!;
+    if (ch === '<') {
+      const end = html.indexOf('>', index);
+      if (end < 0) {
+        current += html.slice(index);
+        break;
+      }
+      const tag = html.slice(index, end + 1);
+      current += tag;
+      if (/^<\//.test(tag)) {
+        stack.pop();
+      } else if (!/\/>$/.test(tag) && !/^<\s*(br|hr|img|input|wbr)\b/i.test(tag)) {
+        stack.push(tag);
+      }
+      index = end + 1;
+      continue;
+    }
+    if (ch === '\n') {
+      lines.push(current + closeStack());
+      current = stack.join('');
+      index += 1;
+      continue;
+    }
+    current += ch;
+    index += 1;
+  }
+  lines.push(current + closeStack());
+  return lines;
+}
+
+/**
  * 代码视图：单一滚动容器（行号列 sticky left + 代码），
  * 纵向滚动行号同步翻动，横向滚动行号固定可见。
- * 字号/行高与全局 pre code.hljs 规则（13px / 1.7）严格一致，保证逐行对齐。
+ *
+ * 逐逻辑行渲染（行号格 + 内容格同行）：换行模式下内容格内部折行，行号
+ * 始终与逻辑行首行对齐；不换行与换行共用同一行结构，只有内容格的
+ * white-space 不同——两种模式的行号槽、内边距、字号、行高完全一致。
+ * 字号/行高与全局 pre code.hljs 规则（13px / 1.7）严格一致。
  */
 export function CodeView({ content, path, truncated, truncatedLabel, wrap = false, autoFollow = false, showFade = true, autoHeight = false, startLine = 1 }: {
   content: string;
@@ -422,6 +480,10 @@ export function CodeView({ content, path, truncated, truncatedLabel, wrap = fals
       return null;
     }
   }, [content, path]);
+  const lineHtml = useMemo(
+    () => splitHtmlLines(highlightedHtml ?? escapeHtml(content)),
+    [highlightedHtml, content],
+  );
 
   if (lines.length === 0) {
     return <div className="h-full" />;
@@ -430,6 +492,9 @@ export function CodeView({ content, path, truncated, truncatedLabel, wrap = fals
   // 行号槽宽度按最大行号位数自适应（千行文件 4 位、万行 5 位……）：
   // 全列统一同一宽度（恒定不突变），数字右缘留 12px 呼吸
   const gutterW = 24 + String(startLine + lines.length - 1).length * 9;
+  // 行号槽底色：内容文字色 7% 混入卡片底（中性色阶，不偏绿）；sticky 层
+  // 必须不透明，否则横向滚动时内容会从行号格下穿透
+  const gutterBg = 'color-mix(in srgb, var(--text-primary) 7%, var(--bg-card))';
 
   return (
     <div className={autoHeight ? "relative" : "relative h-full"}>
@@ -440,25 +505,35 @@ export function CodeView({ content, path, truncated, truncatedLabel, wrap = fals
             打开不同文件时内容右缘不左右跳动 */
         style={{ scrollbarGutter: 'stable' }}
       >
-        <div className={`flex min-h-full ${wrap ? 'min-w-full' : 'min-w-max'}`}>
-          {/* 行号列：sticky 固定左侧；中性色阶（内容文字色 7% 混入卡片底，不偏绿）；
-              宽度按最大行号位数自适应且全列统一，数字右缘留 12px 呼吸 */}
+        <div className={`relative min-h-full ${wrap ? 'w-full' : 'w-max min-w-full'} font-mono text-[13px] leading-[1.7]`}>
+          {/* 行号槽全长底色：内容高度内的整列都有底色（低于内容层；
+              横向滚动时随内容移出，sticky 行号格自带同色不透明底） */}
           <div
-            className="sticky left-0 z-10 shrink-0 select-none text-right py-3 pr-3 text-content-disabled font-mono text-[13px] leading-[1.7]"
-            style={{ backgroundColor: 'color-mix(in srgb, var(--text-primary) 7%, var(--bg-card))', width: gutterW }}
             aria-hidden="true"
-          >
+            className="pointer-events-none absolute inset-y-0 left-0 z-0"
+            style={{ width: gutterW, backgroundColor: gutterBg }}
+          />
+          <div className="relative z-[1] py-3">
             {lines.map((_, i) => (
-              <div key={i} className="tabular-nums">{startLine + i}</div>
+              <div key={i} className="flex">
+                {/* 行号格：sticky 固定左侧；每个逻辑行一格，与首行对齐 */}
+                <span
+                  aria-hidden="true"
+                  className="sticky left-0 z-10 shrink-0 select-none text-right pr-3 text-content-disabled tabular-nums"
+                  style={{ width: gutterW, backgroundColor: gutterBg }}
+                >
+                  {startLine + i}
+                </span>
+                {/* 内容格：不换行 whitespace-pre / 换行 whitespace-pre-wrap；
+                    两者除折行行为外排版完全相同 */}
+                <span
+                  className={`block pl-3 pr-8 text-content-primary ${wrap ? 'flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]' : 'whitespace-pre'}`}
+                  dangerouslySetInnerHTML={{ __html: lineHtml[i] ?? '' }}
+                />
+              </div>
             ))}
-          </div>
-          {/* 代码区：左缘与行号列底色对齐（pl 改 3，与 diff 内容格一致） */}
-          <div className="py-3 pl-3 pr-8 font-mono text-[13px] leading-[1.7]">
-            <pre className={`text-content-primary ${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}`}>
-              <code className="hljs" dangerouslySetInnerHTML={{ __html: highlightedHtml ?? escapeHtml(content) }} />
-            </pre>
             {truncated && (
-              <div className="text-xs text-content-disabled mt-2 font-sans">{truncatedLabel}</div>
+              <div className="text-xs text-content-disabled mt-2 font-sans pl-3">{truncatedLabel}</div>
             )}
           </div>
         </div>
