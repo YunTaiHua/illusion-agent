@@ -568,6 +568,16 @@ export function GlobeIcon({ className }: { className?: string }) {
   );
 }
 
+/** 发送消息（纸飞机；send_message 工具标识） */
+export function SendMessageIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M22 2 11 13" />
+      <path d="M22 2 15 22l-4-9-9-4z" />
+    </svg>
+  );
+}
+
 /** 鼠标指针（agent 操作指示） */
 export function MousePointerIcon({ className }: { className?: string }) {
   return (

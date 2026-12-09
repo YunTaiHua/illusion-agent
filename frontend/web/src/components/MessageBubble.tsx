@@ -40,13 +40,25 @@ import {
   RegenerateIcon,
   RewindIcon,
   SearchIcon,
+  SendMessageIcon,
   TerminalIcon,
   WrenchIcon,
 } from "./icons";
 
-/** 右栏执行详情只用于子智能体；命令与文件工具不提供右栏过程。 */
-function supportsExecutionDetail(name: string): boolean {
-  return name === "agent";
+/** 右栏执行详情只用于子智能体；send_message 追问可跳转到目标子智能体的过程。 */
+function executionDetailTarget(
+  name: string,
+  toolUseId: string | undefined,
+  structuredOutput?: Record<string, unknown>,
+): string | undefined {
+  if (name === "agent") return toolUseId;
+  if (name === "send_message") {
+    // send_message 回执携带目标 agent 的过程侧车工具调用 ID（后端写入
+    // metadata → structured_output）；缺失（无法定位目标）时不提供入口
+    const target = structuredOutput?.agent_tool_use_id;
+    return typeof target === "string" && target ? target : undefined;
+  }
+  return undefined;
 }
 
 /** 工具摘要区图标：按工具类别区分，避免所有工具共用文件图标。 */
@@ -54,6 +66,7 @@ function ToolKindIcon({ name, className }: { name: string; className?: string })
   const lower = name.toLowerCase();
   const iconClass = className ?? "w-4 h-4";
   if (lower === "agent") return <CpuIcon className={iconClass} />;
+  if (lower === "send_message") return <SendMessageIcon className={iconClass} />;
   if (lower === "bash" || lower === "powershell") return <TerminalIcon className={iconClass} />;
   if (lower === "write" || lower === "write_file" || lower === "edit" || lower === "edit_file") {
     return <PencilIcon className={iconClass} />;
@@ -99,7 +112,7 @@ function ToolCard({
   copySummary,
   copyResult,
   diffStat,
-  status,
+  isError,
   renderResult,
   hasResult,
   onExpand,
@@ -110,7 +123,8 @@ function ToolCard({
   copySummary: string;
   copyResult: string;
   diffStat?: { insertions: number; deletions: number } | null;
-  status: "running" | "completed" | "failed";
+  /** 失败结果：摘要图标与结果区按错误色渲染 */
+  isError?: boolean;
   renderResult: (wrap: boolean) => React.ReactNode;
   hasResult: boolean;
   onExpand?: () => void;
@@ -122,7 +136,7 @@ function ToolCard({
         className="flex items-center gap-2 px-3 py-2 min-h-[38px]"
         title={copySummary}
       >
-        <span className={`shrink-0 ${status === "failed" ? "text-danger" : "text-content-secondary"}`}>
+        <span className={`shrink-0 ${isError ? "text-danger" : "text-content-secondary"}`}>
           <ToolKindIcon name={name} />
         </span>
         <div className="min-w-0 flex-1 truncate text-sm text-content-secondary">
@@ -134,9 +148,6 @@ function ToolCard({
             {diffStat.insertions > 0 && diffStat.deletions > 0 && <span> </span>}
             {diffStat.deletions > 0 && <span className="text-diff-del">-{diffStat.deletions}</span>}
           </span>
-        )}
-        {status === "running" && (
-          <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-primary animate-pulse-scale" />
         )}
         <CopyMini text={copySummary} label={t(lang, "copy_summary")} kind="summary" />
         <CopyMini text={copyResult} label={t(lang, "copy_result")} kind="result" />
@@ -572,6 +583,16 @@ export const ToolResultBubble = memo(function ToolResultBubble({
   const resultText = isDiff ? text : (synthesizedDiff ?? text);
   const resultIsDiff = isDiff || (!!synthesizedDiff && !isError);
   const isAgent = name === "agent";
+  // 「查看过程」目标：agent 用自身调用 ID；send_message 用回执携带的目标
+  // agent 工具调用 ID（打开目标子智能体的右栏执行详情）。标签页标题同样
+  // 用回执携带的目标任务名——send_message 自身的参数摘要（to=xxx）会
+  // 让标签页显示成寻址参数而不是 agent 的真实名称
+  const processToolId = executionDetailTarget(name, toolUseId, structuredOutput);
+  const processTitle = name === "send_message"
+    && typeof structuredOutput?.agent_title === "string"
+    && structuredOutput.agent_title.trim()
+    ? structuredOutput.agent_title.trim()
+    : (summary || displayName);
   const agentText = isAgent ? text.replace(/^Agent '[^\n]*\n+/, '') : text;
   // 卡片摘要只展示位置/参数，不重复工具名，也不做灰体缩小
   const summaryText = fullInputSummary(name, toolInput, summary || displayName);
@@ -625,7 +646,7 @@ export const ToolResultBubble = memo(function ToolResultBubble({
           copySummary={copySummary}
           copyResult={(name === "read_file" || name === "read") ? readContent : resultText}
           diffStat={diffStat}
-          status={isError ? "failed" : "completed"}
+          isError={isError}
           hasResult={hasResult}
           renderResult={(wrap) => (
             <>
@@ -641,7 +662,7 @@ export const ToolResultBubble = memo(function ToolResultBubble({
                 </div>
               )}
               {isAgent ? (
-                <div className="max-h-72 overflow-auto preview-scroll px-3 py-2.5 prose prose-sm max-w-full select-text text-content-primary [overflow-wrap:anywhere]">
+                <div className={`max-h-72 overflow-auto preview-scroll px-3 py-2.5 prose prose-sm max-w-full select-text [overflow-wrap:anywhere] ${isError ? "tool-error-body" : "text-content-primary"}`}>
                   <MarkdownContent text={agentText} lang={lang} remarkPlugins={[remarkSuperscript]} />
                 </div>
               ) : (name === "read_file" || name === "read") ? (
@@ -665,8 +686,8 @@ export const ToolResultBubble = memo(function ToolResultBubble({
             </>
           )}
           onExpand={
-            toolUseId && onOpenExecution && supportsExecutionDetail(name)
-              ? () => onOpenExecution(toolUseId, summary || displayName, name)
+            processToolId && onOpenExecution
+              ? () => onOpenExecution(processToolId, processTitle, "agent")
               : undefined
           }
         />
@@ -805,6 +826,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
                 <MarkdownContent
                   text={streaming ? stabilizeStreamingMarkdown(text) : text}
                   lang={lang}
+                  className="prose max-w-full thinking-md"
                   remarkPlugins={[remarkSuperscript]}
                 />
               </div>
@@ -901,7 +923,6 @@ export const PendingToolBubble = memo(function PendingToolBubble({
           summaryNode={summaryNode}
           copySummary={copySummary}
           copyResult={outputText}
-          status="running"
           hasResult
           renderResult={(wrap) => (
             filePreview?.type === "file_diff" ? (
@@ -911,7 +932,7 @@ export const PendingToolBubble = memo(function PendingToolBubble({
             )
           )}
           onExpand={
-            onOpenExecution && supportsExecutionDetail(call.tool_name)
+            onOpenExecution && call.tool_name === "agent"
               ? () => onOpenExecution(call.tool_use_id, summary || displayName, call.tool_name)
               : undefined
           }
