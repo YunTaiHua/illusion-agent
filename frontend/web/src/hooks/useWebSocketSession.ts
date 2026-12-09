@@ -2147,7 +2147,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             // 后台 agent 在工具回执之后没有 pending 锚点，按进度类型识别，
             // 不能依赖 pending/oldAnchor 才能写入右栏过程
             const isAgentEvent = toolName === 'agent'
-              || ['thinking', 'text', 'tool', 'tool_start', 'tool_result'].includes(type);
+              || ['thinking', 'text', 'tool', 'tool_start', 'tool_result', 'user_message'].includes(type);
             if (isAgentEvent && (id || wireId)) {
               appendExecutionEvent(sid, id || wireId, {
                 type: 'progress', message: evt.message, progress_type: type,
@@ -2651,8 +2651,13 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         if (sid && toolUseId) {
           const key = `${sid}|${toolUseId}`;
           const existing = executionEventsRef.current[key] ?? [];
-          // 服务端侧车通常更完整；本地已收到更多实时事件时保留本地
-          if (incoming.length >= existing.length) {
+          // 服务端侧车通常更完整；本地已收到更多实时事件时保留本地。
+          // 条数相同且末条一致时跳过 setState，避免轮询空转造成的整树重渲染。
+          const sameCount = incoming.length === existing.length;
+          const sameTail = sameCount
+            && JSON.stringify(incoming[incoming.length - 1] ?? null)
+              === JSON.stringify(existing[existing.length - 1] ?? null);
+          if (!sameTail && incoming.length >= existing.length) {
             const next = { ...executionEventsRef.current, [key]: incoming };
             executionEventsRef.current = next;
             setExecutionEvents(next);
