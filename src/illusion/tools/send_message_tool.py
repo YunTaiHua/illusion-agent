@@ -104,7 +104,10 @@ Usage: SendMessage({ to: "researcher", message: "..." })
             if sessions and engine is not None:
                 session = sessions[0]
                 engine.agent_sessions.send(session, arguments.message)
-                return ToolResult(output=f"Queued message for agent '{target}' (task_id={session.record.id}). Results will be delivered automatically.")
+                return ToolResult(
+                    output=f"Queued message for agent '{target}' (task_id={session.record.id}). Results will be delivered automatically.",
+                    metadata=self._agent_metadata(session.record.metadata),
+                )
             if tasks:
                 task = tasks[0]
                 if task.status in {"failed", "killed"}:
@@ -121,10 +124,31 @@ Usage: SendMessage({ to: "researcher", message: "..." })
                     options = {"permissions": checker.agent_policy().model_dump(mode="json"),
                                "permission_mode": requested or checker.effective_mode.value}
                 await manager.write_to_task(task.id, arguments.message, agent_options=options)
-                return ToolResult(output=f"Sent message to task '{task.id}'. Results will be delivered automatically.")
+                return ToolResult(
+                    output=f"Sent message to task '{task.id}'. Results will be delivered automatically.",
+                    metadata=self._agent_metadata(task.metadata),
+                )
             if active:
                 await active[0].message_queue.put(TeammateMessage(text=arguments.message, from_agent="coordinator"))
                 return ToolResult(output=f"Sent message to agent '{target}'")
         except (ValueError, KeyError, OSError, RuntimeError, QueueShutDown) as exc:
             return ToolResult(output=f"Unable to deliver message to {target!r}: {exc}", is_error=True)
         return ToolResult(output=f"No agent or resumable task found matching {target!r} in the current parent session. Use an exact name or ID returned by Agent.", is_error=True)
+
+    @staticmethod
+    def _agent_metadata(task_metadata: dict) -> dict[str, str]:
+        """回执附带目标 agent 的身份与过程侧车定位键。
+
+        agent_tool_use_id 是目标 agent 发起派发的工具调用 ID：前端据此在
+        send_message 结果卡的摘要栏提供「查看过程」入口，打开目标子智能体
+        的右栏执行详情；agent_title 与任务列表展示名同源，用作详情标签页
+        标题（不能用 send_message 自身的参数摘要，否则标签页显示 to=xxx）。
+        """
+        metadata: dict[str, str] = {
+            "agent_id": str(task_metadata.get("agent_id") or ""),
+            "agent_title": str(task_metadata.get("name") or ""),
+        }
+        source_tool_id = str(task_metadata.get("source_tool_use_id") or "")
+        if source_tool_id:
+            metadata["agent_tool_use_id"] = source_tool_id
+        return metadata

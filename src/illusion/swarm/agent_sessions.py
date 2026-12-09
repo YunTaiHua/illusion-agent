@@ -25,6 +25,7 @@ agent 执行结束后仍可经 send_message 恢复历史续聊。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections import deque
@@ -232,6 +233,10 @@ class AgentSessionManager:
         deny 延续），不复用旧检查器；执行器经 conversation 参数就地维护
         会话历史，压缩后的 final_messages 即下一轮的起点。
 
+        续轮（send_message 恢复的历史对话）同样上报过程：右栏执行详情以
+        发起派发的工具调用 ID 归档过程，续轮开始时先写入一条 user_message
+        事件（追问作为独立可见轮次），后续思考/工具/回复归属该轮。
+
         Args:
             session: 目标会话。
             prompt: 本轮提示词（首次为原派发 prompt，续聊为追问）。
@@ -261,6 +266,22 @@ class AgentSessionManager:
         record.completion_handled_by_callback = False
         record.result = None
         session.cleanup = None
+        # 续轮判定：首轮会话历史为空，之后每一轮都是追问续轮
+        is_followup = bool(session.messages)
+        source_tool_id = str(record.metadata.get("source_tool_use_id") or "")
+        sink = getattr(self._engine, "progress_sink", None)
+
+        async def report_progress(message: str, progress_type: str = "status") -> None:
+            """上报本轮过程：优先调用方回调，其次引擎级 sink（侧车 + 宿主实时推送）。
+
+            续轮没有前台回调：过程统一走 sink，与发起派发的工具调用共用同一份
+            执行过程侧车，右栏因此能持续看到追问后的思考与工具。
+            """
+            if on_progress is not None:
+                await on_progress(message, progress_type)
+            elif sink is not None and source_tool_id:
+                await sink(source_tool_id, message, progress_type)
+
         tracker = self._engine._bg_agent_tracker
         if background:
             tracker.register(record.id)
@@ -316,9 +337,14 @@ class AgentSessionManager:
                 if self._engine.session_id and self._engine.session_id != session.owner:
                     raise ValueError("The owning session is not active; switch back before resuming this agent")
                 config = replace(session.config, prompt=prompt)
+                if is_followup:
+                    # 追问在续轮真正开始时写入过程侧车（排队中的追问不能提前
+                    # 出现在上一轮结束之前）；后续过程的实时推送与持久化同源。
+                    with contextlib.suppress(Exception):
+                        await report_progress(prompt, "user_message")
                 result = await run_agent_in_process(
                     config, query, query.tool_registry, is_async=background, existing_context=ctx,
-                    conversation=session.messages, on_progress=on_progress,
+                    conversation=session.messages, on_progress=report_progress,
                     on_activity=on_activity if background else None,
                 )
                 note = await session.finish_worktree()

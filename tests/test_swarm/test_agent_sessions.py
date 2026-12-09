@@ -466,3 +466,38 @@ async def test_worktree_followup_restores_original_base_or_preserved_work(tmp_pa
         assert session.record.status == "failed" and "changed" in session.record.termination_detail
         assert len(seen) == 2
     await engine.aclose()
+
+
+async def test_followup_round_reports_user_message_and_final_to_sink(tmp_path):
+    """send_message 追问续轮把追问与后续过程写进同一执行过程侧车。
+
+    回归：续轮此前没有进度回调，右栏目标 Agent 卡片完全看不到追问与
+    后续思考/回复；追问必须在续轮真正开始时上报（user_message），
+    且归属发起派发的工具调用 ID。
+    """
+    engine, context, _ = setup(tmp_path)
+    context.metadata["tool_use_id"] = "tool-follow"
+    seen: list[tuple[str, str, str]] = []
+
+    async def sink(tool_id: str, message: str, progress_type: str) -> None:
+        seen.append((tool_id, message, progress_type))
+
+    engine.progress_sink = sink
+    _, session = await spawn(context, background=True)
+    await settled(session)
+    # 首轮不是续轮：不得上报 user_message
+    assert seen and all(tool_id == "tool-follow" for tool_id, _, _ in seen)
+    assert "user_message" not in {progress_type for _, _, progress_type in seen}
+    first_final = [index for index, (_, _, kind) in enumerate(seen) if kind == "agent_final"]
+    assert first_final
+    seen.clear()
+    # 已完成 agent 的追问：续轮开始时上报追问，随后过程与最终结果同源写入
+    response = await send(context, message="Explain 42")
+    assert not response.is_error, response.output
+    await settled(session)
+    kinds = [progress_type for _, _, progress_type in seen]
+    assert kinds[0] == "user_message"
+    assert seen[0] == ("tool-follow", "Explain 42", "user_message")
+    assert "agent_final" in kinds
+    assert all(tool_id == "tool-follow" for tool_id, _, _ in seen)
+    await engine.aclose()
