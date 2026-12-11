@@ -1118,26 +1118,39 @@ function truncateCommand(str: string): string {
 
 /**
  * 流式 Markdown 稳定化：未闭合的代码围栏在揭示中途会被 parser 吞进 code 块，
- * 闭合瞬间又吐回普通段落，造成整页高度突变（视觉跳动）。
- * 展示前若围栏计数为奇数，按开栏字符与长度补一个匹配的闭合栏（CommonMark 要求
- * 闭合栏字符相同且长度 ≥ 开栏），使结构在揭示过程中保持稳定。
+ * 闭合瞬间又吐回普通段落，造成整页高度突变（视觉跳动）。展示前若存在未闭合
+ * 围栏，按开栏字符与长度补一个匹配的闭合栏（CommonMark 要求闭合栏字符相同
+ * 且长度 ≥ 开栏），使结构在揭示过程中保持稳定。
+ *
+ * 注意不能简单统计围栏行奇偶：代码块内容里出现以 ``` 开头的行（模型输出
+ * markdown 示例很常见）会把奇偶算乱，补出的多余围栏会在消息末尾渲染成一个
+ * 空代码块（无语言标签默认显示 text），表现为卡片底部残留一条 title 栏。
+ * 这里按 CommonMark 语义逐行维护「当前是否在代码块内」。
  */
 function stabilizeStreamingMarkdown(md: string): string {
   if (!md) return md;
-  let lastFence: { char: string; len: number } | null = null;
-  let fenceCount = 0;
+  // 当前打开的围栏（字符 + 长度）；null 表示不在代码块内
+  let openFence: { char: string; len: number } | null = null;
   for (const line of md.split("\n")) {
-    const m = /^(\s{0,3})(`{3,}|~{3,})/.exec(line);
+    const m = /^(\s{0,3})(`{3,}|~{3,})(.*)$/.exec(line);
     if (!m) continue;
     const run = m[2]!;
     const char = run[0]!;
-    // 开栏/闭栏：同一字符 run 计一次；反引号栏内含 ` 则不是闭合，此处仅做奇偶稳定化
-    fenceCount += 1;
-    lastFence = { char, len: run.length };
+    if (!openFence) {
+      // 代码块外：反引号围栏的 info string 不允许含反引号（CommonMark），
+      // 如 "```js```" 这类整行写法不是围栏；波浪线围栏不受此限
+      if (char === "`" && m[3]!.includes("`")) continue;
+      openFence = { char, len: run.length };
+      continue;
+    }
+    // 代码块内：仅同字符、长度 ≥ 开栏且其后无其他内容的行是闭合栏；
+    // 其余围栏样式的行只是代码内容，不改变状态
+    if (char === openFence.char && run.length >= openFence.len && m[3]!.trim() === "") {
+      openFence = null;
+    }
   }
-  if (fenceCount % 2 === 1 && lastFence) {
-    const closer = lastFence.char.repeat(lastFence.len);
-    return `${md}\n${closer}\n`;
+  if (openFence) {
+    return `${md}\n${openFence.char.repeat(openFence.len)}\n`;
   }
   return md;
 }
