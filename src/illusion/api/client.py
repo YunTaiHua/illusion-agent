@@ -56,6 +56,18 @@ from illusion.api.errors import (
     RequestFailure,
     is_payload_too_large,
 )
+from illusion.api.retry import (
+    MAX_RETRIES,
+    MAX_TIMEOUT_RETRIES,
+    RETRY_BASE_DELAY_SECONDS,
+    RETRY_MAX_DELAY_SECONDS,
+    STREAM_IDLE_TIMEOUT_RETRY_INCREMENT_SECONDS,
+    STREAM_IDLE_TIMEOUT_SECONDS,
+    get_retry_delay,
+    is_timeout_failure,
+    is_transient_failure,
+    with_stream_idle_timeout,
+)
 from illusion.api.usage import UsageSnapshot
 from illusion.config.capabilities import ModelCapabilities
 from illusion.engine.messages import (
@@ -70,10 +82,9 @@ from illusion.engine.messages import (
 # 模块级日志记录器
 log = logging.getLogger(__name__)
 
-# 重试配置常量
-MAX_RETRIES = 3  # 最大重试次数
-BASE_DELAY = 1.0  # 基础延迟（秒）
-MAX_DELAY = 30.0  # 最大延迟（秒）
+# 重试参数统一由 api/retry.py 提供（指数退避 + 抖动，Retry-After 优先）
+BASE_DELAY = RETRY_BASE_DELAY_SECONDS  # 基础延迟（秒）
+MAX_DELAY = RETRY_MAX_DELAY_SECONDS  # 最大延迟（秒）
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 529}  # 可重试的状态码集合
 
 
@@ -159,6 +170,17 @@ class ApiRetryEvent:
 
 
 @dataclass(frozen=True)
+class ApiStreamResetEvent:
+    """流式重试重置事件
+
+    前置尝试已产出内容、但因可恢复错误整体重试：此前的增量输出作废，
+    消费方应清除本次请求的在途片段（正文/思考/工具参数预览），按新
+    请求的完整输出重新展示。
+    """
+
+
+
+@dataclass(frozen=True)
 class ApiToolCallStartedEvent:
     """工具调用开始生成事件
 
@@ -187,7 +209,7 @@ class ApiToolInputDeltaEvent:
 # 流事件联合类型
 ApiStreamEvent = (
     ApiTextDeltaEvent | ApiMessageCompleteEvent | ApiRetryEvent
-    | ApiToolCallStartedEvent | ApiToolInputDeltaEvent
+    | ApiStreamResetEvent | ApiToolCallStartedEvent | ApiToolInputDeltaEvent
 )
 
 
@@ -287,33 +309,16 @@ def _is_retryable(exc: Exception) -> bool:
 
 
 def _get_retry_delay(attempt: int, exc: Exception | None = None) -> float:
-    """计算指数退避延迟（带抖动）
-    
+    """计算指数退避延迟（带抖动），Retry-After 头优先
+
     Args:
         attempt: 当前尝试次数
         exc: 异常对象（可选）
-    
+
     Returns:
         float: 延迟秒数
     """
-    import random
-
-    # 检查 Retry-After 头
-    if isinstance(exc, APIStatusError):
-        retry_after = getattr(exc, "headers", {})
-        if hasattr(retry_after, "get"):
-            val = retry_after.get("retry-after")
-            if val:
-                try:
-                    return min(float(val), MAX_DELAY)
-                except (ValueError, TypeError):
-                    pass
-
-    # 指数退避计算
-    delay = min(BASE_DELAY * (2 ** attempt), MAX_DELAY)
-    # 添加随机抖动（0-25%）
-    jitter = random.uniform(0, delay * 0.25)
-    return float(delay + jitter)
+    return get_retry_delay(attempt, exc)
 
 
 class AnthropicApiClient:
@@ -401,10 +406,33 @@ class AnthropicApiClient:
         # 思考回传自愈状态：先补齐占位 thinking 块重试，仍失败则降级关闭思考
         thinking_repaired = False
         thinking_disabled = False
+        # 重试边界：本次尝试已产出用户可感知的内容（非空文本/思考增量）后，
+        # 重试前先发重置事件——消费方丢弃在途片段，按新请求的完整输出重放，
+        # 避免重发内容在转录中重复
+        produced_visible = False
+        # 超时类失败已等待很久，单独限额，避免死端点耗尽全部重试预算
+        timeout_retries = 0
 
         for attempt in range(MAX_RETRIES + 1):
+            # 空闲超时随重试次数递增：重试越多，对慢端点的静默容忍越久
+            idle_timeout = (
+                STREAM_IDLE_TIMEOUT_SECONDS
+                + attempt * STREAM_IDLE_TIMEOUT_RETRY_INCREMENT_SECONDS
+            )
             try:
-                async for event in self._stream_once(request, extra_headers=extra_headers):
+                async for event in self._stream_once(
+                    request, extra_headers=extra_headers, idle_timeout=idle_timeout,
+                ):
+                    # 文本/思考增量或工具参数期事件已流出，都视为可见输出：
+                    # 重试前必须先重置，避免旧工具预览/旧参数残留
+                    if (
+                        isinstance(event, (ApiToolCallStartedEvent, ApiToolInputDeltaEvent))
+                        or (
+                            isinstance(event, ApiTextDeltaEvent)
+                            and (event.text or event.reasoning)
+                        )
+                    ):
+                        produced_visible = True
                     yield event
                 return  # 成功
             except IllusionAgentApiError as exc:
@@ -472,6 +500,32 @@ class AnthropicApiClient:
                     )
                     media_stripped = True
                     continue
+                # 瞬态失败（超时/连接/网络）：SDK 已把底层异常翻译为统一错误，
+                # 在此按错误文本二次放行进入重试；已产出内容时先发重置事件
+                if is_timeout_failure(exc):
+                    timeout_retries += 1
+                can_retry = (
+                    is_transient_failure(exc)
+                    and attempt < MAX_RETRIES
+                    and timeout_retries <= MAX_TIMEOUT_RETRIES
+                )
+                if can_retry:
+                    delay = _get_retry_delay(attempt, exc)
+                    log.warning(
+                        "API request failed (attempt %d/%d), retrying in %.1fs: %s",
+                        attempt + 1, MAX_RETRIES + 1, delay, exc,
+                    )
+                    if produced_visible:
+                        produced_visible = False
+                        yield ApiStreamResetEvent()
+                    yield ApiRetryEvent(
+                        message=str(exc),
+                        attempt=attempt + 1,
+                        max_attempts=MAX_RETRIES + 1,
+                        delay_seconds=delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
                 raise
             except Exception as exc:
                 last_error = exc
@@ -492,19 +546,28 @@ class AnthropicApiClient:
                     media_stripped = True
                     continue
 
-                # 超过最大重试次数或不可重试
-                if attempt >= MAX_RETRIES or not _is_retryable(exc):
+                if is_timeout_failure(exc):
+                    timeout_retries += 1
+                # 超过最大重试次数、不可重试或超时重试超限：直接失败
+                if (
+                    attempt >= MAX_RETRIES
+                    or not _is_retryable(exc)
+                    or timeout_retries > MAX_TIMEOUT_RETRIES
+                ):
                     if isinstance(exc, APIError):
                         raise _translate_api_error(exc) from exc
                     raise RequestFailure(str(exc)) from exc
 
-                # 计算延迟并发送重试事件
+                # 计算延迟并发送重试事件；已产出内容时先发重置事件
                 delay = _get_retry_delay(attempt, exc)
                 status = getattr(exc, "status_code", "?")
                 log.warning(
                     "API request failed (attempt %d/%d, status=%s), retrying in %.1fs: %s",
                     attempt + 1, MAX_RETRIES + 1, status, delay, exc,
                 )
+                if produced_visible:
+                    produced_visible = False
+                    yield ApiStreamResetEvent()
                 yield ApiRetryEvent(
                     message=str(exc),
                     attempt=attempt + 1,
@@ -520,13 +583,18 @@ class AnthropicApiClient:
             raise RequestFailure(str(last_error)) from last_error
 
     async def _stream_once(
-        self, request: ApiMessageRequest, *, extra_headers: dict[str, str] | None = None
+        self,
+        request: ApiMessageRequest,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        idle_timeout: float = STREAM_IDLE_TIMEOUT_SECONDS,
     ) -> AsyncIterator[ApiStreamEvent]:
         """单次尝试流式消息
 
         Args:
             request: API 消息请求
             extra_headers: 每请求附加头（如 Copilot auto 的会话 token）
+            idle_timeout: 流式空闲超时（秒），单事件等待超过即视为连接停滞
 
         Yields:
             ApiStreamEvent: 流式事件
@@ -566,7 +634,9 @@ class AnthropicApiClient:
             async with self._client.messages.stream(
                 **params, extra_headers=extra_headers
             ) as stream:
-                async for event in stream:
+                # 空闲超时守卫：连接停滞（网关挂起等）时尽早抛出可重试超时，
+                # 而不是等 SDK 底层读超时
+                async for event in with_stream_idle_timeout(stream, idle_timeout):
                     event_type = getattr(event, "type", None)
                     # 处理工具调用开始事件：模型开始生成工具调用时立即通知
                     if event_type == "content_block_start":

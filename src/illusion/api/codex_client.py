@@ -23,6 +23,7 @@ OpenAI Codex 订阅客户端模块
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -37,6 +38,7 @@ from illusion.api.client import (
     ApiMessageRequest,
     ApiRetryEvent,
     ApiStreamEvent,
+    ApiStreamResetEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
     ApiToolInputDeltaEvent,
@@ -49,6 +51,13 @@ from illusion.api.errors import (
     RateLimitFailure,
     RequestFailure,
     is_payload_too_large,
+)
+from illusion.api.retry import (
+    MAX_RETRIES,
+    MAX_TIMEOUT_RETRIES,
+    StreamInterruptedError,
+    get_retry_delay,
+    is_timeout_failure,
 )
 from illusion.api.usage import UsageSnapshot
 from illusion.engine.messages import (
@@ -69,10 +78,6 @@ log = logging.getLogger(__name__)
 # 常量定义
 DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api"  # 默认 Codex 基础 URL
 JWT_CLAIM_PATH = "https://api.openai.com/auth"  # JWT 声明路径
-MAX_RETRIES = 3  # 最大重试次数
-BASE_DELAY_SECONDS = 1.0  # 基础延迟（秒）
-MAX_DELAY_SECONDS = 30.0  # 最大延迟（秒）
-
 
 def _extract_account_id(token: str) -> str:
     """从 JWT token 中提取 chatgpt_account_id
@@ -283,6 +288,56 @@ def _stop_reason_from_response(response: dict[str, Any], *, has_tool_calls: bool
     return None
 
 
+# 流内错误帧（response.failed / error 事件）的硬失败关键词：
+# 命中即判定为不可重试的确定性失败（上下文超限/认证/配额/无效请求/策略拦截），
+# 其余（overloaded、internal error、upstream 断开等）按瞬态流中断重试。
+# 匹配前统一小写并把下划线/连字符折叠为空格（错误码常为 snake_case）。
+CODEX_STREAM_HARD_FAILURE_TERMS = (
+    "context length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "invalid api key",
+    "incorrect api key",
+    "unauthorized",
+    "authentication",
+    "permission denied",
+    "insufficient quota",
+    "quota exceeded",
+    "billing",
+    "invalid request",
+    "content policy",
+    "content filter",
+    "moderation",
+)
+
+
+def _normalize_failure_text(text: str) -> str:
+    """归一化错误文本：小写并把下划线/连字符折叠为空格，便于关键词匹配。"""
+    return text.lower().replace("_", " ").replace("-", " ")
+
+
+def _codex_stream_failure(message: str) -> Exception:
+    """把 Codex 流内错误帧转换为对应异常类型
+
+    确定性失败（上下文超限/认证/配额/策略拦截）返回不可重试的
+    RequestFailure；其余按瞬态流中断处理（StreamInterruptedError，
+    连接类可重试异常，由上层自动重试）。message 应合并错误码与错误文本，
+    以同时匹配 snake_case 错误码与自然语言描述。
+
+    Args:
+        message: 错误帧携带的错误码/类型/消息合并文本
+
+    Returns:
+        Exception: RequestFailure 或 StreamInterruptedError
+    """
+    lowered = _normalize_failure_text(message)
+    if any(_normalize_failure_text(term) in lowered for term in CODEX_STREAM_HARD_FAILURE_TERMS):
+        return RequestFailure(message)
+    return StreamInterruptedError(f"Codex stream error (connection interrupted): {message}")
+
+
 def _format_error_message(
     status_code: int,
     payload: str,
@@ -397,18 +452,42 @@ class CodexApiClient:
             ApiStreamEvent: 流式事件
         """
         last_error: Exception | None = None
+        # 重试边界：本次尝试已产出用户可感知的内容（非空文本/思考增量）后，
+        # 重试前先发重置事件——消费方丢弃在途片段，按新请求的完整输出重放，
+        # 避免重发内容在转录中重复
+        produced_visible = False
+        # 超时类失败已等待很久，单独限额，避免死端点耗尽全部重试预算
+        timeout_retries = 0
         for attempt in range(MAX_RETRIES + 1):
             try:
                 async for event in self._stream_once(request):
+                    # 文本/思考增量或工具参数期事件已流出，都视为可见输出：
+                    # 重试前必须先重置，避免旧工具预览/旧参数残留
+                    if (
+                        isinstance(event, (ApiToolCallStartedEvent, ApiToolInputDeltaEvent))
+                        or (
+                            isinstance(event, ApiTextDeltaEvent)
+                            and (event.text or event.reasoning)
+                        )
+                    ):
+                        produced_visible = True
                     yield event
                 return
             except Exception as exc:
                 last_error = exc
-                if attempt >= MAX_RETRIES or not self._is_retryable(exc):
+                if is_timeout_failure(exc):
+                    timeout_retries += 1
+                # 超过最大重试次数、不可重试或超时重试超限：直接失败
+                if (
+                    attempt >= MAX_RETRIES
+                    or not self._is_retryable(exc)
+                    or timeout_retries > MAX_TIMEOUT_RETRIES
+                ):
                     raise self._translate_error(exc) from exc
-                delay = min(BASE_DELAY_SECONDS * (2 ** attempt), MAX_DELAY_SECONDS)
-                import asyncio
-
+                delay = get_retry_delay(attempt, exc)
+                if produced_visible:
+                    produced_visible = False
+                    yield ApiStreamResetEvent()
                 yield ApiRetryEvent(
                     message=str(exc),
                     attempt=attempt + 1,
@@ -460,6 +539,9 @@ class CodexApiClient:
         tool_calls_by_index: dict[int, tuple[str, str]] = {}
         collected_reasoning = ""
         completed_response: dict[str, Any] | None = None
+        # 终止事件追踪：流正常结束必须看到 completed/incomplete 之一；
+        # 连接中断（EOF 无终止帧）按流中断处理并交给上层自动重试
+        saw_terminal = False
 
         headers = _build_codex_headers(self._resolve_auth_token())
         try:
@@ -543,21 +625,32 @@ class CodexApiClient:
                             name = item.get("name")
                             if isinstance(call_id, str) and call_id and isinstance(name, str) and name:
                                 content.append(ToolUseBlock(id=call_id, name=name, input=parsed_arguments))
-                    elif event_type == "response.completed":
+                    elif event_type in ("response.completed", "response.incomplete"):
+                        saw_terminal = True
                         response_payload = event.get("response")
                         if isinstance(response_payload, dict):
+                            # incomplete 同样携带 usage/status，供收尾统计
                             completed_response = response_payload
+                        if event_type == "response.incomplete":
+                            details = response_payload.get("incomplete_details") if isinstance(response_payload, dict) else None
+                            reason = str(details.get("reason") or "") if isinstance(details, dict) else ""
+                            # 长度上限截断属于正常收尾；内容策略拦截等原因按硬失败上报，
+                            # 避免被静默当作长度限制持久化
+                            if reason and reason not in ("max_output_tokens", "length"):
+                                raise RequestFailure(f"Codex response terminated early: {reason}")
                     elif event_type == "response.failed":
                         response_payload = event.get("response")
                         if isinstance(response_payload, dict):
                             error = response_payload.get("error")
                             if isinstance(error, dict):
                                 message = str(error.get("message") or error.get("code") or "Codex response failed")
-                                raise RequestFailure(message)
-                        raise RequestFailure("Codex response failed")
+                                code = str(error.get("code") or error.get("type") or "")
+                                raise _codex_stream_failure(f"{code} {message}".strip())
+                        raise _codex_stream_failure("Codex response failed")
                     elif event_type == "error":
                         message = str(event.get("message") or event.get("code") or "Codex error")
-                        raise RequestFailure(message)
+                        code = str(event.get("code") or event.get("type") or "")
+                        raise _codex_stream_failure(f"{code} {message}".strip())
         except httpx.HTTPStatusError as exc:
             # 检查是否为 effort 不支持错误
             if _is_effort_unsupported_error(exc) and request.effort is not None:
@@ -566,6 +659,14 @@ class CodexApiClient:
                     f"当前模型不支持推理强度 '{request.effort.value}'，请尝试使用其他推理强度级别（如 low/medium/high）"
                 ) from exc
             raise
+
+        # 流提前结束（网络波动/上游断开/网关截断）：未到达终止事件就把已收到的
+        # 部分内容当作完整回复会静默截断输出，按流中断抛出并交由上层重试
+        if not saw_terminal:
+            raise StreamInterruptedError(
+                "Codex stream ended without a completion event "
+                "(connection interrupted or upstream error)."
+            )
 
         if current_text_parts and not any(isinstance(block, TextBlock) for block in content):
             plain_text, tagged_reasoning = split_thinking_from_text("".join(current_text_parts))
@@ -625,7 +726,10 @@ class CodexApiClient:
         if isinstance(exc, RequestFailure):
             message = str(exc).lower()
             return any(term in message for term in ["timeout", "connect", "network", "rate", "overloaded"])
-        return isinstance(exc, (httpx.TimeoutException, httpx.NetworkError))
+        return isinstance(
+            exc,
+            (httpx.TimeoutException, httpx.NetworkError, TimeoutError, ConnectionError),
+        )
 
     @staticmethod
     def _translate_error(exc: Exception) -> IllusionAgentApiError:

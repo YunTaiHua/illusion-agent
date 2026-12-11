@@ -58,6 +58,7 @@ from illusion.api.client import (
     ApiMessageRequest,
     ApiRetryEvent,
     ApiStreamEvent,
+    ApiStreamResetEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
     ApiToolInputDeltaEvent,
@@ -83,6 +84,13 @@ from illusion.api.errors import (
     RequestFailure,
     is_payload_too_large,
 )
+from illusion.api.retry import (
+    MAX_RETRIES,
+    MAX_TIMEOUT_RETRIES,
+    StreamInterruptedError,
+    get_retry_delay,
+    is_timeout_failure,
+)
 from illusion.engine.messages import (
     ContentBlock,
     ConversationMessage,
@@ -98,11 +106,8 @@ from illusion.utils.http import create_async_client
 # 模块级日志记录器
 log = logging.getLogger(__name__)
 
-# 常量定义
+# 常量定义（重试参数统一由 api/retry.py 提供）
 DEFAULT_RESPONSES_BASE_URL = "https://api.openai.com/v1"  # 默认基础 URL
-MAX_RETRIES = 3  # 最大重试次数
-BASE_DELAY_SECONDS = 1.0  # 基础延迟（秒）
-MAX_DELAY_SECONDS = 30.0  # 最大延迟（秒）
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}  # 可重试的状态码集合
 
 
@@ -369,10 +374,26 @@ class ResponsesApiClient:
         reasoning_fallback_tried = False
         # 实例级记忆：该端点曾出现回传校验 400 → 后续请求直接 store: true
         store_flag = self._prefer_store
+        # 重试边界：本次尝试已产出用户可感知的内容（非空文本/思考增量）后，
+        # 重试前先发重置事件——消费方丢弃在途片段，按新请求的完整输出重放，
+        # 避免重发内容在转录中重复
+        produced_visible = False
+        # 超时类失败已等待很久，单独限额，避免死端点耗尽全部重试预算
+        timeout_retries = 0
 
         for attempt in range(MAX_RETRIES + 1):
             try:
                 async for event in self._stream_once(request, store=store_flag):
+                    # 文本/思考增量或工具参数期事件已流出，都视为可见输出：
+                    # 重试前必须先重置，避免旧工具预览/旧参数残留
+                    if (
+                        isinstance(event, (ApiToolCallStartedEvent, ApiToolInputDeltaEvent))
+                        or (
+                            isinstance(event, ApiTextDeltaEvent)
+                            and (event.text or event.reasoning)
+                        )
+                    ):
+                        produced_visible = True
                     yield event
                 return
             except Exception as exc:
@@ -408,9 +429,19 @@ class ResponsesApiClient:
                         "降级也被拒绝。请检查端点是否完整支持 Responses API "
                         "的推理模型，或改用 openai（chat/completions）格式接入。"
                     ) from exc
-                if attempt >= MAX_RETRIES or not self._is_retryable(exc):
+                if is_timeout_failure(exc):
+                    timeout_retries += 1
+                # 超过最大重试次数、不可重试或超时重试超限：直接失败
+                if (
+                    attempt >= MAX_RETRIES
+                    or not self._is_retryable(exc)
+                    or timeout_retries > MAX_TIMEOUT_RETRIES
+                ):
                     raise self._translate_error(exc) from exc
-                delay = min(BASE_DELAY_SECONDS * (2 ** attempt), MAX_DELAY_SECONDS)
+                delay = get_retry_delay(attempt, exc)
+                if produced_visible:
+                    produced_visible = False
+                    yield ApiStreamResetEvent()
                 yield ApiRetryEvent(
                     message=str(exc),
                     attempt=attempt + 1,
@@ -597,9 +628,13 @@ class ResponsesApiClient:
             raise
 
         if completed_response is None:
-            # SSE 流中断且未收到 response.completed：视为失败交给重试机制
-            # 处理，而非以零 usage / 无终止原因静默"成功"
-            raise RequestFailure("Responses stream ended without response.completed")
+            # SSE 流中断且未收到 response.completed：按流中断抛出（连接类
+            # 可重试异常，由上层自动重试），而非以零 usage / 无终止原因
+            # 静默"成功"
+            raise StreamInterruptedError(
+                "Responses stream ended without response.completed "
+                "(connection interrupted)"
+            )
 
         if current_text_parts and not any(isinstance(block, TextBlock) for block in content):
             plain_text, tagged_reasoning = split_thinking_from_text("".join(current_text_parts))
@@ -640,7 +675,7 @@ class ResponsesApiClient:
         if isinstance(exc, RequestFailure):
             message = str(exc).lower()
             return any(term in message for term in ["timeout", "connect", "network", "rate", "overloaded"])
-        return isinstance(exc, (httpx.TimeoutException, httpx.NetworkError))
+        return isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, TimeoutError))
 
     @staticmethod
     def _translate_error(exc: Exception) -> IllusionAgentApiError:

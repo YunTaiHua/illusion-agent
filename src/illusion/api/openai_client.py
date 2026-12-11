@@ -31,13 +31,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI
 
 from illusion.api.client import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
     ApiRetryEvent,
     ApiStreamEvent,
+    ApiStreamResetEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
     ApiToolInputDeltaEvent,
@@ -60,6 +61,16 @@ from illusion.api.errors import (
     RequestFailure,
     is_payload_too_large,
 )
+from illusion.api.retry import (
+    MAX_RETRIES,
+    MAX_TIMEOUT_RETRIES,
+    STREAM_IDLE_TIMEOUT_RETRY_INCREMENT_SECONDS,
+    STREAM_IDLE_TIMEOUT_SECONDS,
+    get_retry_delay,
+    is_timeout_failure,
+    is_transient_failure,
+    with_stream_idle_timeout,
+)
 from illusion.api.usage import UsageSnapshot
 from illusion.engine.messages import (
     ContentBlock,
@@ -76,11 +87,6 @@ from illusion.engine.messages import (
 
 # 模块级日志记录器
 log = logging.getLogger(__name__)
-
-# 重试配置常量
-MAX_RETRIES = 3  # 最大重试次数
-BASE_DELAY = 1.0  # 基础延迟（秒）
-MAX_DELAY = 30.0  # 最大延迟（秒）
 
 
 def _serialize_media_for_openai(block: MediaBlock) -> dict[str, Any]:
@@ -788,12 +794,34 @@ class OpenAICompatibleClient:
 
         last_error: Exception | None = None
         media_stripped = False
+        # 重试边界：本次尝试已产出用户可感知的内容（非空文本/思考增量）后，
+        # 重试前先发重置事件——消费方丢弃在途片段，按新请求的完整输出重放，
+        # 避免重发内容在转录中重复
+        produced_visible = False
+        # 超时类失败已等待很久，单独限额，避免死端点耗尽全部重试预算
+        timeout_retries = 0
 
         for attempt in range(MAX_RETRIES + 1):
+            # 空闲超时随重试次数递增：重试越多，对慢端点的静默容忍越久
+            idle_timeout = (
+                STREAM_IDLE_TIMEOUT_SECONDS
+                + attempt * STREAM_IDLE_TIMEOUT_RETRY_INCREMENT_SECONDS
+            )
             try:
                 async for event in self._stream_once(
-                    request, extra_headers=session_headers, force_responses=force_responses
+                    request, extra_headers=session_headers, force_responses=force_responses,
+                    idle_timeout=idle_timeout,
                 ):
+                    # 文本/思考增量或工具参数期事件已流出，都视为可见输出：
+                    # 重试前必须先重置，避免旧工具预览/旧参数残留
+                    if (
+                        isinstance(event, (ApiToolCallStartedEvent, ApiToolInputDeltaEvent))
+                        or (
+                            isinstance(event, ApiTextDeltaEvent)
+                            and (event.text or event.reasoning)
+                        )
+                    ):
+                        produced_visible = True
                     yield event
                 return
             except IllusionAgentApiError as exc:
@@ -811,6 +839,33 @@ class OpenAICompatibleClient:
                         messages=_strip_media_from_messages(request.messages),
                     )
                     media_stripped = True
+                    continue
+                # 瞬态失败（超时/连接/网络）：已翻译错误按错误文本二次放行
+                # 进入重试，避免超时类错误不重试直接打断会话；已产出内容时
+                # 先发重置事件
+                if is_timeout_failure(exc):
+                    timeout_retries += 1
+                can_retry = (
+                    is_transient_failure(exc)
+                    and attempt < MAX_RETRIES
+                    and timeout_retries <= MAX_TIMEOUT_RETRIES
+                )
+                if can_retry:
+                    delay = get_retry_delay(attempt, exc)
+                    log.warning(
+                        "OpenAI API request failed (attempt %d/%d), retrying in %.1fs: %s",
+                        attempt + 1, MAX_RETRIES + 1, delay, exc,
+                    )
+                    if produced_visible:
+                        produced_visible = False
+                        yield ApiStreamResetEvent()
+                    yield ApiRetryEvent(
+                        message=str(exc),
+                        attempt=attempt + 1,
+                        max_attempts=MAX_RETRIES + 1,
+                        delay_seconds=delay,
+                    )
+                    await asyncio.sleep(delay)
                     continue
                 raise
             except Exception as exc:
@@ -876,13 +931,31 @@ class OpenAICompatibleClient:
                     media_stripped = True
                     continue
 
-                if attempt >= MAX_RETRIES or not self._is_retryable(exc):
+                if is_timeout_failure(exc):
+                    timeout_retries += 1
+                # 超过最大重试次数、不可重试或超时重试超限：直接失败
+                if (
+                    attempt >= MAX_RETRIES
+                    or not self._is_retryable(exc)
+                    or timeout_retries > MAX_TIMEOUT_RETRIES
+                ):
                     raise self._translate_error(exc) from exc
 
-                delay = min(BASE_DELAY * (2 ** attempt), MAX_DELAY)
+                # 计算延迟并发送重试事件（指数退避 + 抖动，Retry-After 优先）；
+                # 已产出内容时先发重置事件
+                delay = get_retry_delay(attempt, exc)
                 log.warning(
                     "OpenAI API request failed (attempt %d/%d), retrying in %.1fs: %s",
                     attempt + 1, MAX_RETRIES + 1, delay, exc,
+                )
+                if produced_visible:
+                    produced_visible = False
+                    yield ApiStreamResetEvent()
+                yield ApiRetryEvent(
+                    message=str(exc),
+                    attempt=attempt + 1,
+                    max_attempts=MAX_RETRIES + 1,
+                    delay_seconds=delay,
                 )
                 await asyncio.sleep(delay)
 
@@ -903,6 +976,7 @@ class OpenAICompatibleClient:
         *,
         extra_headers: dict[str, str] | None = None,
         force_responses: bool = False,
+        idle_timeout: float = STREAM_IDLE_TIMEOUT_SECONDS,
     ) -> AsyncIterator[ApiStreamEvent]:
         """单次尝试：流式 OpenAI 聊天完成
 
@@ -910,6 +984,7 @@ class OpenAICompatibleClient:
             request: API 消息请求
             extra_headers: 每请求附加头（如 Copilot auto 的会话 token）
             force_responses: 显式强制 Responses API（多协议路由分流）
+            idle_timeout: 流式空闲超时（秒），单事件等待超过即视为连接停滞
 
         Yields:
             ApiStreamEvent: 流式事件
@@ -949,7 +1024,8 @@ class OpenAICompatibleClient:
         ):
             log.info("Model %s routed to Responses API by name dispatch", request.model)
             async for event in self._stream_via_responses_api(
-                request, openai_messages, openai_tools, extra_headers=extra_headers
+                request, openai_messages, openai_tools, extra_headers=extra_headers,
+                idle_timeout=idle_timeout,
             ):
                 yield event
             return
@@ -1048,12 +1124,15 @@ class OpenAICompatibleClient:
                     request.model,
                 )
                 async for event in self._stream_via_responses_api(
-                    request, openai_messages, openai_tools, extra_headers=extra_headers
+                    request, openai_messages, openai_tools, extra_headers=extra_headers,
+                    idle_timeout=idle_timeout,
                 ):
                     yield event
                 return
             raise
-        async for chunk in stream:
+        # 空闲超时守卫：连接停滞（网关挂起等）时尽早抛出可重试超时，
+        # 而不是等 SDK 底层读超时
+        async for chunk in with_stream_idle_timeout(stream, idle_timeout):
             if not chunk.choices:
                 # 仅使用量块（某些 providers 在最后发送）
                 usage = _extract_chunk_usage(chunk)
@@ -1416,8 +1495,17 @@ class OpenAICompatibleClient:
         openai_tools: list[dict[str, Any]] | None,
         *,
         extra_headers: dict[str, str] | None = None,
+        idle_timeout: float = STREAM_IDLE_TIMEOUT_SECONDS,
     ) -> AsyncIterator[ApiStreamEvent]:
-        """通过 OpenAI Responses API 流式生成（chat/completions 不可用时的回退方案）"""
+        """通过 OpenAI Responses API 流式生成（chat/completions 不可用时的回退方案）
+
+        Args:
+            request: API 消息请求
+            openai_messages: 已转换的 OpenAI 消息列表
+            openai_tools: OpenAI 工具定义列表（可为 None）
+            extra_headers: 每请求附加头
+            idle_timeout: 流式空闲超时（秒），单事件等待超过即视为连接停滞
+        """
         from openai.types.responses import (
             ResponseCompletedEvent,
             ResponseFunctionCallArgumentsDeltaEvent,
@@ -1449,7 +1537,8 @@ class OpenAICompatibleClient:
         usage_data: dict[str, int] = {}
 
         async with self._client.responses.stream(**params, extra_headers=extra_headers) as stream:
-            async for event in stream:
+            # 空闲超时守卫：与 chat/completions 路径同一语义
+            async for event in with_stream_idle_timeout(stream, idle_timeout):
                 if isinstance(event, ResponseTextDeltaEvent):
                     collected_content += event.delta
                     yield ApiTextDeltaEvent(text=event.delta)
@@ -1546,15 +1635,18 @@ class OpenAICompatibleClient:
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:
         """检查异常是否可重试
-        
+
         Args:
             exc: 待检查的异常
-        
+
         Returns:
             bool: 是否可重试
         """
         status = getattr(exc, "status_code", None)
         if status and status in {429, 500, 502, 503}:
+            return True
+        # SDK 的连接类错误（超时/断连/DNS 失败）：继承 APIError 但无状态码
+        if isinstance(exc, (APIConnectionError, APITimeoutError)):
             return True
         return isinstance(exc, (ConnectionError, TimeoutError, OSError))
 

@@ -258,7 +258,7 @@ class TestClientAutoDispatch:
 
         captured: dict[str, Any] = {}
 
-        async def fake_stream_once(self, request, *, extra_headers=None, force_responses=False):
+        async def fake_stream_once(self, request, *, extra_headers=None, force_responses=False, **kwargs):
             captured["model"] = request.model
             captured["extra_headers"] = extra_headers
             if False:  # pragma: no cover - 空生成器
@@ -322,7 +322,7 @@ class TestClientAutoDispatch:
             called["n"] += 1
             return "unexpected", {}
 
-        async def fake_stream_once(self, request, *, extra_headers=None, force_responses=False):
+        async def fake_stream_once(self, request, *, extra_headers=None, force_responses=False, **kwargs):
             captured["model"] = request.model
             captured["extra_headers"] = extra_headers
             if False:  # pragma: no cover
@@ -532,7 +532,7 @@ class TestResponsesOnlyModelFallback:
 
         responses_calls: list[str] = []
 
-        async def fake_responses(self, request, openai_messages, openai_tools, *, extra_headers=None):
+        async def fake_responses(self, request, openai_messages, openai_tools, *, extra_headers=None, **kwargs):
             responses_calls.append(request.model)
             if False:  # pragma: no cover
                 yield None
@@ -571,7 +571,7 @@ class TestResponsesOnlyModelFallback:
 
         responses_calls: list[str] = []
 
-        async def fake_responses(self, request, openai_messages, openai_tools, *, extra_headers=None):
+        async def fake_responses(self, request, openai_messages, openai_tools, *, extra_headers=None, **kwargs):
             responses_calls.append(request.model)
             if False:  # pragma: no cover
                 yield None
@@ -609,7 +609,7 @@ class TestGptNameDispatch:
 
         responses_calls: list[str] = []
 
-        async def fake_responses(self, request, openai_messages, openai_tools, *, extra_headers=None):
+        async def fake_responses(self, request, openai_messages, openai_tools, *, extra_headers=None, **kwargs):
             responses_calls.append(request.model)
             if False:  # pragma: no cover
                 yield None
