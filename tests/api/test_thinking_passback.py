@@ -21,6 +21,7 @@ from illusion.api.client import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
     ApiToolCallStartedEvent,
+    ApiToolInputDeltaEvent,
     repair_thinking_passback,
 )
 from illusion.api.compat import (
@@ -596,11 +597,14 @@ async def test_chat_tool_start_waits_for_both_name_and_id(monkeypatch):
     request = ApiMessageRequest(model="test-model", messages=[ConversationMessage.from_user_text("read")])
     events = [event async for event in client.stream_message(request)]
 
-    *starts, complete = events
-    assert all(isinstance(e, ApiToolCallStartedEvent) for e in starts)
+    starts = [e for e in events if isinstance(e, ApiToolCallStartedEvent)]
     assert [(e.tool_name, e.tool_use_id) for e in starts] == [
         ("read_file", "Call-C"), ("read_file", "Call-A"), ("read_file", "Call-B"),
     ]
+    # 身份齐全后补发累计参数：仅带 arguments 的块产生增量
+    deltas = [e for e in events if isinstance(e, ApiToolInputDeltaEvent)]
+    assert [(e.tool_use_id, e.delta) for e in deltas] == [("Call-A", "{}")]
+    complete = events[-1]
     assert isinstance(complete, ApiMessageCompleteEvent)
     assert [call.id for call in complete.message.tool_uses] == ["Call-A", "Call-B", "Call-C"]
 
@@ -609,12 +613,12 @@ async def test_chat_tool_start_waits_for_both_name_and_id(monkeypatch):
 async def test_chat_idless_parallel_tools_keep_ids_through_results(monkeypatch, tmp_path):
     import asyncio
 
-    from illusion.tools.base import ToolRegistry, ToolResult
-    from illusion.tools.file_read_tool import FileReadTool
     from illusion.config.settings import PermissionSettings
     from illusion.engine.query import QueryContext, run_query
     from illusion.engine.stream_events import ToolExecutionCompleted, ToolExecutionStarted
     from illusion.permissions import PermissionChecker
+    from illusion.tools.base import ToolRegistry, ToolResult
+    from illusion.tools.file_read_tool import FileReadTool
 
     chunks = [
         _tool_chunk(0, name="read_file", arguments='{"file_path":"slow"}'),
