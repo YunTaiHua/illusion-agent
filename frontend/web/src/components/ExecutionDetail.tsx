@@ -220,7 +220,11 @@ function buildRoundView(round: AgentRound, live: boolean) {
   const resultText = (round.result?.output ?? '')
     .replace(/^Agent '[^\n]*\n+/, '')
     .trim();
-  const finalText = resultText || finalBlockText.trim();
+  // 运行中且存在实时助手块时只走流式展示：result 事件可能先于任务完成态
+  // 到达（后台 Agent 的完成态依赖任务列表轮询），若此时同时渲染最终回复，
+  // 会与流式正文重复出现一瞬间。末块不是助手块（停在工具调用）时不存在
+  // 流式正文，可先行展示 result，避免等待状态落定
+  const finalText = live && liveBlock ? '' : (resultText || finalBlockText.trim());
   // 最终回复的思考过程：完成后仍保留在折叠区内（与主聊天一致，展开可见）
   const finalReasoning = live ? undefined : (lastBlock?.kind === 'assistant'
     ? lastBlock.reasoning.trim() || undefined
@@ -324,6 +328,11 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(status === 'running');
+  // 程序滚动标记：自动贴底赋值 scrollTop 后派生的 scroll 事件用此忽略。
+  // 流式逐帧增高时事件与增长交错到达，陈旧的滚动事件会把跟随状态误判为
+  // 「用户脱离底部」，随后内容收缩（思考块自动折叠）触发钳制回跳——
+  // 视口在贴底与脱底之间反复横跳（自动跟随中的上下抖动来源之一）
+  const programmaticScrollRef = useRef(false);
   // 仅平滑「回到底部」动画期间忽略滚动事件（动画中段 scrollTop 介于起点
   // 与底部之间，会被误判为用户上滑）。即时自动贴底不需要抑制：它产生的
   // 滚动事件 distance≈0，本就会维持跟随；用户上滑的滚动事件则立即打断。
@@ -333,7 +342,13 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
   const scrollToBottom = (smooth: boolean) => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      return;
+    }
+    const prevTop = el.scrollTop;
+    el.scrollTop = el.scrollHeight;
+    if (el.scrollTop !== prevTop) programmaticScrollRef.current = true;
   };
   useLayoutEffect(() => {
     if (followRef.current) scrollToBottom(false);
@@ -345,20 +360,18 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     const content = contentRef.current;
     const el = scrollRef.current;
     if (!content || !el) return;
-    let raf = 0;
     const observer = new ResizeObserver(() => {
-      if (!followRef.current || raf) return;
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        if (!followRef.current) return;
-        scrollToBottom(false);
-      });
+      if (!followRef.current) return;
+      // RO 回调运行于重排后、绘制前：直接贴底，消除「先绘制旧位置、
+      // 下一帧经 rAF 再吸附」的一帧滞后——流式逐帧增高时表现为视口
+      // 上下抖动。贴底只改 scrollTop，不改变被观察元素尺寸，不会
+      // 引发观察循环。
+      scrollToBottom(false);
     });
     observer.observe(content);
     observer.observe(el);
     return () => {
       observer.disconnect();
-      if (raf) cancelAnimationFrame(raf);
     };
   }, []);
 
@@ -367,6 +380,11 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     if (!el) return;
     // 平滑滚动动画期间的事件不参与「用户脱离底部」判定
     if (performance.now() < smoothScrollUntilRef.current) return;
+    // 程序滚动（自动贴底）派生的事件不参与跟随状态判定
+    if (programmaticScrollRef.current) {
+      programmaticScrollRef.current = false;
+      return;
+    }
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     const following = distance <= 80;
     followRef.current = following;
@@ -459,6 +477,7 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
                       toolInputMap={view.inputs}
                       pendingToolCalls={view.pending}
                       finalReasoning={view.finalReasoning}
+                      terminated={!live && index === rounds.length - 1 && status === 'failed'}
                       streamingReasoning={live ? view.liveBlock?.reasoning || undefined : undefined}
                       assistantBuffer={live ? view.liveBlock?.text || undefined : undefined}
                       reasoningStreaming={live
