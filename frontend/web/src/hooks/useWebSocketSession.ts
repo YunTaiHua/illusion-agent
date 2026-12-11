@@ -65,9 +65,9 @@ import {
 
 /**
  * 助手流式回复刷新间隔（毫秒）
- * 控制助手回复文本在屏幕上的更新频率
+ * 控制助手回复文本/思考文本在屏幕上的更新频率（约 60fps）
  */
-const ASSISTANT_DELTA_FLUSH_MS = 8;
+const ASSISTANT_DELTA_FLUSH_MS = 16;
 const EMPTY_SLASH_COMMANDS: SlashCommandEntry[] = [];
 
 /**
@@ -279,6 +279,10 @@ interface SessionViewState {
   reasoningStreaming: boolean;
   /** 停止请求已发送、等待后端确认 */
   stopping: boolean;
+  /** 模型请求重试进度（web_retry_status；null 表示未在重连，思考指示器据此切换文案） */
+  retryStatus: { attempt: number; max: number } | null;
+  /** 非正常完成的轮次（用户停止/流中断/错误，绝对轮号）：过程块保持展开不自动折叠 */
+  terminatedTurns: number[];
   /** 全量轮次大纲（web_restore_completed 携带；null 表示无后端大纲，导航退化为本地轮次） */
   turnOutline: TurnOutlineEntry[] | null;
   /** 转录整体替换信号（rewind/compact，Date.now()）；ChatArea 据此强制回底部 */
@@ -293,11 +297,18 @@ interface SessionViewState {
  * 会话级流式缓冲
  *
  * assistant_delta 等流式事件按会话分桶缓冲，避免并发会话互相串扰。
+ * 正文与思考增量共用同一刷帧节奏（时间阈值 + 字符阈值），思考增量
+ * 不再逐条触发视图更新，与正文同帧到达。
  */
 interface StreamBuffer {
+  /** 待刷帧的正文增量 */
   pending: string;
+  /** 已刷入视图的正文累计值 */
   raw: string;
+  /** 已刷入视图的思考累计值 */
   reasoning: string;
+  /** 待刷帧的思考增量 */
+  reasoningPending: string;
   /** 此模型消息已封存的片段。仅用它们核对 assistant_complete 的整条快照。 */
   committed: TranscriptItem[];
   firstToolId?: string;
@@ -407,6 +418,10 @@ export interface WebSocketSessionState {
   pendingToolCalls: PendingToolCall[];
   /** reasoning 是否正在流式（大脑脉冲动画跟随） */
   reasoningStreaming: boolean;
+  /** 模型请求重试进度（null = 未在重连；思考指示器据此显示"重连中...N/M"） */
+  retryStatus: { attempt: number; max: number } | null;
+  /** 非正常完成的轮次（绝对轮号）：思考块与工具流保持展开不自动折叠 */
+  terminatedTurns: number[];
   /** 正在恢复的会话 ID（null 表示无恢复进行中，活跃视图） */
   restoringSessionId: string | null;
   /** 设置正在恢复的会话 ID */
@@ -621,6 +636,8 @@ export interface WebSocketSessionState {
   setOnRewindRestored: (fn: ((text: string, images: ImageAttachment[]) => void) | null) => void;
   /** 注册 toast 通知回调（toast 事件触发：监管判定 / 音效 / 系统级通知透传由 App 决策） */
   setOnToast: (fn: ((payload: ToastPayload) => void) | null) => void;
+  /** 注册模型请求重试耗尽回调（web_retry_failed 事件触发：失败原因常驻 toast 展示） */
+  setOnRetryFailed: (fn: ((message: string) => void) | null) => void;
 }
 
 /**
@@ -650,6 +667,8 @@ function createSessionView(id: string, cwd: string = ''): SessionViewState {
     inlineOptions: null,
     reasoningStreaming: false,
     stopping: false,
+    retryStatus: null,
+    terminatedTurns: [],
     turnOutline: null,
     firstLoadedTurn: 1,
     loadingHistory: false,
@@ -798,15 +817,18 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const [connected, setConnected] = useState(false);
   /** 遮罩层连接错误（认证失败 / 后端不可达），onopen 与探测到可达时清空 */
   const [connectionError, setConnectionError] = useState<WebConnectionError | null>(null);
-  /** 探测在途标记：onerror/onclose 双触发只探测一次 */
-  const connectionProbeRef = useRef(false);
-  const probeConnectionError = useCallback((): void => {
-    if (connectionProbeRef.current) return;
-    connectionProbeRef.current = true;
-    void probeBackendError().then((err) => {
-      connectionProbeRef.current = false;
-      setConnectionError(err);
-    });
+  /** 共享在途探测：onerror/onclose 双触发只发一次请求，结果供双方消费 */
+  const connectionProbeRef = useRef<Promise<WebConnectionError | null> | null>(null);
+  /** 探测后端可达性并写入 connectionError；返回探测结果供重连决策使用 */
+  const probeConnectionError = useCallback((): Promise<WebConnectionError | null> => {
+    let probe = connectionProbeRef.current;
+    if (!probe) {
+      probe = probeBackendError();
+      connectionProbeRef.current = probe;
+      void probe.then((err) => setConnectionError(err));
+      void probe.finally(() => { connectionProbeRef.current = null; });
+    }
+    return probe;
   }, []);
   /** 首次登录标识（后端 ready 事件携带，无 env_N 且无 working_directory 时为 true） */
   const [firstLogin, setFirstLogin] = useState(false);
@@ -846,6 +868,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const showThinkingRef = useRef(true);
   // 会话级 stop 超时定时器（sendStop 15s 兜底，line_complete 时清理）
   const stopTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  // 行任务期间是否发生过错误（error / web_retry_failed）：收尾时判定终止轮
+  const lineHadErrorRef = useRef<Record<string, boolean>>({});
   // 右栏统一刷新防抖定时器（工具链内连续变更工具只刷一次）
   const rightPanelRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 会话级恢复超时定时器（activateSession 10s 兜底，restore_completed 时清理）
@@ -879,6 +903,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const onUpdateAvailableRef = useRef<((latestVersion: string) => void) | null>(null);
   /** toast 事件回调（App 注册：监管判定 + 音效 + 系统级通知透传） */
   const onToastRef = useRef<((payload: ToastPayload) => void) | null>(null);
+  /** 模型请求重试耗尽回调（App 注册：失败原因以常驻 toast 展示） */
+  const onRetryFailedRef = useRef<((message: string) => void) | null>(null);
   const suppressCommandResultCountRef = useRef(0);
   const suppressTranscriptRef = useRef(false);
   // 乐观渲染的用户消息（按会话记录最近一次待确认文本，用于回执去重）。
@@ -891,6 +917,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const setOnRewindRestored = useCallback((fn: ((text: string, images: ImageAttachment[]) => void) | null) => { onRewindRestoredRef.current = fn; }, []);
   const setOnUpdateAvailable = useCallback((fn: ((latestVersion: string) => void) | null) => { onUpdateAvailableRef.current = fn; }, []);
   const setOnToast = useCallback((fn: ((payload: ToastPayload) => void) | null) => { onToastRef.current = fn; }, []);
+  const setOnRetryFailed = useCallback((fn: ((message: string) => void) | null) => { onRetryFailedRef.current = fn; }, []);
 
   /**
    * 同步视图状态到 state 与 ref（双写，事件处理器经 ref 读取最新值）
@@ -937,7 +964,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const getBuffer = useCallback((sid: string): StreamBuffer => {
     let buf = buffersRef.current[sid];
     if (!buf) {
-      buf = { pending: '', raw: '', reasoning: '', committed: [], timer: null };
+      buf = { pending: '', raw: '', reasoning: '', reasoningPending: '', committed: [], timer: null };
       buffersRef.current[sid] = buf;
     }
     return buf;
@@ -945,11 +972,23 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
 
   const flushAssistantDelta = useCallback((sid: string): void => {
     const buf = getBuffer(sid);
-    const pending = buf.pending;
-    if (!pending) return;
-    buf.pending = '';
-    buf.raw += pending;
-    patchView(sid, { assistantBuffer: displayAssistantText(buf.raw) });
+    if (!buf.pending && !buf.reasoningPending) return;
+    const hasText = !!buf.pending;
+    const hasReasoning = !!buf.reasoningPending;
+    if (buf.pending) {
+      buf.raw += buf.pending;
+      buf.pending = '';
+    }
+    if (buf.reasoningPending) {
+      buf.reasoning += buf.reasoningPending;
+      buf.reasoningPending = '';
+    }
+    // 正文与思考同帧刷入：一次 patchView 承载两类增量，避免思考流
+    // 逐 delta 触发整树重渲染
+    patchView(sid, {
+      ...(hasText ? { assistantBuffer: displayAssistantText(buf.raw) } : {}),
+      ...(hasReasoning ? { streamingReasoning: buf.reasoning } : {}),
+    });
   }, [getBuffer, patchView]);
 
   /** 整体替换和行结束会使该会话的定时刷新与前缀核对同时失效。 */
@@ -959,7 +998,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     delete buffersRef.current[sid];
   }, []);
 
-  /** 封存一个按到达顺序连续的片段，包括尚未到刷帧阈值的 pending。 */
+  /** 封存一个按到达顺序连续的片段，包括尚未到刷帧阈值的 pending（正文与思考）。 */
   const commitAssistant = useCallback((sid: string, complete?: BackendEvent): void => {
     const view = viewsRef.current[sid];
     if (!view) return;
@@ -970,9 +1009,10 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     const snapshot = complete?.message ?? complete?.item?.text;
     const fullText = snapshot == null ? undefined : stripToolCallLines(snapshot);
     const fullReasoning = complete?.reasoning ?? complete?.item?.reasoning;
+    const reasoningLive = buf.reasoning + buf.reasoningPending;
     const corrections = new Map<TranscriptItem, TranscriptItem>();
     let text = assistantTail(fullText, buf.committed, 'text', raw, corrections);
-    let reasoning = assistantTail(fullReasoning, buf.committed, 'reasoning', buf.reasoning, corrections);
+    let reasoning = assistantTail(fullReasoning, buf.committed, 'reasoning', reasoningLive, corrections);
     let items = view.items;
     if (corrections.size) {
       const applyCorrection = (item: TranscriptItem): TranscriptItem[] => {
@@ -989,7 +1029,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         const after = new Set(items.slice(at + 1));
         const afterTool = buf.committed.filter((i) => after.has(i));
         const beforeText = !afterTool.some((i) => i.text) && !raw ? text : '';
-        const beforeReasoning = !afterTool.some((i) => i.reasoning) && !buf.reasoning ? reasoning : '';
+        const beforeReasoning = !afterTool.some((i) => i.reasoning) && !reasoningLive ? reasoning : '';
         if (beforeText || beforeReasoning) {
           const previous = items[at - 1];
           items = items.slice();
@@ -1020,7 +1060,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       buf.committed = [];
       buf.firstToolId = undefined;
     }
-    buf.raw = buf.pending = buf.reasoning = '';
+    buf.raw = buf.pending = buf.reasoning = buf.reasoningPending = '';
     if (items !== view.items || view.assistantBuffer || view.streamingReasoning || view.reasoningStreaming) {
       patchView(sid, { items, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false });
     }
@@ -1030,14 +1070,23 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const replaceTranscript = useCallback((sid: string, items: TranscriptItem[]): void => {
     discardBuffer(sid);
     optimisticUserRef.current[sid] = null;
+    lineHadErrorRef.current[sid] = false;
     patchView(sid, {
       items, liveTurnStartIndex: null, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false,
-      pendingToolCalls: [], turnOutline: null, firstLoadedTurn: 1, loadingHistory: false,
+      pendingToolCalls: [], turnOutline: null, firstLoadedTurn: 1, loadingHistory: false, retryStatus: null,
+      terminatedTurns: [],
       transcriptReplaceTick: (viewsRef.current[sid]?.transcriptReplaceTick ?? 0) + 1,
     });
   }, [discardBuffer, patchView]);
 
-  const finishLine = useCallback((sid: string): void => {
+  /**
+   * 行任务收尾
+   *
+   * @param sid - 会话 ID
+   * @param terminated - 非正常完成（断线释放等）：与用户停止/行内错误一样
+   *   记入终止轮，过程块保持展开不自动折叠
+   */
+  const finishLine = useCallback((sid: string, terminated = false): void => {
     const view = viewsRef.current[sid]!;
     // 只有 assistant_complete 确认模型步。取消或模型错误会直接发 line_complete。
     const buf = buffersRef.current[sid];
@@ -1055,8 +1104,76 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     const stopTimer = stopTimersRef.current[sid];
     if (stopTimer != null) clearTimeout(stopTimer);
     delete stopTimersRef.current[sid];
+    // 终止轮标记（绝对轮号）：轮以 user 消息开轮（转录首项也开轮），
+    // 轮序号 = liveTurnStartIndex 之前的 user 计数（不含下标 0 的开轮项）
+    const stopped = terminated || view.stopping || lineHadErrorRef.current[sid] === true;
+    lineHadErrorRef.current[sid] = false;
+    let terminatedTurns = view.terminatedTurns;
+    if (stopped && view.liveTurnStartIndex !== null) {
+      const start = view.liveTurnStartIndex;
+      // 轮序号 = [1, start] 范围内的 user 计数（user 项在 i>0 处开新轮，
+      // 首项开轮 0；start 恰为本轮 user 时计入自身）。后台续轮无新 user，
+      // start 落在上一轮内容之后，归入最后一个 user 的轮次
+      let ordinal = 0;
+      for (let i = 1; i <= start && i < view.items.length; i++) {
+        if (view.items[i]!.role === 'user') ordinal += 1;
+      }
+      const turnNumber = (view.firstLoadedTurn ?? 1) + ordinal;
+      if (!terminatedTurns.includes(turnNumber)) {
+        terminatedTurns = [...terminatedTurns, turnNumber];
+      }
+    }
     patchView(sid, { items, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false,
-      pendingToolCalls: [], busy: false, liveTurnStartIndex: null, stopping: false });
+      pendingToolCalls: [], busy: false, liveTurnStartIndex: null, stopping: false, retryStatus: null,
+      ...(terminatedTurns !== view.terminatedTurns ? { terminatedTurns } : {}) });
+  }, [discardBuffer, patchView]);
+
+  /**
+   * 模型请求从头重试：丢弃本次尝试的在途流片段
+   *
+   * 清空流式缓冲（正文/思考/已封存片段）、移除在途工具锚与其过程侧车，
+   * 重试请求按完整输出重新展示，避免重发内容重复出现。
+   *
+   * @param sid - 会话 ID
+   */
+  const resetAssistantStream = useCallback((sid: string): void => {
+    const view = viewsRef.current[sid];
+    if (!view) return;
+    const buf = buffersRef.current[sid];
+    const committed = new Set(buf?.committed ?? []);
+    const pendingIds = new Set(view.pendingToolCalls.map((call) => call.tool_use_id));
+    let items = view.items;
+    if (committed.size || pendingIds.size) {
+      items = items.filter((item) => {
+        if (committed.has(item)) return false;
+        if (item.role === 'tool' && item.tool_use_id && pendingIds.has(item.tool_use_id)) return false;
+        return true;
+      });
+    }
+    discardBuffer(sid);
+    // 在途工具的执行过程侧车一并清空，由重试尝试重新累积
+    if (pendingIds.size) {
+      const events = { ...executionEventsRef.current };
+      let changed = false;
+      for (const toolUseId of pendingIds) {
+        const key = `${sid}|${toolUseId}`;
+        if (events[key] !== undefined) {
+          delete events[key];
+          changed = true;
+        }
+      }
+      if (changed) {
+        executionEventsRef.current = events;
+        setExecutionEvents(events);
+      }
+    }
+    patchView(sid, {
+      items,
+      assistantBuffer: '',
+      streamingReasoning: '',
+      reasoningStreaming: false,
+      pendingToolCalls: [],
+    });
   }, [discardBuffer, patchView]);
 
   /** 向指定会话追加转录项 */
@@ -1079,6 +1196,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
 
   const pushLiveUser = useCallback((sid: string, item: TranscriptItem): void => {
     const view = ensureView(sid);
+    // 新行开始：清除上一行遗留的错误标记（旁路错误不污染下一行的终止判定）
+    lineHadErrorRef.current[sid] = false;
     // 后端在 user 回执之后才推送本行的列表计数。记录当时的旧计数，
     // 后续恢复用绝对轮号匹配（cron 的可见摘要与引擎里的原始 user 文本不同）。
     const listed = sessionListRef.current.find((entry) => entry.value === sid);
@@ -1936,13 +2055,48 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     setAgentOpResult(null);
   }, []);
 
+  // === 断线自动重连 ===
+  // 异常断开后按指数退避自动重建连接（1s 起步、封顶 10s、不设上限）；
+  // 探测确认认证失败时不自动重连（重试同样失败，遮罩给出解决方式）。
+  // 首次连接成功后清零尝试计数；主动关闭（组件卸载 / shutdown 指令）
+  // 不触发重连。连接成功后后端会重推 ready + 活跃会话的
+  // web_restore_completed，视图自动重新物化，无需额外恢复请求。
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 主动关闭标记：cleanup 与 shutdown 指令置位，onclose 据此跳过重连
+  const intentionalCloseRef = useRef(false);
+  /** 重连延迟：第 1 次尝试 1s，此后指数退避，封顶 10s */
+  const scheduleReconnect = useCallback((): void => {
+    if (reconnectTimerRef.current) return;
+    const attempt = reconnectAttemptRef.current + 1;
+    reconnectAttemptRef.current = attempt;
+    const delay = Math.min(1000 * 2 ** (attempt - 1), 10000);
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      // 变更 nonce 重跑 WS effect，建立新连接
+      setReconnectNonce((n) => n + 1);
+    }, delay);
+  }, []);
+  // 组件卸载时清理待触发的重连定时器
+  useEffect(() => {
+    return () => {
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const ws = new WebSocket(url);
     wsRef.current = ws;
+    intentionalCloseRef.current = false;
 
     const releaseConnectionViews = () => {
       for (const [sid, view] of Object.entries(viewsRef.current)) {
-        if (view.busy || buffersRef.current[sid]) finishLine(sid);
+        // 断线释放属非正常完成：在途行记入终止轮，过程块保持展开
+        if (view.busy || buffersRef.current[sid]) finishLine(sid, true);
         patchView(sid, { restoring: false, materialized: false });
       }
     };
@@ -1950,6 +2104,13 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     ws.onopen = () => {
       setConnected(true);
       setConnectionError(null);
+      // 连接成功：重连尝试计数清零（下次断线从 1s 重新退避），
+      // 并取消仍在排队的重连定时器，避免已恢复后再建一条连接
+      reconnectAttemptRef.current = 0;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
     };
     ws.onclose = () => {
       setConnected(false);
@@ -1964,6 +2125,14 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       }
       setAwaitingNewSession(false);
       releaseConnectionViews();
+      // 主动关闭不重连；认证失败不自动重连（重试同样失败），
+      // 其余按指数退避调度自动重连（与遮罩探测共用同一在途请求）
+      if (intentionalCloseRef.current) return;
+      void probeConnectionError().then((err) => {
+        if (intentionalCloseRef.current) return;
+        if (err?.kind === 'auth') return;
+        scheduleReconnect();
+      });
     };
     ws.onerror = () => {
       setConnected(false);
@@ -2056,21 +2225,57 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           beginActivity();
           const buf = getBuffer(sid);
           buf.final = undefined;
+          // 流式恢复即清除重连指示（重连中→思考中/流式内容）
+          if (view.retryStatus) patchView(sid, { retryStatus: null });
           if (evt.reasoning) {
             // reasoning → text 可同项展示。若 text 后又开始 reasoning，需要先封存前项。
             if (buf.raw || buf.pending) commitAssistant(sid);
-            buf.reasoning += evt.reasoning;
-            patchView(sid, { streamingReasoning: buf.reasoning, reasoningStreaming: !evt.message });
+            buf.reasoningPending += evt.reasoning;
+            // 大脑脉冲动画状态即时切换（缓冲只延迟文本内容，不延迟动画）
+            if (!evt.message && !viewsRef.current[sid]?.reasoningStreaming) {
+              patchView(sid, { reasoningStreaming: true });
+            }
           }
           if (evt.message) {
             if (viewsRef.current[sid]?.reasoningStreaming) patchView(sid, { reasoningStreaming: false });
             buf.pending += evt.message;
-            if (buf.pending.length >= ASSISTANT_DELTA_FLUSH_CHARS) {
-              flushAssistantDelta(sid);
-            } else if (buf.timer === null) {
-              buf.timer = setTimeout(() => { buf.timer = null; flushAssistantDelta(sid); }, ASSISTANT_DELTA_FLUSH_MS);
-            }
           }
+          // 正文与思考共用同一刷帧节奏（阈值命中立即刷，否则起定时器）
+          if (buf.pending.length >= ASSISTANT_DELTA_FLUSH_CHARS
+            || buf.reasoningPending.length >= ASSISTANT_DELTA_FLUSH_CHARS) {
+            flushAssistantDelta(sid);
+          } else if (buf.timer === null && (buf.pending || buf.reasoningPending)) {
+            buf.timer = setTimeout(() => { buf.timer = null; flushAssistantDelta(sid); }, ASSISTANT_DELTA_FLUSH_MS);
+          }
+          return;
+        }
+        // 模型请求重试进度：更新指示器状态（思考中→重连中...N/M），
+        // 错误详情随 message 携带但不进转录；流式恢复时由 assistant_delta 清除
+        if (evt.type === 'web_retry_status' && evt.retry_status) {
+          // 后台续轮（无新 user 消息）没有 beginActivity 入口：重试事件
+          // 本身证明行任务在途，须进入 busy 才能显示重连指示器
+          beginActivity();
+          const attempt = Math.max(1, Number(evt.retry_status.attempt) || 1);
+          const max = Math.max(attempt, Number(evt.retry_status.max) || attempt);
+          patchView(sid, { retryStatus: { attempt, max } });
+          return;
+        }
+        // 行任务失败（普通模型错误，系统消息已另行下发）：标记终止轮
+        if (evt.type === 'web_line_failed') {
+          lineHadErrorRef.current[sid] = true;
+          if (view.retryStatus) patchView(sid, { retryStatus: null });
+          return;
+        }
+        // 模型请求从头重试：丢弃本次尝试的在途片段，按重试输出重新展示
+        if (evt.type === 'assistant_reset') {
+          resetAssistantStream(sid);
+          return;
+        }
+        // 模型请求重试耗尽：失败原因交由 App 常驻 toast 展示，不进转录
+        if (evt.type === 'web_retry_failed') {
+          lineHadErrorRef.current[sid] = true;
+          if (view.retryStatus) patchView(sid, { retryStatus: null });
+          onRetryFailedRef.current?.(evt.message ?? '');
           return;
         }
         if (evt.type === 'tool_chain_completed') {
@@ -2174,6 +2379,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           if (oldAnchor && !pending) return; // 已完成的同 ID 回执不能再次添加工具或结果
           if (name?.startsWith('browser_') && evt.type !== 'tool_input_updated') markBrowserOpActive();
           beginActivity();
+          // 工具活动开始即清除重连指示（重试恢复后模型直接调用工具的路径）
+          if (view.retryStatus) patchView(sid, { retryStatus: null });
           const toolName = name ?? oldAnchor?.tool_name ?? 'tool';
           const toolId = id || `local-tool-${genRequestId('tool')}`;
           const toolInput = input && Object.keys(input).length ? input : pending?.tool_input ?? oldAnchor?.tool_input;
@@ -2365,8 +2572,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             }
           }
           patchView(sid, {
-            items: restoredItems, liveTurnStartIndex: restoredStart, pendingToolCalls: calls,
-            ...(liveStart === null ? { assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false } : {}),
+            items: restoredItems, liveTurnStartIndex: restoredStart, pendingToolCalls: calls, retryStatus: null,
+            ...(liveStart === null ? { assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false, terminatedTurns: [] } : {}),
             busy: running ? 'line' : false,
             materialized: true,
             restoring: false,
@@ -2394,7 +2601,11 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             : undefined;
           const shouldActivate = pendingActivateRef.current === sid
             || pendingActivateRef.current === '__new__'
-            || currentView === undefined;
+            || currentView === undefined
+            // 断线重连后后端活跃会话可能变化（后端重启场景）：当前活跃视图
+            // 尚未物化且没有用户指定的待激活目标时，跟随后端恢复的会话，
+            // 避免停留在无法物化的空视图上
+            || (pendingActivateRef.current === null && !currentView?.materialized);
           if (shouldActivate) {
             pendingActivateRef.current = null;
             activeSessionIdRef.current = sid;
@@ -2454,6 +2665,14 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
 
         // 会话级错误 → 转录
         if (evt.type === 'error') {
+          // 行任务期间发生错误：收尾时按终止轮处理（过程块不自动折叠）。
+          // 仅归属本会话的错误计入——无 session_id 的全局错误会经
+          // routeSessionId 回落到活跃会话，不能误标其正常结束的轮次
+          if (evt.session_id === sid && evt.message !== 'Session is busy') {
+            lineHadErrorRef.current[sid] = true;
+          }
+          // 重试耗尽的最终失败同样结束重连指示
+          if (view.retryStatus) patchView(sid, { retryStatus: null });
           const pendingSubmit = submittedLinesRef.current[sid] ?? 0;
           const optimistic = optimisticUserRef.current[sid];
           // 提交被后端拒绝（如图片签名/大小校验失败）：回滚乐观消息与 busy，
@@ -2927,16 +3146,21 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         setStatus((s) => ({ ...s, permission_mode: evt.plan_mode }));
         return;
       }
-      if (evt.type === 'shutdown') { ws.close(); }
+      if (evt.type === 'shutdown') {
+        // 后端主动下线：不进入自动重连
+        intentionalCloseRef.current = true;
+        ws.close();
+      }
     }
 
     return () => {
       ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+      intentionalCloseRef.current = true;
       releaseConnectionViews();
       ws.close();
       wsRef.current = null;
     };
-  }, [url, routeSessionId, ensureView, patchView, getBuffer, flushAssistantDelta, discardBuffer, commitAssistant, finishLine, replaceTranscript, pushLiveUser, pushStatic, sendRaw, refreshRightPanel, syncBrowserPreviewTabs, clearBrowserStarting]);
+  }, [url, reconnectNonce, scheduleReconnect, routeSessionId, ensureView, patchView, getBuffer, flushAssistantDelta, discardBuffer, commitAssistant, finishLine, replaceTranscript, resetAssistantStream, pushLiveUser, pushStatic, sendRaw, refreshRightPanel, syncBrowserPreviewTabs, clearBrowserStarting]);
 
   // 首次登录配置保存后手动清除 firstLogin 状态（避免再次打开表单仍显示首次登录）
   const clearFirstLogin = useCallback(() => setFirstLogin(false), []);
@@ -2956,6 +3180,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       todoItems: view?.todoItems ?? [],
       pendingToolCalls: view?.pendingToolCalls ?? [],
       reasoningStreaming: view?.reasoningStreaming ?? false,
+      retryStatus: view?.retryStatus ?? null,
+      terminatedTurns: view?.terminatedTurns ?? [],
       restoringSessionId: view?.restoring ? view.id : null,
       setRestoringSessionId: (id: string | null) => {
         if (id) patchView(id, { restoring: true });
@@ -3028,7 +3254,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       // 内置浏览器（右栏浏览器区块）
       browserState, browserFrameStore, browserOpActive, browserStarting, browserPick,
       setOnSelectRequest, setOnCommandResult, setOnUpdateAvailable, setOnRewindRestored,
-      setOnToast,
+      setOnToast, setOnRetryFailed,
     };
   }, [
     status, tasks, builtinCommands, slashCommands, mcpServers, skills, plugins, rules, modelOptions,
@@ -3057,7 +3283,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     sendRequest, sendStop, clearStaticItems, optimisticSubmit,
     goalActionError, sendGoalAction, clearGoalActionError,
     setOnSelectRequest, setOnCommandResult, setOnUpdateAvailable, setOnRewindRestored,
-    setOnToast,
+    setOnToast, setOnRetryFailed,
     modelSwitching, setModelSwitching,
   ]);
 }

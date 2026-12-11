@@ -48,6 +48,7 @@ from illusion.auth.manager import AuthManager
 from illusion.coordinator.agent_definitions import get_all_agent_definitions
 from illusion.engine.messages import ImageAttachment
 from illusion.engine.stream_events import (
+    AssistantStreamReset,
     AssistantTextDelta,
     AssistantTurnComplete,
     ErrorEvent,
@@ -885,6 +886,13 @@ class WebBackendHost:
                     session.workspace_cwd or session.bundle.cwd, session_id,
                 ))
             execution_dir = session.execution_dir
+            # 模型请求从头重试：通知前端丢弃在途流片段，按重试输出重新展示
+            if isinstance(event, AssistantStreamReset):
+                await self._emit(
+                    BackendEvent(type="assistant_reset"),
+                    session_id=session_id,
+                )
+                return
             # 助手文本增量
             if isinstance(event, AssistantTextDelta):
                 reasoning = getattr(event, "reasoning", None)
@@ -1146,6 +1154,23 @@ class WebBackendHost:
                         event.message, session_id=session_id, finish=False
                     )
                     return
+                if event.retry_exhausted:
+                    # 自动重试耗尽：失败原因改发常驻 toast（前端无消失时限，
+                    # 用户手动关闭才消失），不再写入主聊天转录
+                    await self._emit(
+                        BackendEvent(
+                            type="web_retry_failed",
+                            message=event.message,
+                        ),
+                        session_id=session_id,
+                    )
+                    return
+                # 行级失败标记：前端据此把本行记为终止轮（过程块保持展开）；
+                # 正常状态消息（StatusEvent）不会下发该事件
+                await self._emit(
+                    BackendEvent(type="web_line_failed", message=event.message),
+                    session_id=session_id,
+                )
                 await self._emit(
                     BackendEvent(
                         type="transcript_item",
@@ -1159,6 +1184,20 @@ class WebBackendHost:
                 if event.bg_agent:
                     await self._emit(
                         BackendEvent(type="bg_agent_status", message=event.message),
+                        session_id=session_id,
+                    )
+                elif event.retry_attempt is not None:
+                    # 模型请求重试进度：结构化事件驱动思考指示器
+                    # （思考中→重连中...N/10），重试噪声不写进主聊天转录
+                    await self._emit(
+                        BackendEvent(
+                            type="web_retry_status",
+                            retry_status={
+                                "attempt": event.retry_attempt,
+                                "max": event.retry_max or event.retry_attempt,
+                                "message": event.message,
+                            },
+                        ),
                         session_id=session_id,
                     )
                 else:

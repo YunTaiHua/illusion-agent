@@ -38,6 +38,7 @@ from illusion.api.client import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
     ApiRetryEvent,
+    ApiStreamResetEvent,
     ApiTextDeltaEvent,
     ApiToolCallStartedEvent,
     ApiToolInputDeltaEvent,
@@ -49,6 +50,7 @@ from illusion.api.errors import (
     PayloadTooLargeFailure,
     is_payload_too_large,
 )
+from illusion.api.retry import is_transient_failure
 from illusion.api.usage import UsageSnapshot
 from illusion.config.capabilities import ModelCapabilities
 from illusion.engine.messages import (
@@ -60,6 +62,7 @@ from illusion.engine.messages import (
     _build_tool_result_content,
 )
 from illusion.engine.stream_events import (
+    AssistantStreamReset,
     AssistantTextDelta,
     AssistantTurnComplete,
     ErrorEvent,
@@ -897,13 +900,28 @@ async def run_query(
                         reasoning=event.reasoning,
                     ), None
                     continue
+                if isinstance(event, ApiStreamResetEvent):
+                    # 模型请求从头重试：作废本次尝试的参数期预览状态，
+                    # 通知前端丢弃在途流片段，按重试输出重新展示
+                    preview_inputs.clear()
+                    preview_tools.clear()
+                    visible_previews.clear()
+                    preview_emit.clear()
+                    yield AssistantStreamReset(), None
+                    continue
                 if isinstance(event, ApiRetryEvent):
-                    # 输出状态事件：重试信息
+                    # 输出状态事件：重试信息。结构化字段（retry_attempt/retry_max）
+                    # 供 web 端在思考指示器上呈现重连进度（思考中→重连中...N/10），
+                    # 重试噪声不写进主聊天转录；message 仅终端/stderr 展示。
+                    # attempt 为 1-based 重试序号，max_attempts 含首次请求，
+                    # 故重试总次数为 max_attempts - 1
                     yield StatusEvent(
                         message=(
                             f"Request failed; retrying in {event.delay_seconds:.1f}s "
-                            f"(attempt {event.attempt + 1} of {event.max_attempts}): {event.message}"
-                        )
+                            f"(retry {event.attempt} of {event.max_attempts - 1}): {event.message}"
+                        ),
+                        retry_attempt=event.attempt,
+                        retry_max=event.max_attempts - 1,
                     ), None
                     continue
                 if isinstance(event, ApiToolInputDeltaEvent):
@@ -987,11 +1005,19 @@ async def run_query(
                 context.final_messages = messages
                 return
 
-            # 检查是否为网络相关错误
+            # 检查是否为网络相关错误；瞬态失败走到这里说明自动重试已耗尽
+            # （web 端据此改发常驻 toast，不再写入主聊天转录）
+            retry_exhausted = is_transient_failure(exc)
             if "connect" in error_lower or "timeout" in error_lower or "network" in error_lower:
-                yield ErrorEvent(message=t("compact_network_error", error=error_msg)), None
+                yield ErrorEvent(
+                    message=t("compact_network_error", error=error_msg),
+                    retry_exhausted=retry_exhausted,
+                ), None
             else:
-                yield ErrorEvent(message=t("compact_api_error", error=error_msg)), None
+                yield ErrorEvent(
+                    message=t("compact_api_error", error=error_msg),
+                    retry_exhausted=retry_exhausted,
+                ), None
             context.final_messages = messages
             return
 

@@ -483,25 +483,30 @@ export default function App() {
   // rewind 回退到开头时欢迎界面重新挂载 PromptInput，用 state 持久化回退文本
   const [rewindDraft, setRewindDraft] = useState<string | null>(null);
 
-  // Toast 状态
-  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
+  // Toast 状态（persistent：常驻 toast，无自动消失时限，仅手动关闭）
+  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'info'; persistent?: boolean } | null>(null);
   const [toastExiting, setToastExiting] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastHoverRef = useRef(false);
+  // 常驻标记镜像：悬浮离开事件据此决定是否恢复自动消失（常驻永不自动消失）
+  const toastPersistentRef = useRef(false);
   const toastKeyRef = useRef(0);
 
   const closeToast = useCallback(() => {
     setToastExiting(true);
+    toastPersistentRef.current = false;
     setTimeout(() => { setToastMessage(null); setToastExiting(false); }, 200);
   }, []);
 
-  const showToast = useCallback((text: string, type: string, sound = false) => {
+  const showToast = useCallback((text: string, type: string, sound = false, persistent = false) => {
     if (sound) playToastSound(type as NotifyLevel);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastKeyRef.current += 1;
     setToastExiting(false);
-    setToastMessage({ text, type: type as 'success' | 'error' | 'info' });
+    setToastMessage({ text, type: type as 'success' | 'error' | 'info', persistent });
     toastHoverRef.current = false;
+    toastPersistentRef.current = persistent;
+    if (persistent) return;
     toastTimerRef.current = setTimeout(() => {
       if (!toastHoverRef.current) { closeToast(); }
       toastTimerRef.current = null;
@@ -515,6 +520,8 @@ export default function App() {
 
   const handleToastMouseLeave = useCallback(() => {
     toastHoverRef.current = false;
+    // 常驻 toast 无消失时限：悬浮离开不调度自动关闭
+    if (toastPersistentRef.current) return;
     toastTimerRef.current = setTimeout(() => { closeToast(); toastTimerRef.current = null; }, TOAST_DURATION);
   }, [closeToast]);
 
@@ -562,14 +569,19 @@ export default function App() {
       notifyDesktop(payload.title || 'IllusionAgent', payload.body);
       if (payload.play_sound) playToastSound(payload.level);
     });
+    // 模型请求重试耗尽：失败原因以常驻 toast 展示（无消失时限，手动关闭）
+    session.setOnRetryFailed((message) => {
+      showToast(message, 'error', false, true);
+    });
     return () => {
       session.setOnSelectRequest(null);
       session.setOnRewindRestored(null);
       session.setOnCommandResult(null);
       session.setOnUpdateAvailable(null);
       session.setOnToast(null);
+      session.setOnRetryFailed(null);
     };
-  }, [session.setOnSelectRequest, session.setOnCommandResult, session.setOnUpdateAvailable, session.setOnToast, session.setOnRewindRestored, webElementContexts.addContexts, imageAttachments.replace, pickWorkspacePath, showToast, lang]);
+  }, [session.setOnSelectRequest, session.setOnCommandResult, session.setOnUpdateAvailable, session.setOnToast, session.setOnRetryFailed, session.setOnRewindRestored, webElementContexts.addContexts, imageAttachments.replace, pickWorkspacePath, showToast, lang]);
 
   // 浏览器模式下的通知权限预申请：Chromium 拦截后台/无手势的
   // requestPermission，若等页面隐藏后透传时才申请会被静默拒绝。
@@ -1465,7 +1477,8 @@ export default function App() {
           liveTurnStartIndex={session.liveTurnStartIndex}
           streamingReasoning={session.streamingReasoning} pendingToolCalls={session.pendingToolCalls}
           reasoningStreaming={session.reasoningStreaming}
-          busy={session.busy} connected={session.connected}
+          busy={session.busy} retryStatus={session.retryStatus}
+          terminatedTurns={session.terminatedTurns} connected={session.connected}
           modal={session.modal} onPermissionResponse={handlePermissionResponse}
           onQuestionResponse={handleQuestionResponse}
           restoringSessionId={session.restoringSessionId ?? (session.awaitingNewSession ? '__pending_new__' : null)}
@@ -1852,15 +1865,18 @@ export default function App() {
               className="absolute top-3 right-7 z-10 w-6 h-6 flex items-center justify-center rounded-md text-content-disabled hover:text-content-primary glass-option-hover transition-colors cursor-pointer">
               <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M2 2l8 8M10 2l-8 8" /></svg>
             </button>
-            <div className="h-0.5 bg-black/10">
-              <div
-                key={toastKeyRef.current}
-                className={`h-full animate-progress-shrink ${
-                  toastMessage.type === 'error' ? 'bg-danger/80' : toastMessage.type === 'success' ? 'bg-success/80' : 'bg-primary/80'
-                }`}
-                style={{ animationDuration: `${TOAST_DURATION}ms` }}
-              />
-            </div>
+            {/* 常驻 toast 无时限：不渲染倒计时进度条 */}
+            {!toastMessage.persistent && (
+              <div className="h-0.5 bg-black/10">
+                <div
+                  key={toastKeyRef.current}
+                  className={`h-full animate-progress-shrink ${
+                    toastMessage.type === 'error' ? 'bg-danger/80' : toastMessage.type === 'success' ? 'bg-success/80' : 'bg-primary/80'
+                  }`}
+                  style={{ animationDuration: `${TOAST_DURATION}ms` }}
+                />
+              </div>
+            )}
           </div>
         </div>
       )}

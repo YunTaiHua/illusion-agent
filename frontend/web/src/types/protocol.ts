@@ -770,6 +770,8 @@ export interface BackendEvent {
   pick?: BrowserPickResult | { error: string };
 
   // === web_* 推送事件字段 ===
+  /** web_retry_status 载荷（attempt/max/message；模型请求重试进度） */
+  retry_status?: { attempt: number; max: number; message?: string };
   /** web_restore_started/completed 等会话级事件的归属会话 ID（可选，前端按此路由到会话视图） */
   session_id?: string;
   /** web_sessions 推送的会话列表（可选） */

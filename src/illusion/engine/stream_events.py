@@ -119,10 +119,22 @@ class ErrorEvent:
     Attributes:
         message: 错误消息
         recoverable: 是否可恢复（默认True）
+        retry_exhausted: 是否为自动重试耗尽后的模型请求失败（web 端据此
+            改发常驻 toast 而非写入转录）
     """
 
     message: str
     recoverable: bool = True
+    retry_exhausted: bool = False
+
+
+@dataclass(frozen=True)
+class AssistantStreamReset:
+    """模型请求从头重试：此前流出的增量内容作废。
+
+    消费方应清除本次模型步的在途片段（正文/思考缓冲、参数期工具预览），
+    按重试请求的完整输出重新展示，避免重发内容重复出现。
+    """
 
 
 @dataclass(frozen=True)
@@ -132,10 +144,15 @@ class StatusEvent:
     Attributes:
         message: 状态消息内容
         bg_agent: 是否为后台代理相关状态（用于前端 shimmer 区域显示）
+        retry_attempt: 模型请求重试序号（1-based；None 表示非重试状态。
+            Web 端据此在思考指示器上呈现重连进度，不把重试噪声写进转录）
+        retry_max: 模型请求最大重试次数
     """
 
     message: str
     bg_agent: bool = False
+    retry_attempt: int | None = None
+    retry_max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -200,7 +217,8 @@ class ToolChainCompleted:
 
 # 事件联合类型：所有可能的流事件类型
 StreamEvent = (
-    AssistantTextDelta
+    AssistantStreamReset
+    | AssistantTextDelta
     | AssistantTurnComplete
     | ToolExecutionStarted
     | ToolExecutionCompleted

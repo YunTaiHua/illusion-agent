@@ -384,6 +384,14 @@ class BackendEvent(BaseModel):
         "goal_action_result",
         # === Goal 轮次生命周期（web toast / terminal StatusBar，不进转录）===
         "goal_status",
+        # === 模型请求重试进度（web 思考指示器呈现，不进转录）===
+        "web_retry_status",
+        # === 模型请求重试耗尽（web 常驻 toast，手动关闭才消失）===
+        "web_retry_failed",
+        # === 行任务失败（普通模型错误，前端标记终止轮）===
+        "web_line_failed",
+        # === 模型请求从头重试（web 丢弃在途流片段）===
+        "assistant_reset",
         # === 版本更新提醒 ===
         "update_available",
         # === Toast 通知推送（web/desktop 监管外提醒，前端可透传系统级通知）===
@@ -424,6 +432,8 @@ class BackendEvent(BaseModel):
     tool_metadata: dict[str, Any] | None = None
     # 新增：进度消息
     progress_type: str | None = None
+    # 模型请求重试进度（web_retry_status：attempt/max/message）
+    retry_status: dict[str, Any] | None = None
     # assistant_complete 携带：该助手回合后是否跟随工具链（true=中间步骤，false=最终答案）
     # 前端据此在最终文本输出后立即退出 busy，无需等待 line_complete
     tool_chain_follows: bool | None = None

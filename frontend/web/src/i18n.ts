@@ -30,6 +30,7 @@ export function normalizeLanguage(raw: unknown): UiLanguage {
 
 const ZH: Record<string, string> = {
   thinking: '思考中...',
+  reconnecting_attempt: '重连中...{n}/{total}',
   tool_using: '正在使用工具...',
   error_occurred: '发生错误',
   task_stopped: '任务已停止',
@@ -746,6 +747,7 @@ const ZH: Record<string, string> = {
 
 const EN: Record<string, string> = {
   thinking: 'Thinking...',
+  reconnecting_attempt: 'Reconnecting...{n}/{total}',
   tool_using: 'Using tools...',
   error_occurred: 'An error occurred',
   task_stopped: 'Task stopped',

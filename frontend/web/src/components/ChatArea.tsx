@@ -108,6 +108,8 @@ interface LiveProcessProps {
   reasoningStreaming?: boolean;
   liveContentRef?: (node: HTMLDivElement | null) => void;
   onOpenExecution?: (toolUseId: string, title: string, toolName?: string) => void;
+  /** 模型请求重试进度（非空时思考指示器切换为重连进度文案） */
+  retryStatus?: { attempt: number; max: number } | null;
 }
 
 /** 动态工具占用调用开始时的转录位置。折叠只隐藏已完成的条目。 */
@@ -123,15 +125,18 @@ export const TaskCompleteSection = memo(function TaskCompleteSection({
   reasoningStreaming,
   liveContentRef,
   onOpenExecution,
+  terminated,
 }: LiveProcessProps & {
   streaming: boolean;
   lang: UiLanguage;
   items: TranscriptItem[];
   toolInputMap: Map<string, Record<string, unknown>>;
   finalReasoning?: string;
+  /** 本轮非正常完成（用户停止/流中断/错误）：过程块保持展开不自动折叠 */
+  terminated?: boolean;
 }) {
   const [openOverride, setOpenOverride] = useState<boolean | null>(null);
-  const open = openOverride ?? streaming;
+  const open = openOverride ?? (streaming || !!terminated);
   const [textVisible, setTextVisible] = useState(false);
   const liveReasoning = streamingReasoning?.trim() ? streamingReasoning : undefined;
   const liveText = assistantBuffer?.trim() ? assistantBuffer : undefined;
@@ -181,7 +186,7 @@ export const TaskCompleteSection = memo(function TaskCompleteSection({
           className="flex items-center gap-2 transition-colors py-1 cursor-pointer"
         >
           <span>
-            {t(lang, streaming ? "task_in_progress" : "task_complete")}
+            {t(lang, streaming ? "task_in_progress" : terminated ? "task_stopped" : "task_complete")}
           </span>
           <svg
             className={`w-4 h-4 transition-transform duration-150 ${open ? "rotate-90" : ""}`}
@@ -235,6 +240,8 @@ interface TurnViewProps extends LiveProcessProps {
   turnStreaming: boolean;
   /** 该轮正在等待模型响应（显示轮内思考指示器） */
   showThinking?: boolean;
+  /** 该轮非正常完成（用户停止/流中断/错误）：过程块保持展开不自动折叠 */
+  terminated?: boolean;
   /** 当前 UI 语言 */
   lang: UiLanguage;
   /** 工具输入映射（引用稳定） */
@@ -267,6 +274,7 @@ const TurnView = memo(function TurnView({
   busy,
   turnStreaming,
   showThinking,
+  terminated,
   lang,
   toolInputMap,
   onRewindToTurn,
@@ -274,6 +282,7 @@ const TurnView = memo(function TurnView({
   onForkTurn,
   hasTopGap,
   onOpenSessionFile,
+  retryStatus,
   ...liveProcess
 }: TurnViewProps) {
   const { userItems, thinkingItems, finalAssistant } = useMemo(
@@ -323,6 +332,7 @@ const TurnView = memo(function TurnView({
           items={thinkingItems}
           toolInputMap={toolInputMap}
           finalReasoning={finalReasoning}
+          terminated={terminated}
           {...liveProcess}
         />
       )}
@@ -339,7 +349,11 @@ const TurnView = memo(function TurnView({
           footer={turnFilesFooter}
         />
       )}
-      {showThinking && <div className="mt-4"><ThinkingIndicator lang={lang} /></div>}
+      {showThinking && (
+        <div className="mt-4">
+          <ThinkingIndicator lang={lang} retry={retryStatus ?? undefined} />
+        </div>
+      )}
       {!finalAssistant && turnFilesFooter}
     </div>
   );
@@ -365,6 +379,10 @@ interface ChatAreaProps {
   reasoningStreaming: boolean;
   /** 是否忙碌 */
   busy: boolean;
+  /** 模型请求重试进度（非空时思考指示器显示"重连中...N/M"） */
+  retryStatus?: { attempt: number; max: number } | null;
+  /** 非正常完成的轮次（绝对轮号）：思考块与工具流保持展开不自动折叠 */
+  terminatedTurns?: number[];
   /** 是否已连接 */
   connected: boolean;
   /** 模态对话框配置 */
@@ -421,6 +439,8 @@ export default function ChatArea({
   pendingToolCalls,
   reasoningStreaming,
   busy,
+  retryStatus,
+  terminatedTurns,
   connected,
   modal,
   onPermissionResponse,
@@ -528,6 +548,13 @@ export default function ChatArea({
   const lastReplyDone = staticItems[staticItems.length - 1]?.role === "assistant";
   const waitingForModel = busy && !assistantBuffer && !streamingReasoning
     && pendingToolCalls.length === 0 && !lastReplyDone;
+  // 模型请求重连中：指示器在等待与流式两种状态下都显示重连进度
+  const retryActive = busy && !!retryStatus;
+  // 非正常完成的轮次集合：过程块保持展开不自动折叠
+  const terminatedTurnSet = useMemo(
+    () => new Set(terminatedTurns ?? []),
+    [terminatedTurns],
+  );
 
   // onRegenerate / onRewindToTurn 经 ref 稳定包装：App 传入的 onRegenerate
   // 依赖 session 对象（每次 patchView 重建），直接透传会导致所有 TurnView
@@ -1155,13 +1182,15 @@ export default function ChatArea({
                     }
                     busy={busy}
                     turnStreaming={turnStreaming}
-                    showThinking={isLastTurn && waitingForModel}
+                    showThinking={isLastTurn && (waitingForModel || retryActive)}
+                    terminated={terminatedTurnSet.has(firstLoadedTurn + turnIdx)}
                     lang={lang}
                     toolInputMap={toolInputMap}
                     pendingToolCalls={turnStreaming ? pendingToolCalls : undefined}
                     assistantBuffer={turnStreaming ? assistantBuffer : undefined}
                     streamingReasoning={turnStreaming ? streamingReasoning : undefined}
                     reasoningStreaming={turnStreaming ? reasoningStreaming : undefined}
+                    retryStatus={turnStreaming ? retryStatus : undefined}
                     liveContentRef={turnStreaming ? observeLiveContent : undefined}
                     onRewindToTurn={
                       !isCommandTurn ? stableOnRewindToTurn : undefined
@@ -1174,7 +1203,9 @@ export default function ChatArea({
                   />
                 );
               })}
-              {waitingForModel && turns.length === 0 && <ThinkingIndicator lang={lang} />}
+              {(waitingForModel || retryActive) && turns.length === 0 && (
+                <ThinkingIndicator lang={lang} retry={retryActive ? (retryStatus ?? undefined) : undefined} />
+              )}
               {modal?.kind === "permission" && (
                 <PermissionCard
                   modal={modal}
@@ -1226,7 +1257,14 @@ export default function ChatArea({
   );
 }
 
-export function ThinkingIndicator({ lang }: { lang: UiLanguage }) {
+export function ThinkingIndicator({
+  lang,
+  retry,
+}: {
+  lang: UiLanguage;
+  /** 模型请求重试进度：非空时文案切换为"重连中...N/M" */
+  retry?: { attempt: number; max: number };
+}) {
   return (
     <div className="flex items-center gap-2.5 py-1">
       <span className="flex gap-1">
@@ -1244,7 +1282,11 @@ export function ThinkingIndicator({ lang }: { lang: UiLanguage }) {
         />
       </span>
       <span className="text-xs text-content-secondary animate-pulse">
-        {t(lang, "thinking")}
+        {retry
+          ? t(lang, "reconnecting_attempt")
+              .replace("{n}", String(retry.attempt))
+              .replace("{total}", String(retry.max))
+          : t(lang, "thinking")}
       </span>
     </div>
   );
