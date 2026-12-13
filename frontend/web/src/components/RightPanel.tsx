@@ -60,7 +60,7 @@ interface RightPanelProps {
   agentTasks: AgentTaskItem[];
   /** 拉取智能体与任务 */
   onRequestAgentTasks: () => void;
-  /** 查看智能体/任务摘要 */
+  /** 查看智能体/任务详情（执行详情或任务输出卡片） */
   onViewAgentTask: (id: string) => void;
   /** 终止单个后台任务（仅真实运行中任务） */
   onStopAgentTask: (id: string) => void;
@@ -709,45 +709,59 @@ function PluginRow({ plugin, lang, onToggle, onOpenFile }: {
 
 // ---- 智能体与任务行 ----
 
-/** 终态徽标保持中性底色，完成与失败用文字颜色区分。 */
-function taskStatusInfo(status: string): { label: string; cls: string } {
-  if (status === 'completed') return { label: 'done', cls: 'text-primary/80' };
-  if (status === 'failed') return { label: 'failed', cls: 'text-danger' };
-  if (status === 'interrupted') return { label: 'killed', cls: 'text-content-secondary' };
+/** 终态徽标保持中性底色，完成与失败用文字颜色区分；文案随 UI 语言本地化。 */
+function taskStatusInfo(lang: UiLanguage, status: string): { label: string; cls: string } {
+  if (status === 'completed') return { label: t(lang, 'task_status_completed'), cls: 'text-primary/80' };
+  if (status === 'failed') return { label: t(lang, 'task_status_failed'), cls: 'text-danger' };
+  if (status === 'interrupted' || status === 'killed' || status === 'cancelled') {
+    return { label: t(lang, 'task_status_killed'), cls: 'text-content-secondary' };
+  }
+  if (status === 'running') return { label: t(lang, 'task_status_running'), cls: 'text-primary/80' };
   return { label: status, cls: 'text-content-secondary' };
 }
 
 /**
  * 智能体/任务行（与会话文件行同款风格）：类型图标（agent=CPU / task=清单，
- * 主色）+ 标题 + 状态英文徽标（固定最小宽度保证各行对齐），点击查看摘要
+ * 主色）+ 标题 + 状态徽标（固定最小宽度保证各行对齐）。
+ *
+ * 点击查看摘要/输出：子智能体恒可点击（有 tool_use_id 打开执行详情，否则打开
+ * 摘要标签页）；后台 shell 任务在终态（can_stop=false，含 completed/failed/
+ * killed）可点击，运行中保留终止按钮，避免"点了没反应"与误触终止混淆。
+ *
+ * 运行中行用 aria-disabled 而非 disabled：disabled 的表单控件不显示悬浮提示
+ * （父行的 id/摘要 tooltip 会整体失效），点击由守卫拦截即可。
  */
 function AgentTaskRow({ lang, task, onView, onStop, stopping }: {
   lang: UiLanguage; task: AgentTaskItem; onView: (id: string) => void; onStop: (id: string) => void; stopping?: boolean;
 }) {
-  const status = taskStatusInfo(task.status);
-  const title = [task.id, task.execution ? t(lang, `task_execution_${task.execution}`) : '',
-    task.title !== task.id ? task.title : '', `/${task.type}`].filter(Boolean).join(' · ');
+  const status = taskStatusInfo(lang, task.status);
+  const viewable = task.type === 'agent' || !task.can_stop;
+  // 背景 shell 任务终态才提示"查看任务输出"；子智能体行沿用原有执行详情入口
+  const viewHint = task.type !== 'agent' && viewable ? t(lang, 'view_task_output') : '';
+  const title = [
+    task.id,
+    task.execution ? t(lang, `task_execution_${task.execution}`) : '',
+    task.title !== task.id ? task.title : '',
+    `/${task.type}`,
+    viewHint,
+  ].filter(Boolean).join(' · ');
 
   return (
     <div className="as-host w-[calc(100%_+_1rem)] flex items-center gap-1.5 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors glass-option-hover"
       title={`${title}${task.summary ? `\n${task.summary}` : ''}`}>
-      {task.type === 'agent' ? (
-        <button type="button" onClick={() => onView(task.id)} className="flex flex-1 min-w-0 items-center gap-1.5 py-0.5 text-left cursor-pointer">
-          <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
-          <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
-            {task.title}
-          </AutoScrollText>
-        </button>
-      ) : (
-        <div className="flex flex-1 min-w-0 items-center gap-1.5 py-0.5">
-          <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
-          <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
-            {task.title}
-          </AutoScrollText>
-        </div>
-      )}
+      <button
+        type="button"
+        onClick={() => { if (viewable) onView(task.id); }}
+        aria-disabled={!viewable}
+        className={`flex flex-1 min-w-0 items-center gap-1.5 py-0.5 text-left ${viewable ? 'cursor-pointer' : 'cursor-default'}`}
+      >
+        <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
+        <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
+          {task.title}
+        </AutoScrollText>
+      </button>
       {!task.can_stop && (
-        <span className={`shrink-0 min-w-[38px] text-center text-[10px] bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium ${status.cls}`}>
+        <span className={`shrink-0 min-w-[48px] text-center text-[10px] bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium ${status.cls}`}>
           {status.label}
         </span>
       )}

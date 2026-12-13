@@ -24,10 +24,11 @@ import { CopyButton, FilePreviewBody, splitFilePath } from './FileViewerModal';
 import { FileViewModeToggle } from './FileRichPreview';
 import {
   CloseIcon, CpuIcon, FileIcon, GlobeIcon, MinusIcon, PlusIcon, PopOutIcon,
-  TrashIcon,
+  TerminalIcon, TrashIcon,
 } from './icons';
 import ExecutionDetail from './ExecutionDetail';
-import type { BrowserState, ExecutionEvent, PreviewTab } from '../types/protocol';
+import TaskOutputView from './TaskOutputView';
+import type { BrowserState, ExecutionEvent, PreviewTab, TaskOutputPayload } from '../types/protocol';
 
 /**
  * FilePreviewPanel 组件属性接口
@@ -95,6 +96,11 @@ interface FilePreviewPanelProps {
   executionStatuses?: Record<string, string>;
   /** 轮询执行过程（跨进程后台 Agent 只能通过侧车增量刷新） */
   onRequestExecutionEvents?: (toolUseId: string) => void;
+  /** === 后台任务输出 Tab（activeTab.kind === 'task' 时使用）=== */
+  /** 任务详情（task_id → 载荷；undefined=未拉取，null=不存在/非本会话） */
+  taskOutputs?: Record<string, TaskOutputPayload | null>;
+  /** 重新拉取任务详情 */
+  onRefreshTaskOutput?: (taskId: string, title: string) => void;
 }
 
 /**
@@ -110,6 +116,7 @@ export default function FilePreviewPanel({
   browserState, browserFrameStore, browserOpActive, browserStarting, isDesktop, sendRequest, onPickResult,
   onOpenBrowser, pickMode, onTogglePickMode, onGuestTabOpened,
   executionSessionId, executionEvents, executionStatuses, onRequestExecutionEvents,
+  taskOutputs, onRefreshTaskOutput,
 }: FilePreviewPanelProps) {
   // 浏览器 Tab：主体由 BrowserPreviewBody 全权渲染（工具栏 + 画面区），
   // 文件专属头部（路径/复制/Diff 切换）不适用
@@ -119,11 +126,24 @@ export default function FilePreviewPanel({
   // 必须位于提前 return 之前（hooks 顺序稳定）
   const [richViewMode, setRichViewMode] = useState<'preview' | 'source'>('preview');
   useEffect(() => { setRichViewMode('preview'); }, [activePreview?.key]);
+  // 激活 tab 变化时滚动到可视区（横向溢出场景）。
+  // 同样必须先于提前 return：浏览器面板锁存期间（browserPaneOpen）标签页会归零，
+  // activePreview 由非空转空时 hooks 数量减少 → React #300（"Rendered fewer hooks
+  // than expected"）。此后任何新增 hook 都必须放在提前 return 之前。
+  const stripRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const strip = stripRef.current;
+    if (!strip) return;
+    strip.querySelector('[data-active-tab="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activePreview?.key, tabs.length]);
   if (!activePreview) {
     return <aside className="panel-card panel-card-right-stack preview-card flex flex-col h-full shrink-0 overflow-hidden select-none" style={{ width: `${width}px` }} />;
   }
   const isBrowserTab = activePreview.kind === 'browser';
   const isExecutionTab = activePreview.kind === 'execution';
+  const isTaskTab = activePreview.kind === 'task';
+  // 任务 ID 以标签页字段为准；缺失时从稳定键回退（键格式 task|<id>）
+  const taskTabId = isTaskTab ? (activePreview.taskId ?? activePreview.key.replace('task|', '')) : '';
   const executionKey = activePreview.toolUseId && executionSessionId
     ? `${executionSessionId}|${activePreview.toolUseId}` : '';
   const activeExecutionEvents = executionKey ? (executionEvents?.[executionKey] ?? []) : [];
@@ -141,14 +161,6 @@ export default function FilePreviewPanel({
   // 变更（或未知，宽限处理）时展示"Diff"，无变更文件不显示以免展示空的 diff
   const showToggle = !payload?.error && !payload?.binary && (isDiff || hasDiff !== false);
 
-  // 激活 tab 变化时滚动到可视区（横向溢出场景）
-  const stripRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const strip = stripRef.current;
-    if (!strip) return;
-    strip.querySelector('[data-active-tab="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activePreview.key, tabs.length]);
-
   return (
     <aside
       className="panel-card panel-card-right-stack preview-card flex flex-col h-full shrink-0 overflow-hidden select-none"
@@ -162,9 +174,10 @@ export default function FilePreviewPanel({
             const isBrowser = tab.kind === 'browser';
             const [, tabName] = splitFilePath(tab.path);
             // 浏览器标签页展示页面标题/URL（占位页无 tab 时用「浏览器」）；
+            // 任务标签页的 path 是任务标题/命令，含 / 时不能被当成路径截断
             const displayName = isBrowser
               ? (tab.browserTabId ? tab.path : t(lang, 'browser_title'))
-              : tabName;
+              : tab.kind === 'task' ? tab.path : tabName;
             return (
               <div
                 key={tab.key}
@@ -184,6 +197,8 @@ export default function FilePreviewPanel({
                   <GlobeIcon className="w-3.5 h-3.5 shrink-0 text-primary" />
                 ) : tab.kind === 'execution' ? (
                   <CpuIcon className="w-3.5 h-3.5 shrink-0 text-primary" />
+                ) : tab.kind === 'task' ? (
+                  <TerminalIcon className="w-3.5 h-3.5 shrink-0 text-primary" />
                 ) : (
                   <FileIcon className="w-3.5 h-3.5 shrink-0" color={fileIconColor(tab.path)} />
                 )}
@@ -248,8 +263,8 @@ export default function FilePreviewPanel({
       </div>
 
       {/* 头部：激活 tab 的完整路径 + 视图切换/复制/弹窗/关闭（浏览器 Tab 无文件头部，
-          由 BrowserPreviewBody 自带工具栏） */}
-      {!isBrowserTab && !isExecutionTab && (
+          由 BrowserPreviewBody 自带工具栏；任务输出 Tab 由 TaskOutputView 自带头部） */}
+      {!isBrowserTab && !isExecutionTab && !isTaskTab && (
       <div className="px-4 pt-2.5 pb-3 border-b border-border-light shrink-0">
         <div className="flex items-center gap-1.5">
           <div className="flex-1 min-w-0">
@@ -339,7 +354,21 @@ export default function FilePreviewPanel({
             />
           </div>
         )}
-        {!isBrowserTab && !isExecutionTab && (
+        {isTaskTab && (
+          <div className="absolute inset-0 overflow-hidden">
+            {/* key 绑定任务：切换任务时重置换行/复制等局部视图状态 */}
+            <TaskOutputView
+              key={activePreview.key}
+              lang={lang}
+              payload={taskTabId ? taskOutputs?.[taskTabId] : undefined}
+              loading={activePreview.loading}
+              onRefresh={taskTabId && onRefreshTaskOutput
+                ? () => onRefreshTaskOutput(taskTabId, activePreview.path)
+                : undefined}
+            />
+          </div>
+        )}
+        {!isBrowserTab && !isExecutionTab && !isTaskTab && (
           <div className="absolute inset-0 overflow-hidden select-text">
             <FilePreviewBody lang={lang} payload={payload ?? { path: activePreview.path }} loading={activePreview.loading} viewMode={richViewMode} />
           </div>

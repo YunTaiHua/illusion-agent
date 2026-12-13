@@ -396,6 +396,8 @@ export default function App() {
   const expandForBrowser = useCallback((opts?: { activateNewestBrowserTab?: boolean; tabId?: string }): void => {
     setBrowserPaneOpen(true);
     setPreviewHidden(false);
+    // 弹窗放大态下停靠列不渲染，浏览器标签页会被弹窗吞掉 → 主动退出放大
+    setPreviewPopOut(false);
     maximizePreview();
     session.openBrowserPreview(opts);
   }, [maximizePreview, session.openBrowserPreview]);
@@ -1096,6 +1098,8 @@ export default function App() {
   // 执行详情入口：稳定回调，避免聊天工具卡每次渲染都让 memo 失效
   const handleOpenExecution = useCallback((toolUseId: string, title: string, toolName?: string) => {
     setPreviewHidden(false);
+    // 合成 Tab 的 payload 恒为 null，弹窗模式看不到内容——先退出放大
+    setPreviewPopOut(false);
     session.openExecutionTab(toolUseId, title, toolName);
   }, [session.openExecutionTab]);
 
@@ -1563,12 +1567,20 @@ export default function App() {
           onRequestAgentTasks={() => session.requestAgentTasks()}
           onViewAgentTask={(id) => {
             const item = session.agentTasks.find((task) => task.id === id);
+            setPreviewHidden(false);
+            // 任务/执行详情是合成 Tab（payload 恒为 null），先退出弹窗放大
+            setPreviewPopOut(false);
             if (item?.type === 'agent' && item.tool_use_id) {
-              setPreviewHidden(false);
               session.openExecutionTab(item.tool_use_id, item.title, 'agent');
               return;
             }
-            session.viewAgentSummary(id);
+            if (item && item.type !== 'agent') {
+              // 后台 shell 任务：打开专用任务输出卡片（不复用文件预览）
+              session.openTaskOutput(item.id, item.title);
+              return;
+            }
+            // 无 tool_use_id 的历史子智能体：回退到 /agent 摘要文本
+            session.viewAgentSummary(id, t(lang, 'agent_summary'));
           }}
           onStopAgentTask={handleStopAgentTask} stoppingTaskIds={stoppingTaskIds}
           backgroundTasksFocus={backgroundTasksFocus}
@@ -1664,6 +1676,8 @@ export default function App() {
                 .map((task) => [task.tool_use_id as string, task.status]),
             )}
             onRequestExecutionEvents={session.requestExecutionEvents}
+            taskOutputs={session.taskOutputs}
+            onRefreshTaskOutput={(taskId, title) => session.openTaskOutput(taskId, title)}
             onHideColumn={() => setPreviewHidden(true)} />
         </div>
       )}

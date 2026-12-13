@@ -51,6 +51,7 @@ import type {
   SwarmNotificationSnapshot,
   SwarmTeammateSnapshot,
   TaskSnapshot,
+  TaskOutputPayload,
   TodoItemSnapshot,
   ToastPayload,
   TranscriptItem,
@@ -94,6 +95,22 @@ const SESSION_STATUS_FIELDS = [
   'context_output',
   'goal',
 ] as const;
+
+/**
+ * 去掉命令层追加的用法行（`Usage: /agent ...` / `用法：/agent ...`）
+ *
+ * `/agent <id>` 输出已标记 raw_output，新后端不再追加/本地化；此处兼容旧后端
+ * 与处理器自带 Usage 的情况。只剥末尾一条，不能复用 App.tsx 的 stripUsageHint
+ * （它在首个 Usage 行整段截断，会把任务输出里更早的 Usage 行之后全部吃掉）。
+ */
+function stripTrailingCommandUsage(text: string): string {
+  return text.replace(/\n{2,}(?:Usage|用法)\s*[:：]\s*\/agent\b[^\n]*\s*$/i, '').trimEnd();
+}
+
+/** 智能体摘要合成标签页的稳定键（身份与展示文案解耦，切换语言不产生新标签页） */
+function agentSummaryTabKey(id: string): string {
+  return `content|agent-summary|${id}`;
+}
 
 /**
  * restore_completed 的 state 载荷中属于会话的键
@@ -482,6 +499,10 @@ export interface WebSocketSessionState {
   /** 打开子智能体执行详情（命令与文件工具不走执行详情） */
   openExecutionTab: (toolUseId: string, title: string, toolName?: string) => void;
   requestExecutionEvents: (toolUseId: string) => void;
+  /** 后台任务详情（task_id → 载荷；undefined=未拉取，null=任务不存在/非本会话） */
+  taskOutputs: Record<string, TaskOutputPayload | null>;
+  /** 打开后台任务输出卡片（独立任务视图，不复用文件预览） */
+  openTaskOutput: (taskId: string, title: string) => void;
   /** 预览标签页列表（多文件同时打开；随会话隔离，切换会话/目录时清空） */
   previewTabs: PreviewTab[];
   /** 当前激活标签页键（null = 无激活 tab） */
@@ -558,8 +579,8 @@ export interface WebSocketSessionState {
   stopAgentTask: (taskId: string) => void;
   /** 读取 Markdown 内嵌媒体（相对文档目录解析） */
   readMedia: (path: string, docDir?: string) => Promise<{ mime: string; data: string } | null>;
-  /** 查看智能体/任务摘要（复用 /agent 指令，结果在预览面板展示） */
-  viewAgentSummary: (id: string) => void;
+  /** 查看智能体摘要（复用 /agent 指令，结果在预览面板展示）；label 为本地化标签文案 */
+  viewAgentSummary: (id: string, label: string) => void;
   /** 拉取会话内修改文件列表（web_request_session_files，随活跃会话） */
   requestSessionFiles: () => void;
   /** 打开会话内修改文件预览（web_read_session_file；支持工作区外/非 Git 追踪的文件） */
@@ -799,6 +820,9 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   // 预览标签页（多文件同时打开；随会话隔离，激活会话切换时统一清空）
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
   const [activePreviewKey, setActivePreviewKey] = useState<string | null>(null);
+  // 后台任务详情（task_id → 载荷；undefined=尚未拉取，null=任务不存在/非本会话）。
+  // 与文件预览载荷分离：任务卡片是独立视图，不参与文件读取/高亮链路。
+  const [taskOutputs, setTaskOutputs] = useState<Record<string, TaskOutputPayload | null>>({});
   // 最新激活键 ref：浏览器标签页对账（事件回调内）读取当前激活态
   const activePreviewKeyRef = useRef<string | null>(null);
   activePreviewKeyRef.current = activePreviewKey;
@@ -856,8 +880,10 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     previewTabsRef.current = next;
     setPreviewTabs(next);
   }, []);
-  // 待展示的智能体摘要请求（viewAgentSummary 发起的 web_query request_id → 条目 id）
-  const agentViewRef = useRef<{ requestId: string; id: string } | null>(null);
+  // 待展示的智能体摘要请求（web_query request_id → {条目 id, 标签文案}）。
+  // 用 Map 而非单槽：并发点击多个条目时先发的响应仍能路由回自己的标签页，
+  // 不会落空进通用分支（原始输出被当 toast 弹出、标签页永久 loading）。
+  const agentViewRef = useRef<Map<string, { id: string; label: string }>>(new Map());
   // 视图最新引用：事件处理器（WS 闭包）与回调中读取，避免陈旧闭包
   const viewsRef = useRef<Record<string, SessionViewState>>({});
   const activeSessionIdRef = useRef<string | null>(null);
@@ -1608,12 +1634,22 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     }
   }, [sendRequest]);
 
-  /** 关闭指定标签页（关闭激活 tab 时自动激活相邻 tab；agent 摘要在途请求一并作废） */
+  /** 关闭指定标签页（关闭激活 tab 时自动激活相邻 tab；在途摘要响应按标签页存在性丢弃） */
   const closePreviewTab = useCallback((key: string): void => {
     const tabs = previewTabsRef.current;
     const idx = tabs.findIndex((tb) => tb.key === key);
     if (idx < 0) return;
     const closing = tabs[idx]!;
+    // 任务标签页：释放缓存的任务输出（长时间会话反复打开不同任务时只增不减）
+    if (closing.kind === 'task' && closing.taskId) {
+      const taskId = closing.taskId;
+      setTaskOutputs((prev) => {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+    }
     // 浏览器标签页：同步关闭后端 tab（顶栏与后端 tab 一一对应）；
     // 登记在途关闭（状态回推前的对账不再补回该标签页）。
     // 关闭最后一个浏览器标签页 = 关闭整个浏览器——留下零 tab 的空浏览器
@@ -1630,10 +1666,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     }
     const next = tabs.filter((tb) => tb.key !== key);
     applyPreviewTabs(next);
-    if (agentViewRef.current) {
-      const agentKey = `content|${agentViewRef.current.id} · 摘要`;
-      if (agentKey === key) agentViewRef.current = null;
-    }
+    // 在途摘要请求不在此清理：响应到达时按标签页存在性判断，
+    // 已关闭的标签页静默丢弃（清理记录会让迟到的响应变成聊天 toast）
     // 关闭的是激活 tab：优先激活同位置的下一个，末尾则取前一个
     setActivePreviewKey((cur) => {
       if (cur !== key) return cur;
@@ -1654,8 +1688,19 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       }
     }
     const kept = previewTabsRef.current.filter((tb) => tb.key === key);
+    // 被移除的任务标签页释放对应输出缓存（与 closePreviewTab 同一语义）
+    const removedTaskIds = removed
+      .filter((tb) => tb.kind === 'task' && tb.taskId)
+      .map((tb) => tb.taskId as string);
+    if (removedTaskIds.length > 0) {
+      setTaskOutputs((prev) => {
+        if (!removedTaskIds.some((taskId) => taskId in prev)) return prev;
+        const next = { ...prev };
+        for (const taskId of removedTaskIds) delete next[taskId];
+        return next;
+      });
+    }
     applyPreviewTabs(kept);
-    if (!kept.some((tb) => tb.synthetic)) agentViewRef.current = null;
     setActivePreviewKey(key);
   }, [applyPreviewTabs, sendRequest]);
 
@@ -1686,7 +1731,9 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     activateNewestBrowserTabRef.current = false;
     knownBrowserTabIdsRef.current = new Set();
     applyPreviewTabs([]);
-    agentViewRef.current = null;
+    setTaskOutputs({});
+    // 迟到响应由 "agentview-" 前缀分支静默丢弃，这里可直接清空在途记录
+    agentViewRef.current.clear();
     setActivePreviewKey(null);
   }, [applyPreviewTabs, sendRequest]);
 
@@ -1722,7 +1769,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   /** 关闭全部标签页（切换会话/目录时由 App 触发，实现 tab 随会话隔离） */
   const closeFilePreview = useCallback((): void => {
     applyPreviewTabs([]);
-    agentViewRef.current = null;
+    setTaskOutputs({});
+    agentViewRef.current.clear();
     setActivePreviewKey(null);
   }, [applyPreviewTabs]);
 
@@ -1950,22 +1998,55 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     };
   }, []);
 
-  /** 查看智能体/任务摘要：复用 /agent 指令（web_query），结果路由到预览面板
-   *  （合成 tab：路径仅作标题展示，响应到达后回填载荷） */
-  const viewAgentSummary = useCallback((id: string): void => {
+  /** 查看智能体摘要：复用 /agent 指令（web_query），结果路由到预览面板
+   *  （合成 tab：路径仅作标题展示，响应到达后回填载荷）。
+   *  label 由 UI 层传入本地化文案（hook 不感知 UI 语言）。 */
+  const viewAgentSummary = useCallback((id: string, label: string): void => {
     const requestId = `agentview-${id}-${Date.now()}`;
-    const path = `${id} · 摘要`;
-    const key = `content|${path}`;
-    agentViewRef.current = { requestId, id };
+    const path = `${id} · ${label}`;
+    const key = agentSummaryTabKey(id);
+    // 兜底：每个请求正常都会收到响应并删除；仅防御断连等异常下的无界增长。
+    // 只淘汰标签页已关闭的条目——淘汰仍在展示的请求会让对应标签页永久 loading。
+    if (agentViewRef.current.size >= 32) {
+      for (const [pendingId, entry] of agentViewRef.current) {
+        if (!previewTabsRef.current.some((tb) => tb.key === agentSummaryTabKey(entry.id))) {
+          agentViewRef.current.delete(pendingId);
+          break;
+        }
+      }
+    }
+    agentViewRef.current.set(requestId, { id, label });
     const tabs = previewTabsRef.current;
     const existing = tabs.find((tb) => tb.key === key);
     if (!existing) {
       applyPreviewTabs([...tabs, { key, path, kind: 'content', payload: null, loading: true, synthetic: true }]);
     } else {
-      applyPreviewTabs(tabs.map((tb) => (tb.key === key ? { ...tb, loading: true, payload: null } : tb)));
+      applyPreviewTabs(tabs.map((tb) => (tb.key === key ? { ...tb, path, loading: true, payload: null } : tb)));
     }
     setActivePreviewKey(key);
     sendRequest({ type: 'web_query', command: 'agent', args: id, request_id: requestId });
+  }, [sendRequest, applyPreviewTabs]);
+
+  /** 打开后台任务输出卡片（kind='task'）：
+   *  独立任务视图，不复用文件预览（无路径/Diff/行号语义）。 */
+  const openTaskOutput = useCallback((taskId: string, title: string): void => {
+    const key = `task|${taskId}`;
+    const path = title || taskId;
+    const tabs = previewTabsRef.current;
+    const existing = tabs.find((tb) => tb.key === key && tb.kind === 'task');
+    if (!existing) {
+      applyPreviewTabs([...tabs, {
+        key, path, kind: 'task', payload: null, loading: true, synthetic: true, taskId,
+      }]);
+    } else {
+      applyPreviewTabs(tabs.map((tb) => (tb.key === key ? { ...tb, path, loading: true } : tb)));
+    }
+    setActivePreviewKey(key);
+    sendRequest({
+      type: 'web_task_output',
+      task_id: taskId,
+      session_id: activeSessionIdRef.current ?? undefined,
+    });
   }, [sendRequest, applyPreviewTabs]);
 
   const setInlineOptions = useCallback((payload: SelectRequestPayload | null) => {
@@ -2892,6 +2973,22 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         }
         return;
       }
+      if (evt.type === 'web_task_output') {
+        // 后台任务详情（任务卡片数据源）：按 task_id 落位并结束标签页加载态。
+        // 归属校验与任务列表一致：迟到响应不得覆盖当前会话的同名条目。
+        const taskId = evt.task_id;
+        const sid = evt.session_id;
+        if (!taskId) return;
+        if (sid && activeSessionIdRef.current && sid !== activeSessionIdRef.current) return;
+        // 标签页已关闭：丢弃迟到响应，不写入缓存（避免只增不减）
+        const key = `task|${taskId}`;
+        if (!previewTabsRef.current.some((tb) => tb.key === key)) return;
+        setTaskOutputs((prev) => ({ ...prev, [taskId]: evt.web_task_output ?? null }));
+        applyPreviewTabs(previewTabsRef.current.map(
+          (tb) => (tb.key === key ? { ...tb, loading: false } : tb),
+        ));
+        return;
+      }
       if (evt.type === 'web_task_stopped') {
         if (evt.error) onCommandResultRef.current?.(evt.error, 'error');
         requestAgentTasks();
@@ -3007,19 +3104,36 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       }
       if (evt.type === 'web_query_result') {
         const payload = evt.web_query_payload;
-        // 智能体摘要（viewAgentSummary 发起）：路由到预览面板合成 tab 展示全文
-        if (evt.web_command === 'agent' && agentViewRef.current && evt.web_request_id === agentViewRef.current.requestId) {
-          const id = agentViewRef.current.id;
-          const agentKey = `content|${id} · 摘要`;
-          agentViewRef.current = null;
-          const summaryPayload: FileContentPayload = evt.web_query_kind === 'text' && typeof payload === 'string'
-            ? { path: `${id} · 摘要`, content: payload, size: payload.length, truncated: false }
-            : { path: `${id} · 摘要`, error: '未找到该智能体或任务的摘要' };
+        // 智能体摘要（viewAgentSummary 发起）：按 request_id 路由到预览面板合成 tab。
+        // 并发点击多个条目时每个请求各自落位；标签页已关闭则静默丢弃响应
+        // （绝不能落入下面的通用分支，否则任务原文会被当命令 toast 弹出）。
+        const pending = evt.web_command === 'agent' && evt.web_request_id
+          ? agentViewRef.current.get(evt.web_request_id)
+          : undefined;
+        if (pending) {
+          if (evt.web_request_id) agentViewRef.current.delete(evt.web_request_id);
+          const agentKey = agentSummaryTabKey(pending.id);
+          const path = `${pending.id} · ${pending.label}`;
+          let summaryPayload: FileContentPayload;
+          if (evt.web_query_kind === 'text' && typeof payload === 'string' && !evt.is_error) {
+            const text = stripTrailingCommandUsage(payload);
+            summaryPayload = { path, content: text, size: text.length, truncated: false };
+          } else {
+            // 查询失败（会话未就绪等）以错误态展示，不冒充正文
+            const reason = evt.is_error && typeof payload === 'string' ? payload : 'not_found';
+            summaryPayload = { path, error: reason };
+          }
           if (previewTabsRef.current.some((tb) => tb.key === agentKey)) {
             applyPreviewTabs(previewTabsRef.current.map((tb) => (
               tb.key === agentKey ? { ...tb, payload: summaryPayload, loading: false } : tb
             )));
           }
+          return;
+        }
+        // 摘要请求已从 Map 淘汰（32 条上限/断连重连）：必须静默丢弃，
+        // 否则会落入通用分支把任务原文当命令 toast 弹出（原 bug 的极端复现路径）
+        if (evt.web_command === 'agent' && typeof evt.web_request_id === 'string'
+          && evt.web_request_id.startsWith('agentview-')) {
           return;
         }
         const owner = sid ? viewsRef.current[sid]?.busy : false;
@@ -3200,6 +3314,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       requestHistory, forkSession,
       subscribeFileMentions, requestFileMentions,
       executionEvents, openExecutionTab, requestExecutionEvents,
+      taskOutputs, openTaskOutput,
       previewTabs,
       activePreviewKey,
       activePreviewTab: previewTabs.find((tb) => tb.key === activePreviewKey) ?? null,
@@ -3264,6 +3379,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     requestHistory, forkSession,
     subscribeFileMentions, requestFileMentions,
     executionEvents, openExecutionTab, requestExecutionEvents,
+    taskOutputs, openTaskOutput,
     previewTabs, activePreviewKey,
     activatePreviewTab, closePreviewTab, closeOtherPreviewTabs, closeAllPreviewTabs, switchPreviewTabKind,
     requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
