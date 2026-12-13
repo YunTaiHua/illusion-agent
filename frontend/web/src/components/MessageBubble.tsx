@@ -134,7 +134,7 @@ function ToolCard({
     <div className="mt-1.5 ml-3.5 overflow-hidden rounded-lg border border-border-light bg-surface-card">
       <div
         className="flex items-center gap-2 px-3 py-2 min-h-[38px]"
-        title={copySummary}
+        title={capSummary(copySummary)}
       >
         <span className={`shrink-0 ${isError ? "text-danger" : "text-content-secondary"}`}>
           <ToolKindIcon name={name} />
@@ -539,6 +539,10 @@ export const ToolResultBubble = memo(function ToolResultBubble({
     name === "agent" && toolInput
       ? getAgentDisplayName(toolInput)
       : toolDisplayName(name);
+  // 行摘要用完整参数，截断由容器宽度决定（见 inlineSummary）
+  const rowSummary = toolInput && Object.keys(toolInput).length > 0
+    ? inlineSummary(name, toolInput, displayName)
+    : "";
   // 统一 diff 且无 ANSI 转义码时按行着色渲染
   const isDiff =
     !!text && !isError && !text.includes("\x1b[") && isUnifiedDiffText(text);
@@ -596,7 +600,8 @@ export const ToolResultBubble = memo(function ToolResultBubble({
   const agentText = isAgent ? text.replace(/^Agent '[^\n]*\n+/, '') : text;
   // 卡片摘要只展示位置/参数，不重复工具名，也不做灰体缩小
   const summaryText = fullInputSummary(name, toolInput, summary || displayName);
-  const summaryNode = <span className={isError ? "text-danger" : "text-content-primary"}>{summaryText}</span>;
+  // 卡片头部/悬浮提示做大段参数上限，复制仍用完整文本（copySummary）
+  const summaryNode = <span className={isError ? "text-danger" : "text-content-primary"}>{capSummary(summaryText)}</span>;
   // read 结果去掉工具自带行号，交给 CodeView 统一渲染
   const readContent = name === "read_file" || name === "read"
     ? text.split(/\r?\n/).map((line) => line.replace(/^\s*\d+\t/, "")).join("\n")
@@ -614,16 +619,21 @@ export const ToolResultBubble = memo(function ToolResultBubble({
       <button
         type="button"
         onClick={() => hasResult && setOpen(!open)}
-        title={copySummary}
-        className={`flex items-start text-base transition-colors text-left ${hasResult ? "cursor-pointer text-content-secondary hover:text-content-primary" : "text-content-secondary"}`}
+        title={capSummary(copySummary)}
+        className={`flex w-full items-start text-base transition-colors text-left ${hasResult ? "cursor-pointer text-content-secondary hover:text-content-primary" : "text-content-secondary"}`}
       >
         <span className={`inline-block w-2 h-2 rounded-full shrink-0 mt-2 ml-[3px] mr-[9px] animate-dot-settle ${isError ? "bg-danger" : "bg-primary"}`} />
-        <span className="flex-1 min-w-0 break-all">
-          <span className={isError ? "text-danger" : "text-content-primary"}>{displayName}</span>
-          {summary && (
-            <span className={`text-sm ${isError ? "text-danger" : "text-content-disabled"}`}> （{summary}）</span>
+        <span className="flex min-w-0 flex-1 items-baseline overflow-hidden">
+          <span className={`shrink-0 ${isError ? "text-danger" : "text-content-primary"}`}>{displayName}</span>
+          {rowSummary && (
+            <>
+              {/* 括号独立于截断段：省略号只作用于内容，右括号始终可见 */}
+              <span className={`shrink-0 text-sm ${isError ? "text-danger" : "text-content-disabled"}`}>（</span>
+              <span className={`min-w-0 truncate text-sm ${isError ? "text-danger" : "text-content-disabled"}`}>{rowSummary}</span>
+              <span className={`shrink-0 text-sm ${isError ? "text-danger" : "text-content-disabled"}`}>）</span>
+            </>
           )}
-          {isError && <span className="text-xs text-danger font-medium"> ERROR</span>}
+          {isError && <span className="shrink-0 text-xs text-danger font-medium ml-1">ERROR</span>}
         </span>
       </button>
       {/* 截图等媒体默认可见，不依赖展开结果卡 */}
@@ -886,9 +896,14 @@ export const PendingToolBubble = memo(function PendingToolBubble({
     : undefined;
   const outputText = filePreview?.message ?? "";
   const hasOutput = outputText.length > 0;
+  // 行摘要用完整参数，截断由容器宽度决定（见 inlineSummary）
+  const rowSummary = call.tool_input && Object.keys(call.tool_input).length > 0
+    ? inlineSummary(call.tool_name, call.tool_input, displayName)
+    : "";
   // 结果卡摘要只展示位置/参数，不重复工具名
   const summaryText = fullInputSummary(call.tool_name, call.tool_input, summary || displayName);
-  const summaryNode = <span className="text-content-primary">{summaryText}</span>;
+  // 卡片头部/悬浮提示做大段参数上限，复制仍用完整文本（copySummary）
+  const summaryNode = <span className="text-content-primary">{capSummary(summaryText)}</span>;
   const copySummary = summaryText;
 
   return (
@@ -902,18 +917,25 @@ export const PendingToolBubble = memo(function PendingToolBubble({
           }
           if (hasOutput) setOpen(!open);
         }}
-        title={copySummary}
+        title={capSummary(copySummary)}
         aria-label={displayName}
-        className={`flex items-start text-base transition-colors text-left ${
+        className={`flex w-full items-start text-base transition-colors text-left ${
           (isAgent ? agentStarted : hasOutput)
             ? "cursor-pointer text-content-secondary hover:text-content-primary"
             : "text-content-secondary"
         }`}
       >
         <span className="inline-block w-2 h-2 rounded-full bg-primary animate-pulse-scale shrink-0 mt-2 ml-[3px] mr-[9px]" />
-        <span className="flex-1 min-w-0 break-all">
-          <span className="text-content-primary">{displayName}</span>
-          {summary && <span className="text-sm text-content-disabled"> （{summary}）</span>}
+        <span className="flex min-w-0 flex-1 items-baseline overflow-hidden">
+          <span className="shrink-0 text-content-primary">{displayName}</span>
+          {rowSummary && (
+            <>
+              {/* 括号独立于截断段：省略号只作用于内容，右括号始终可见 */}
+              <span className="shrink-0 text-sm text-content-disabled">（</span>
+              <span className="min-w-0 truncate text-sm text-content-disabled">{rowSummary}</span>
+              <span className="shrink-0 text-sm text-content-disabled">）</span>
+            </>
+          )}
         </span>
       </button>
       {!isAgent && open && hasOutput && (
@@ -960,14 +982,23 @@ export const InterruptedToolBubble = memo(function InterruptedToolBubble({
     toolName === "agent" && item.tool_input
       ? getAgentDisplayName(item.tool_input)
       : toolDisplayName(toolName);
-  const summary = item.tool_input ? summarizeInput(toolName, item.tool_input) : "";
+  const rowSummary = item.tool_input && Object.keys(item.tool_input).length > 0
+    ? inlineSummary(toolName, item.tool_input, displayName)
+    : "";
   return (
-    <div data-tool-row className="py-1">
+    <div data-tool-row className="py-1" title={rowSummary || displayName}>
       <div className="flex items-start text-base text-content-secondary">
         <span className="mt-2 ml-[3px] mr-[9px] inline-block h-2 w-2 shrink-0 rounded-full bg-content-disabled" />
-        <span className="min-w-0 flex-1 break-all">
-          <span className="text-content-secondary">{displayName}</span>
-          {summary && <span className="text-sm text-content-disabled">（{summary}）</span>}
+        <span className="flex min-w-0 flex-1 items-baseline overflow-hidden">
+          <span className="shrink-0 text-content-secondary">{displayName}</span>
+          {rowSummary && (
+            <>
+              {/* 括号独立于截断段：省略号只作用于内容，右括号始终可见 */}
+              <span className="shrink-0 text-sm text-content-disabled">（</span>
+              <span className="min-w-0 truncate text-sm text-content-disabled">{rowSummary}</span>
+              <span className="shrink-0 text-sm text-content-disabled">）</span>
+            </>
+          )}
         </span>
         <span className="shrink-0 text-[10px] text-content-secondary">{t(lang, "tool_interrupted")}</span>
       </div>
@@ -995,12 +1026,14 @@ function getAgentDisplayName(toolInput?: Record<string, unknown>): string {
     .join("");
 }
 
-// ---- 摘要生成（与 terminal 端 summarizeInput 保持一致）----
+// ---- 摘要生成（行摘要按宽度省略；summarizeInput 供标题/copy 兜底）----
 
 const MAX_COMMAND_LINES = 2;
 const MAX_COMMAND_CHARS = 160;
 
-/** 结果卡摘要使用未截断的完整参数；行摘要仍使用截断版本。 */
+/**
+ * 完整参数摘要：不做字符裁剪（行摘要交给容器宽度，结果卡/复制用全文）。
+ */
 function fullInputSummary(
   toolName: string,
   toolInput?: Record<string, unknown>,
@@ -1011,16 +1044,42 @@ function fullInputSummary(
   if ((lower === "bash" || lower === "powershell") && toolInput.command) {
     return String(toolInput.command);
   }
+  // grep/search/glob 的 pattern 比可选 path 更能代表这次调用，优先展示
+  if ((lower === "grep" || lower === "search") && toolInput.pattern) {
+    return String(toolInput.pattern);
+  }
+  if (lower === "glob" && toolInput.pattern) {
+    return String(toolInput.pattern);
+  }
   if (toolInput.file_path || toolInput.path) {
     return String(toolInput.file_path ?? toolInput.path);
   }
   if (lower === "agent") {
     return String(toolInput.description || toolInput.prompt || fallback || "");
   }
-  if ((lower === "grep" || lower === "search") && toolInput.pattern) {
-    return String(toolInput.pattern);
+  if (lower === "todowrite" || lower === "todo_write") {
+    const todos = toolInput.todos;
+    if (Array.isArray(todos)) {
+      const total = todos.length;
+      const completed = todos.filter(
+        (t: { status: string }) => t.status === "completed",
+      ).length;
+      return `${completed}/${total} tasks`;
+    }
   }
-  return summarizeInput(toolName, toolInput, fallback);
+  if (lower === "ask_user_question") {
+    const questions = toolInput.questions;
+    if (Array.isArray(questions) && questions.length > 0) {
+      const q = questions[0] as Record<string, unknown>;
+      return String(q.question ?? "");
+    }
+  }
+  const entries = Object.entries(toolInput);
+  if (entries.length > 0) {
+    const first = entries[0];
+    if (first) return `${first[0]}=${String(first[1])}`;
+  }
+  return fallback ?? "";
 }
 
 function summarizeInput(
@@ -1085,6 +1144,29 @@ function summarizeInput(
     if (first) return truncateCommand(`${first[0]}=${String(first[1])}`);
   }
   return truncateCommand(fallback ?? "");
+}
+
+/** 摘要展示的安全上限（远大于任何可视宽度；复制仍保留全文） */
+const MAX_SUMMARY_CHARS = 2000;
+
+/** 截断超长摘要用于 DOM 展示/悬浮提示（复制走未截断文本） */
+function capSummary(text: string): string {
+  return text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text;
+}
+
+/**
+ * 工具行摘要：完整参数压平为单行，截断交给容器宽度（CSS ellipsis）。
+ *
+ * 行摘要不再按固定字符数裁剪——同一行在宽窗口显示更多、窄窗口更早省略，
+ * 悬浮提示仍给出完整文本。仅保留一个远大于可视宽度的安全上限。
+ */
+function inlineSummary(
+  toolName: string,
+  toolInput?: Record<string, unknown>,
+  fallback?: string,
+): string {
+  const flat = fullInputSummary(toolName, toolInput, fallback).replace(/\s+/g, " ").trim();
+  return capSummary(flat);
 }
 
 function truncateCommand(str: string): string {
