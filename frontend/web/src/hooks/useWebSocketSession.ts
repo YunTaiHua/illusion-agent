@@ -1791,8 +1791,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     sendRequest({ type: 'web_request_agent_tasks' });
   }, [sendRequest]);
 
-  // 折叠态后台任务入口需要在任务静默结束时也能清空：有运行中任务时
-  // 周期刷新，无任务时停止轮询。
+  // 运行中或等待中的任务需要周期刷新，静默结束时同步更新后台预览和数量徽标。
   const hasRunningTasks = agentTasks.some((task) => task.can_stop);
   useEffect(() => {
     if (!hasRunningTasks) return;
@@ -2834,7 +2833,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             view.inMemory = item.in_memory !== false;
             view.label = item.label ?? view.label;
             if (item.cwd) view.cwd = item.cwd;
-            // 会话级上下文/用量数据（行任务结束时随列表推送，右栏实时展示）
+            // 会话级上下文与用量随列表推送，输入框圆环和浮层共用当前会话快照
             const statusPatch: Record<string, unknown> = {};
             for (const field of SESSION_STATUS_FIELDS) {
               if (item[field] !== undefined) statusPatch[field] = item[field];

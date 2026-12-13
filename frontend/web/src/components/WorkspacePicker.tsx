@@ -167,19 +167,15 @@ export function WorkspaceMenuContent({
  * @param props - 组件属性
  * @returns 返回目录选择器的 JSX 元素
  */
-export default function WorkspacePicker({ lang, data, open, onOpenChange, labelOverride, menuPlacement, buttonClassName }: {
+export default function WorkspacePicker({ lang, data, open, onOpenChange, iconOnly }: {
   lang: UiLanguage;
   data: WorkspacePickerData;
   /** 是否展开（受控） */
   open: boolean;
   /** 展开状态变更回调 */
   onOpenChange: (open: boolean) => void;
-  /** 触发器显示文本覆盖：窄态合并浮层内显示功能名（directory）而非当前目录名 */
-  labelOverride?: string;
-  /** 面板展开方向：'panel-right' 时贴在浮层右侧、与浮层底部对齐（相对浮层定位） */
-  menuPlacement?: 'panel-right';
-  /** 触发器附加类：窄态下固定宽度、文本居中 */
-  buttonClassName?: string;
+  /** 仅显示图标（窄态工具行）：按钮收成正方形，当前目录名留在悬浮提示里 */
+  iconOnly?: boolean;
 }) {
   const { connected, activeCwd, workspaces, onPick, onAdd, onManage } = data;
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -202,30 +198,31 @@ export default function WorkspacePicker({ lang, data, open, onOpenChange, labelO
     : t(lang, "workspace_label");
 
   return (
-    <div ref={wrapRef} className={`shrink-0 ${menuPlacement ? '' : 'relative'}`}>
+    <div ref={wrapRef} className="shrink-0 relative">
       <button
         onClick={() => onOpenChange(!open)}
         disabled={!connected || !onPick}
-        title={
-          labelOverride
-            ?? (activeCwd
-              ? `${t(lang, "workspace_new_in")}\n${activeCwd}`
-              : t(lang, "workspace_select"))
-        }
-        className={`pill-badge flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-full transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed select-none ${
+        title={activeCwd
+          ? `${t(lang, "workspace_new_in")}\n${activeCwd}`
+          : t(lang, "workspace_select")}
+        className={`pill-badge flex items-center text-sm rounded-full transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed select-none ${
+          iconOnly ? "w-8 h-8 justify-center" : "gap-1.5 px-3 py-1.5"
+        } ${
           open ? "text-primary" : "text-content-secondary hover:text-content-primary"
-        } ${buttonClassName ?? ""}`}
+        }`}
         style={{ borderColor: "var(--border-medium)" }}
       >
-        {/* 窄态（功能名）下隐藏图标，保证四个控件纯文字居中且宽度一致 */}
-        {!labelOverride && <FolderClosedIcon className="w-3.5 h-3.5 shrink-0" />}
-        <span className={`truncate ${labelOverride ? "text-center" : `max-w-[110px] ${activeCwd ? "" : "text-content-disabled"}`}`}>
-          {labelOverride ?? label}
-        </span>
+        <FolderClosedIcon className="w-3.5 h-3.5 shrink-0" />
+        {/* 窄态只保留图标，目录名留在悬浮提示里 */}
+        {!iconOnly && (
+          <span className={`truncate max-w-[110px] ${activeCwd ? "" : "text-content-disabled"}`}>
+            {label}
+          </span>
+        )}
       </button>
       {open && (
         <div
-          className={`absolute bg-surface-card-alt border border-border-medium rounded-2xl z-20 p-1 max-h-[40vh] overflow-y-auto dropdown-scroll dropdown-panel ${menuPlacement === 'panel-right' ? 'left-full ml-2 bottom-0 w-[180px]' : 'left-0 bottom-full mb-1 min-w-[260px] max-w-[320px]'}`}
+          className="absolute left-0 bottom-full mb-1 min-w-[260px] max-w-[320px] bg-surface-card-alt border border-border-medium rounded-2xl z-20 p-1 max-h-[40vh] overflow-y-auto dropdown-scroll dropdown-panel"
         >
           <WorkspaceMenuContent
             lang={lang}

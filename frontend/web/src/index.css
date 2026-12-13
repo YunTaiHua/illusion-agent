@@ -421,11 +421,11 @@ pre code.hljs,
 .preview-scroll::-webkit-scrollbar-thumb:hover { background-color: var(--text-secondary, #999); background-clip: border-box; }
 .preview-scroll::-webkit-scrollbar-corner { background: var(--bg-card, transparent); }
 
-/* 主聊天区滚动条：顶部活动范围截断（132px），与右栏折叠时的顶部按钮区不重叠。
-   132 与按钮列几何绑定（3×32 + 2×8 间隙 + top-3 12 + 呼吸 8），改按钮需同步。
-   注意：::-webkit-scrollbar-track 仅 Chromium 生效（Electron/Chromium 可接受）。 */
+/* 主聊天区滚动条：顶部避让右栏折叠后的窄条按钮组。窄条最多四行
+   （预览恢复 + 展开 + 主题 + 后台运行）：4 × 32px + 3 × 4px 间距 + 8px 内边距
+   + 12px 顶距 = 160px，再留 8px 缓冲。::-webkit-scrollbar-track 仅 Chromium 生效 */
 .chat-scroll-cap::-webkit-scrollbar-track {
-  margin-top: 132px;
+  margin-top: 168px;
 }
 
 /* 纵向/横向滚动条交叉角块：默认继承页面白底，窄容器下两根滚动条同时
@@ -829,30 +829,55 @@ pre code.hljs,
   height: calc(100% - 8px);
   overflow: hidden;
 }
-/* 左栏：除顶部外留边距（左/下），右侧与聊天区紧贴 */
+/* 左栏：除顶部外留边距（左/下），右侧与聊天区紧贴。
+   外框宽度由 --sidebar-width 驱动过渡，内容宽度单独由 --sidebar-content-width 给出：
+   折叠的 300ms 内内容仍按展开宽度排版并被卡片裁剪，避免文字逐帧重排 */
 .panel-card-sidebar {
+  width: var(--sidebar-width);
   margin: 0 0 8px 8px;
+}
+.panel-card-sidebar > * {
+  width: var(--sidebar-content-width);
+}
+/* 左栏折叠：宽栏内容在卡片收窄的同时淡出。
+   减弱动效偏好下 opacity 立即落位（内容不残留），只去掉过渡时长 */
+.panel-fading {
+  opacity: 0;
+}
+/* 左栏展开：内容随卡片变宽淡入，避免挤压的首帧直接跳出（仅真实展开时挂载） */
+@media (prefers-reduced-motion: no-preference) {
+  .panel-fading {
+    transition: opacity 150ms ease;
+  }
+  .panel-expanding {
+    animation: panel-fade-in 200ms ease;
+  }
+}
+@keyframes panel-fade-in {
+  from { opacity: 0; }
 }
 /* 右栏/预览：除顶部外留边距（右侧与预览的间隔由右栏右侧 8px 承担，左侧不留） */
 .panel-card-right-stack {
   margin: 0 8px 8px 0;
 }
 
+/* 右栏折叠窄条：竖排线性图标按钮的窄卡片，高度随内容收缩，不撑满聊天区。
+   外圆角 16px 与内圆角 12px 严格同心（16 = 12 + 4px 内边距），
+   按钮间距与内边距同为 4px，四边留白一致 */
+.panel-dock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-light);
+  border-radius: 16px;
+}
+
 /* 文件预览卡：去线框，与其他卡片风格一致 */
 .panel-card.preview-card {
   border: none;
-}
-
-/* 左栏推入推出动画（内容冻结宽度淡出、列宽滑动裁剪；展开内容淡入） */
-.panel-fading > * {
-  opacity: 0;
-  transition: opacity 150ms ease;
-}
-.panel-expanding {
-  animation: panel-wide-in 200ms ease;
-}
-@keyframes panel-wide-in {
-  from { opacity: 0; }
 }
 
 /* ========== 动画 ========== */
@@ -1230,7 +1255,7 @@ pre code.hljs,
   }
 }
 
-/* 后台任务仅在父区块头部绘制一层更醒目的流动边框。 */
+/* 任务运行时，为区块头部和折叠窄条上的后台运行入口绘制流动边框。 */
 .task-section-running::after {
   content: '';
   position: absolute;

@@ -18,9 +18,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { t, type UiLanguage } from '../i18n';
 import type { WebWorkspaceItem } from '../types/protocol';
+import ThemeButton from './ThemeButton';
 import {
   ChevronDownIcon, ChevronRightIcon, DotsIcon, FolderClosedIcon, FolderOpenIcon,
-  GearIcon, NewChatIcon, PanelLeftIcon, PenIcon, SpinnerIcon, TrashIcon,
+  GearIcon, GlobeIcon, NewChatIcon, PanelLeftIcon, PenIcon, SpinnerIcon, TrashIcon,
 } from './icons';
 
 /**
@@ -99,6 +100,8 @@ interface SidebarProps {
   restoringSessionId?: string | null;
   /** 打开设置配置表单回调（点击底部 settings 齿轮图标触发） */
   onOpenSettings: () => void;
+  /** 切换界面语言（中英互切，走 web_set_setting 即时生效） */
+  onSetLanguage: (lang: 'zh-CN' | 'en-US') => void;
 }
 
 /** 目录 basename 提取（路径分隔符兼容 Windows / POSIX） */
@@ -373,8 +376,23 @@ function WorkspaceGroupSection({ group, lang, collapsedByDefault, restoringSessi
   );
 }
 
+/** 折叠态保留单列图标的宽度（含卡片边框，单位 px） */
+const COLLAPSED_SIDEBAR_WIDTH = 52;
+
+/** 宽窄两态切换的过渡时长（ms）：与卡片 width 的 CSS transition 保持一致 */
+const SIDEBAR_TRANSITION_MS = 300;
+
+/**
+ * 会话侧栏
+ *
+ * 宽栏显示按工作区分组的会话列表；窄栏仍占据独立布局列，
+ * 仅保留顶部会话操作和底部设置入口，不遮挡聊天区的轮次导航。
+ *
+ * @param props - 会话数据、展开状态与操作回调
+ * @returns 宽窄两态共用的侧栏卡片
+ */
 export default function Sidebar({
-  lang, connected, sessions, workspaces, activeWorkspaceCwd, onNewSession, onSelectSession, onListSessions, onDeleteSessions, onRenameSession, onDeleteSession, collapsed, onToggle, width = 280, restoringSessionId, onOpenSettings,
+  lang, connected, sessions, workspaces, activeWorkspaceCwd, onNewSession, onSelectSession, onListSessions, onDeleteSessions, onRenameSession, onDeleteSession, collapsed, onToggle, width = 280, restoringSessionId, onOpenSettings, onSetLanguage,
 }: SidebarProps) {
 
   // 按目录分组：分组顺序 = 注册表顺序（默认目录首位）。
@@ -405,175 +423,177 @@ export default function Sidebar({
   const activeCwd = activeWorkspaceCwd ?? workspaces.find((w) => w.is_default)?.path ?? '';
   const activeGroupName = basenameOf(activeCwd);
 
-  // 推入推出动画状态：expanded→collapsing（淡出+宽过渡）→collapsed（卸载）
-  // →expanding（淡入+宽推出）→expanded
-  const [phase, setPhase] = useState<'expanded' | 'collapsing' | 'collapsed' | 'expanding'>(
-    () => (collapsed ? 'collapsed' : 'expanded'),
+  // 内容宽度与外框宽度分开管理：折叠的 300ms 内宽栏内容仍按展开宽度排版，
+  // 由卡片裁剪并淡出（避免文字被逐帧挤成换行），收窄结束后才换成窄栏图标列。
+  // 展开方向无需延迟——外框变宽本身就是内容的揭示动画。
+  const [wideContentMounted, setWideContentMounted] = useState(!collapsed);
+  // 首屏挂载不播淡入：只有真实的「折叠 → 展开」才启用展开动画
+  const [expandAnimating, setExpandAnimating] = useState(false);
+  const prevCollapsedRef = useRef(collapsed);
+  useEffect(() => {
+    const wasCollapsed = prevCollapsedRef.current;
+    prevCollapsedRef.current = collapsed;
+    if (!collapsed) {
+      setWideContentMounted(true);
+      if (wasCollapsed) setExpandAnimating(true);
+      return;
+    }
+    // motion-safe 未生效（系统要求减少动画）时卡片立即收窄，内容无需再等过渡结束
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const timer = setTimeout(() => setWideContentMounted(false), reduced ? 0 : SIDEBAR_TRANSITION_MS);
+    return () => clearTimeout(timer);
+  }, [collapsed]);
+  const contentWide = !collapsed || wideContentMounted;
+  const panelWidth = collapsed ? COLLAPSED_SIDEBAR_WIDTH : width;
+  // 内层宽度扣除卡片左右各 1px 边框，与 border-box 下的内容区一致
+  const contentWidth = (contentWide ? width : COLLAPSED_SIDEBAR_WIDTH) - 2;
+  const toggleLabel = t(lang, collapsed ? 'expand_panel' : 'collapse_panel');
+  const iconButton = 'w-8 h-8 shrink-0 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-primary transition-colors cursor-pointer';
+  const newButton = contentWide
+    ? 'pill-badge w-full px-3 py-2.5 rounded-lg text-sm leading-4 text-content-primary transition-colors cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap'
+    : `${iconButton} hover:text-primary`;
+  const settingsButton = contentWide
+    ? 'pill-badge w-full flex items-center justify-center gap-2 text-xs text-content-secondary hover:text-content-primary rounded-lg px-2 py-2 transition-colors cursor-pointer whitespace-nowrap'
+    : `${iconButton} hover:text-primary`;
+
+  // 宽栏的删除按钮在标题右侧；窄栏移到新建下方，Tab 顺序与视觉顺序一致。
+  const deleteButton = (
+    <button
+      onClick={onDeleteSessions}
+      className={`${iconButton} hover:text-danger`}
+      title={t(lang, 'delete_session')}
+      aria-label={t(lang, 'delete_session')}
+    >
+      <TrashIcon className="w-[15px] h-[15px]" />
+    </button>
   );
 
-  useEffect(() => {
-    if (collapsed) {
-      // 折叠：内容淡出 150ms，宽过渡 300ms 后卸载
-      setPhase((p) => (p === 'expanded' ? 'collapsing' : p));
-      const t = setTimeout(() => setPhase('collapsed'), 300);
-      return () => clearTimeout(t);
-    }
-    // 展开：重挂内容淡入 200ms，宽度同步推出
-    setPhase((p) => (p === 'collapsing' || p === 'collapsed' ? 'expanding' : p));
-    const t = setTimeout(() => setPhase('expanded'), 320);
-    return () => clearTimeout(t);
-  }, [collapsed]);
-
-  // 折叠态宽度/边距归零；内容冻结展开宽度由卡片裁剪，滑动不重排
+  // 只过渡外框宽度；宽窄两态各渲染一套内容，避免折叠后仍有不可见的会话项可聚焦。
   return (
     <aside
-      className={`panel-card panel-card-sidebar flex h-full shrink-0 select-none transition-[width,margin] duration-300 ease-in-out ${phase === 'collapsing' ? 'panel-fading' : ''}`}
-      style={{ width: collapsed ? 0 : width, margin: collapsed ? 0 : undefined }}
+      className="panel-card panel-card-sidebar flex flex-col shrink-0 select-none motion-safe:transition-[width] motion-safe:duration-300 ease-in-out"
+      style={{
+        '--sidebar-width': `${panelWidth}px`,
+        '--sidebar-content-width': `${contentWidth}px`,
+      } as React.CSSProperties}
     >
-      {phase !== 'collapsed' && (
-      <div className={`h-full flex flex-col min-w-0 max-w-full ${phase === 'expanding' ? 'panel-expanding' : ''}`} style={{ width: `${width}px` }}>
-      <div className="flex items-center justify-between px-5 pt-4 pb-3">
-        <button
-          onClick={onToggle}
-          className="w-8 h-8 flex items-center justify-center rounded-lg text-content-secondary hover:text-primary transition-colors cursor-pointer"
-          title={t(lang, 'collapse_panel')}
-        >
-          <PanelLeftIcon className="w-4 h-4" />
-        </button>
-        <span className="font-body font-bold text-content-primary text-sm tracking-wider">{t(lang, 'sidebar_title')}</span>
-        <button
-          onClick={onDeleteSessions}
-          className="w-8 h-8 flex items-center justify-center rounded-lg text-content-secondary hover:text-danger transition-colors cursor-pointer"
-          title={t(lang, 'delete_session')}
-          aria-label={t(lang, 'delete_session')}
-        >
-          <TrashIcon className="w-[15px] h-[15px]" />
-        </button>
-      </div>
-      <div className="px-4 py-3">
-        <button
-          onClick={() => onNewSession()}
-          disabled={!connected}
-          title={activeCwd ? `${t(lang, 'new_session')} · ${activeGroupName}` : t(lang, 'new_session')}
-          className="pill-badge w-full px-3 py-2.5 rounded-lg text-sm leading-4 text-content-primary transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 text-center"
-          style={{ borderColor: 'var(--border-medium)' }}
-        >
-          <NewChatIcon className="w-4 h-4 shrink-0" />
-          {t(lang, 'new_session')}
-        </button>
-      </div>
-      <div className="flex-1 overflow-y-auto scrollbar-hidden px-3">
-        <div className="py-2 text-[11px] text-content-disabled font-semibold px-1 uppercase tracking-widest">
-          {t(lang, 'resume_session')}
-        </div>
-        {groups.some((g) => g.sessions.length > 0) ? (
-          <div className="space-y-1">
-            {groups.filter((g) => g.sessions.length > 0).map((g) => (
-              <WorkspaceGroupSection
-                key={g.cwd || '__unknown'}
-                group={g}
-                lang={lang}
-                collapsedByDefault={g.cwd !== activeCwd}
-                restoringSessionId={restoringSessionId}
-                onSelectSession={onSelectSession}
-                onNewSession={onNewSession}
-                onRenameSession={onRenameSession}
-                onDeleteSession={onDeleteSession}
-              />
-            ))}
+      {contentWide ? (
+        /* 宽栏：标题行（收起 + 标题 + 删除）、新建会话、会话列表、底部设置 */
+        <div className={`h-full flex flex-col min-h-0 ${collapsed ? 'panel-fading' : expandAnimating ? 'panel-expanding' : ''}`}>
+          <div className="flex items-center justify-between shrink-0 px-5 pt-4 pb-3">
+            <button
+              onClick={onToggle}
+              className={`${iconButton} hover:text-primary`}
+              title={toggleLabel}
+              aria-label={toggleLabel}
+              aria-expanded={!collapsed}
+            >
+              <PanelLeftIcon className="w-4 h-4" />
+            </button>
+            <span className="font-body font-bold text-content-primary text-sm tracking-wider">{t(lang, 'sidebar_title')}</span>
+            {deleteButton}
           </div>
-        ) : (
-          <button
-            onClick={onListSessions}
-            disabled={!connected}
-            className="w-full text-left px-3 py-2 rounded-lg text-sm text-content-disabled glass-option-hover hover:text-content-secondary transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            {t(lang, 'load_more')}
-          </button>
-        )}
-      </div>
-      {/* 底部设置区 */}
-      <div className="px-4 py-3">
-        <button
-          onClick={onOpenSettings}
-          title={t(lang, 'sidebarSettingsTooltip')}
-          className="pill-badge w-full flex items-center justify-center gap-2 text-xs text-content-secondary hover:text-content-primary rounded-lg px-2 py-2 transition-colors cursor-pointer"
-          style={{ borderColor: 'var(--border-medium)' }}
-        >
-          <GearIcon className="w-3.5 h-3.5" />
-          <span className="text-[11px] font-medium">{t(lang, 'settings')}</span>
-        </button>
-      </div>
-      </div>
+          <div className="px-4 py-3">
+            <button
+              onClick={() => onNewSession()}
+              disabled={!connected}
+              title={activeCwd ? `${t(lang, 'new_session')} · ${activeGroupName}` : t(lang, 'new_session')}
+              aria-label={t(lang, 'new_session')}
+              className={`${newButton} disabled:opacity-40 disabled:cursor-not-allowed`}
+              style={{ borderColor: 'var(--border-medium)' }}
+            >
+              <NewChatIcon className="w-4 h-4 shrink-0" />
+              {t(lang, 'new_session')}
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto scrollbar-hidden px-3 animate-fade">
+            <div className="py-2 text-[11px] text-content-disabled font-semibold px-1 uppercase tracking-widest">
+              {t(lang, 'resume_session')}
+            </div>
+            {groups.some((g) => g.sessions.length > 0) ? (
+              <div className="space-y-1">
+                {groups.filter((g) => g.sessions.length > 0).map((g) => (
+                  <WorkspaceGroupSection
+                    key={g.cwd || '__unknown'}
+                    group={g}
+                    lang={lang}
+                    collapsedByDefault={g.cwd !== activeCwd}
+                    restoringSessionId={restoringSessionId}
+                    onSelectSession={onSelectSession}
+                    onNewSession={onNewSession}
+                    onRenameSession={onRenameSession}
+                    onDeleteSession={onDeleteSession}
+                  />
+                ))}
+              </div>
+            ) : (
+              <button
+                onClick={onListSessions}
+                disabled={!connected}
+                className="w-full text-left px-3 py-2 rounded-lg text-sm text-content-disabled glass-option-hover hover:text-content-secondary transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {t(lang, 'load_more')}
+              </button>
+            )}
+          </div>
+          <div className="mt-auto shrink-0 px-4 py-3">
+            <button
+              onClick={onOpenSettings}
+              title={t(lang, 'sidebarSettingsTooltip')}
+              className={settingsButton}
+              style={{ borderColor: 'var(--border-medium)' }}
+            >
+              <GearIcon className="w-3.5 h-3.5" />
+              <span className="text-[11px] font-medium">{t(lang, 'settings')}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        /* 窄栏：展开 / 新建 / 删除 / 主题 / 语言居中排在顶部，设置靠自动上边距贴底 */
+        <div className="h-full flex flex-col items-center">
+          <div className="flex flex-col items-center gap-2 shrink-0 pt-4 pb-2">
+            <button
+              onClick={onToggle}
+              className={`${iconButton} hover:text-primary`}
+              title={toggleLabel}
+              aria-label={toggleLabel}
+              aria-expanded={false}
+            >
+              <PanelLeftIcon className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => onNewSession()}
+              disabled={!connected}
+              title={activeCwd ? `${t(lang, 'new_session')} · ${activeGroupName}` : t(lang, 'new_session')}
+              aria-label={t(lang, 'new_session')}
+              className={`${newButton} disabled:opacity-40 disabled:cursor-not-allowed`}
+            >
+              <NewChatIcon className="w-4 h-4 shrink-0" />
+            </button>
+            {deleteButton}
+            <ThemeButton lang={lang} variant="icon" />
+            {/* 语言切换：在中文与英文之间互切，标题附带即将切换到的语言 */}
+            <button
+              onClick={() => onSetLanguage(lang === 'zh-CN' ? 'en-US' : 'zh-CN')}
+              title={`${t(lang, 'switch_language')} · ${lang === 'zh-CN' ? 'English' : '中文'}`}
+              aria-label={`${t(lang, 'switch_language')} · ${lang === 'zh-CN' ? 'English' : '中文'}`}
+              className={settingsButton}
+            >
+              <GlobeIcon className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="mt-auto shrink-0 flex flex-col items-center gap-2 py-3">
+            <button
+              onClick={onOpenSettings}
+              title={t(lang, 'sidebarSettingsTooltip')}
+              aria-label={t(lang, 'sidebarSettingsTooltip')}
+              className={settingsButton}
+            >
+              <GearIcon className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       )}
     </aside>
-  );
-}
-
-/**
- * 顶部左侧控制按钮组（Sidebar 折叠态的承载，与右栏按钮组风格一致）
- *
- * 折叠时侧栏整体隐藏，由本组件在聊天区顶部左侧浮出纵向按钮组：
- * - 展开按钮：点击展开侧栏
- * - 新建会话 / 删除会话快捷键
- * - 设置入口
- *
- * @param props.lang - 当前 UI 语言
- * @param props.connected - 是否已连接（新建按钮据此禁用）
- * @param props.onExpand - 展开侧栏回调
- * @param props.onNewSession - 新建会话回调
- * @param props.onDeleteSessions - 删除会话回调
- * @param props.onOpenSettings - 打开设置回调
- */
-export function SidebarControls({
-  lang, connected, onExpand, onNewSession, onDeleteSessions, onOpenSettings,
-}: {
-  lang: UiLanguage;
-  connected: boolean;
-  onExpand: () => void;
-  onNewSession: () => void;
-  onDeleteSessions: () => void;
-  onOpenSettings: () => void;
-}) {
-  return (
-    <div className="absolute left-[16px] top-3 z-20 flex flex-col items-center gap-2 select-none">
-      {/* 展开侧栏 */}
-      <button
-        onClick={onExpand}
-        title={t(lang, 'expand_panel')}
-        aria-label={t(lang, 'expand_panel')}
-        className="w-8 h-8 flex items-center justify-center rounded-full bg-surface-card-alt border border-border-light text-content-secondary glass-option-hover hover:text-primary transition-colors cursor-pointer"
-      >
-        <PanelLeftIcon className="w-[15px] h-[15px]" />
-      </button>
-      {/* 新建会话 */}
-      <button
-        onClick={onNewSession}
-        disabled={!connected}
-        title={t(lang, 'new_session')}
-        aria-label={t(lang, 'new_session')}
-        className="w-8 h-8 flex items-center justify-center rounded-full bg-surface-card-alt border border-border-light text-content-secondary glass-option-hover hover:text-primary transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-      >
-        <NewChatIcon className="w-[15px] h-[15px]" />
-      </button>
-      {/* 删除会话 */}
-      <button
-        onClick={onDeleteSessions}
-        title={t(lang, 'delete_session')}
-        aria-label={t(lang, 'delete_session')}
-        className="w-8 h-8 flex items-center justify-center rounded-full bg-surface-card-alt border border-border-light text-danger glass-option-hover transition-colors cursor-pointer"
-      >
-        <TrashIcon className="w-[15px] h-[15px]" />
-      </button>
-      {/* 设置 */}
-      <button
-        onClick={onOpenSettings}
-        title={t(lang, 'sidebarSettingsTooltip')}
-        aria-label={t(lang, 'sidebarSettingsTooltip')}
-        className="w-8 h-8 flex items-center justify-center rounded-full bg-surface-card-alt border border-border-light text-content-secondary glass-option-hover hover:text-primary transition-colors cursor-pointer"
-      >
-        <GearIcon className="w-[15px] h-[15px]" />
-      </button>
-    </div>
   );
 }

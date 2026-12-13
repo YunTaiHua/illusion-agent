@@ -980,7 +980,7 @@ export interface WebSessionItem {
   in_memory?: boolean;
   /** 会话实时上下文占用 tokens（可选） */
   context_tokens?: number;
-  /** 累积输入 tokens（可选，右栏用量展示） */
+  /** 累积输入 tokens（可选，输入框用量浮层展示） */
   input_tokens?: number;
   /** 累积输出 tokens（可选） */
   output_tokens?: number;

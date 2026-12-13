@@ -8,7 +8,7 @@
  *   自行读取，会话内容由引擎在提交边界以只读快照注入）
  * - 内联选项选择
  * - 快捷键支持（Enter 发送、Ctrl+Enter 换行、Esc 关闭）
- * - 忙碌状态下的停止按钮
+ * - 发送/停止按钮旁的上下文圆环与用量浮层
  *
  * @module PromptInput
  */
@@ -26,8 +26,9 @@ import {
   useState,
 } from "react";
 import { t, type UiLanguage } from "../i18n";
-import type { FileMentionCandidate, ImageAttachment } from "../types/protocol";
+import type { FileMentionCandidate, ImageAttachment, StatusPayload } from "../types/protocol";
 import ImageAttachments from "./ImageAttachments";
+import ContextUsage from "./ContextUsage";
 import { CompactToolsContext } from "../hooks/useCompactTools";
 import { highlightMentions, SlashCatalogContext } from "../utils/mention";
 import {
@@ -51,8 +52,8 @@ const PICKER_ICON_CLASS = "w-3.5 h-3.5 shrink-0 text-content-secondary";
 /** 输入框最大高度（px）：内容超过后输入框内部滚动，不再继续撑大 */
 const MAX_TEXTAREA_HEIGHT = 240;
 
-/** 工具行完整布局所需宽度（px）：低于该值把目录/Mode/Model/Effort 合并为单个按钮 */
-const TOOLBAR_COMPACT_WIDTH = 520;
+/** 工具行完整布局所需宽度（px）：含用量圆环与间隙；空间不足时仅合并左侧下拉 */
+const TOOLBAR_COMPACT_WIDTH = 556;
 
 /** 欢迎态目录按钮占位宽度（px）：叠加到合并阈值上 */
 const WORKSPACE_PICKER_WIDTH = 132;
@@ -173,6 +174,8 @@ function normalizeMentionQuery(query: string): string {
 interface PromptInputProps {
   /** 当前 UI 语言 */
   lang: UiLanguage;
+  /** 活跃会话的上下文与累积用量快照 */
+  status: StatusPayload;
   /** 是否忙碌 */
   busy: boolean;
   /** 停止请求已发送、等待后端终止确认（终止过程可能有 1-2s 延迟，按钮显示旋转动画） */
@@ -214,7 +217,7 @@ interface PromptInputProps {
   ) => () => void;
   /** 拉取 @ 提及补全候选（query 为 @ 后路径片段） */
   onRequestFileMentions?: (query: string, requestId: string) => void;
-  /** 当前展开的唯一下拉标识（plus/ws 或 Toolbar 的 mode/model/effort），null 表示全部收起 */
+  /** 当前展开的唯一浮层（plus/usage 或工具栏下拉），null 表示全部收起 */
   activeMenu: string | null;
   /** 菜单展开/收起回调（打开时传 key，收起时传 null），用于和 Toolbar 下拉互斥收起 */
   onMenuOpen: (key: string | null) => void;
@@ -249,6 +252,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
   function PromptInput(
     {
       lang,
+      status,
       busy,
       stopping,
       images = [], imagesReading, imageError, onImageFiles, onRemoveImage,
@@ -284,9 +288,10 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       if (initialDraft) onConsumeInitialDraft?.(initialDraft);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
-    // + 号菜单展开状态：由父组件 activeMenu 统一管理（与 Toolbar 下拉互斥展开）。
-    // 目录选择器已移至工具行（Toolbar / WorkspacePicker），其展开状态由后者自管
+    // 快捷指令和用量浮层与工具栏共用 activeMenu；两者打开时均暂停内联选项导航
     const plusOpen = activeMenu === "plus";
+    const usageOpen = activeMenu === "usage";
+    const showInline = !plusOpen && !usageOpen && inlineOptions && inlineOptions.options.length > 0;
 
     useImperativeHandle(
       ref,
@@ -408,9 +413,9 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       mirror.scrollTop = ta.scrollTop;
     }, [value, caret, composing]);
 
-    // 点击外部关闭内联选项
+    // 仅在内联选项可见时监听外部点击，避免用量浮层的 Portal 被误判为卡片外部
     useEffect(() => {
-      if (!inlineOptions || inlineOptions.options.length === 0) return;
+      if (!showInline) return;
       const handler = (e: MouseEvent) => {
         if (
           containerRef.current &&
@@ -421,7 +426,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       };
       document.addEventListener("mousedown", handler);
       return () => document.removeEventListener("mousedown", handler);
-    }, [inlineOptions, onInlineClose]);
+    }, [showInline, onInlineClose]);
 
     // 点击外部关闭命令补全与 + 号菜单；点击输入框同样收起
     // （+ 号菜单为非输入型下拉，与 Toolbar 下拉一致，保持体验统一；
@@ -674,7 +679,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         // 输入法转换未提交前，Enter/Tab/方向键/Escape 均归 IME 处理。
         if (composing || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         // 内联选项模式
-        if (inlineOptions && !plusOpen) {
+        if (showInline) {
           const opts = inlineOptions.options;
           if (e.key === "ArrowDown") {
             e.preventDefault();
@@ -796,7 +801,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         connected,
         onSubmit,
         showMenu,
-        plusOpen,
+        showInline,
         menuCommands,
         menuScope,
         selectedIndex,
@@ -845,7 +850,6 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
       onMenuOpen(null);
     };
 
-    const showInline = !plusOpen && inlineOptions && inlineOptions.options.length > 0;
     const isStopState = busy;
     const isIdleEmpty = !value.trim() && !hasAttachments && !busy && !stopping;
 
@@ -1065,9 +1069,10 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
           />
         </div>
 
-        {/* 底部工具行：+ 号 + 目录选择 + Mode/Model/Effort（左），发送按钮（右）；pt-8 与输入区留出更高视觉空白行 */}
-        <div ref={toolbarRef} className="flex items-center justify-between gap-2 px-1 pt-8 pb-2">
-          <div className="flex items-center gap-2 min-w-0">
+        {/* 工具行左侧按内容取自然宽度（basis-auto + fit-content）：宽度不足时
+            整组与右侧圆环/发送区换行，而不是把 + 号与工具控件压到溢出 */}
+        <div ref={toolbarRef} className="flex flex-wrap items-center gap-2 px-1 pt-8 pb-2">
+          <div className="flex flex-auto items-center gap-2 min-w-fit">
             {/* + 号：打开快捷指令菜单（与斜杠同一弹窗） */}
             <button
               onClick={() => {
@@ -1091,7 +1096,8 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
               {children}
             </CompactToolsContext.Provider>
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="ml-auto flex items-center gap-1 shrink-0">
+            <ContextUsage lang={lang} status={status} open={usageOpen} onMenuOpen={onMenuOpen} toolbarRef={toolbarRef} />
             <button
               onClick={handleSend}
               disabled={

@@ -18,7 +18,7 @@ import { normalizeLanguage, t, type UiLanguage } from './i18n';
 import { settingsApi } from './api';
 import { useWebSocketSession } from './hooks/useWebSocketSession';
 import { useTheme } from './hooks/useTheme';
-import Sidebar, { SidebarControls } from './components/Sidebar';
+import Sidebar from './components/Sidebar';
 import ChatArea from './components/ChatArea';
 import PromptInput, { type PromptInputHandle } from './components/PromptInput';
 import { buildSlashCatalog, builtinForLine } from './utils/slashTokens';
@@ -37,7 +37,7 @@ import type { SetupTabKey } from './components/SetupForm';
 import type { ModuleToggleKind } from './components/ExtensionModulesTab';
 import { GoalBar } from './components/GoalBar';
 import { ToastMarkdown } from './components/ToastMarkdown';
-import type { GoalStatus, PluginSnapshot, UserSubmission } from './types/protocol';
+import type { AgentTaskItem, GoalStatus, PluginSnapshot, UserSubmission } from './types/protocol';
 import { useImageAttachments } from './hooks/useImageAttachments';
 import { MediaResolveContext } from './components/MarkdownContent';
 import { PICK_ELEMENT_SCRIPT } from './lib/webElementPickerScript';
@@ -90,6 +90,9 @@ const B_COMMANDS = ['compact', 'export', 'init', 'rename'];
 const BLOCKING_COMMANDS = new Set(['compact']);
 /** /goal 的瞬时子命令：不驱动轮次，不进入 busy（resume 除外——它 rearm 并立即续跑） */
 const GOAL_INSTANT_SUBCOMMANDS = new Set(['clear', 'pause', 'edit']);
+
+/** 右栏显隐状态（折叠后由聊天列右上角的窄条按钮组承载） */
+type RightPanelState = 'collapsed' | 'expanded';
 
 /** 右栏（区块栏）最小宽度 */
 const MIN_RIGHT_PANEL = 260;
@@ -274,11 +277,11 @@ export default function App() {
     [session.status?.ui_language],
   );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  // 输入框与工具栏展开的唯一下拉标识（plus/ws/mode/model/effort），null 表示全部收起；
-  // 提升到 App 统一管理，保证点击其中一个时自动收起其他下拉
+  // 输入框与工具栏的互斥浮层（plus/usage/ws/mode/model/effort），null 表示全部收起
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
-  // 右栏默认折叠；折叠态下右栏整体隐藏，控制由顶部右侧按钮组（RightPanelControls）承载
-  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(true);
+  // 区块栏与后台任务预览独立，查看运行列表不改变右栏布局
+  const [rightPanelState, setRightPanelState] = useState<RightPanelState>('collapsed');
+  const rightPanelCollapsed = rightPanelState === 'collapsed';
   const isDesktopShell = typeof window !== 'undefined' && !!window.illusionDesktop;
   // 内置浏览器预览卡片只由显式用户动作打开（+ 面板/URL 栏/右栏浏览器区块），
   // 浏览器启动（agent 首次操作或新 tab）不自动弹出、不抢占前台。
@@ -368,7 +371,7 @@ export default function App() {
    * 的抖动），也让宽度裁决分散成多份
    */
   const maximizePreview = useCallback(() => {
-    setRightPanelCollapsed(true);
+    setRightPanelState('collapsed');
     setPreviewPanelWidth(Math.floor(window.innerWidth * MAX_RIGHT_STACK_RATIO));
   }, []);
 
@@ -433,7 +436,7 @@ export default function App() {
       openBrowserPaneLight();
     }
   }, [isDesktopShell, session.browserState, openBrowserPaneLight, session.previewTabs]);
-  // 左栏宽度固定（不允许拖动调整宽度），仅保留折叠/展开能力
+  // 左栏展开宽度固定，不允许拖动；折叠后的图标列宽度由 Sidebar 管理
   const sidebarWidth = 280;
   const [rightPanelWidth, setRightPanelWidth] = useState(260);
   // 正在终止的后台任务（回执前禁用按钮，避免重复点击）
@@ -446,9 +449,7 @@ export default function App() {
       return next.length === ids.length ? ids : next;
     });
   }, [session.agentTasks]);
-  const [backgroundTasksFocus, setBackgroundTasksFocus] = useState(0);
-  // 预览列收起（display:none 保活：tab 与浏览器 guest 全部保留，
-  // 恢复按钮在 RightPanelControls 旁）
+  // 收起预览列时保留标签页与浏览器，恢复入口跟随右上角按钮组
   const [previewHidden, setPreviewHidden] = useState(false);
   // 文件预览停靠列宽与弹窗形态：默认停靠右栏右侧，可"弹窗查看"放大。
   // 初始宽度受右栏整体 ≤ 1/2 屏上限约束（窄窗口下收敛，避免拖拽级联在
@@ -881,6 +882,10 @@ export default function App() {
   // 与项目空间绑定刷新，未选定目录前没有归属，显示入口会造成混乱；用户在目录
   // 选择框选定目录后（新会话已绑定工作区），即可显示并展开右栏
   const hideRightPanelForWelcome = welcomeVisible && !session.activeWorkspaceCwd;
+  const showRightControls = rightPanelCollapsed && !hideRightPanelForWelcome;
+  // 恢复预览独立于区块栏的展开状态；与区块栏同样受欢迎态门控——未选定工作区时
+  // 没有可展示的预览归属，避免空白欢迎屏上浮出孤立入口
+  const showPreviewRestore = previewHidden && session.previewTabs.length > 0 && !hideRightPanelForWelcome;
 
   // 首次登录：后端 ready 且 first_login=true 时自动弹出配置表单（仅触发一次）
   const setupShownRef = useRef(false);
@@ -944,14 +949,6 @@ export default function App() {
     session.stopAgentTask(taskId);
     window.setTimeout(() => setStoppingTaskIds((ids) => ids.filter((id) => id !== taskId)), 10000);
   }, [session.stopAgentTask]);
-
-  /** 后台运行入口：展开右栏（包含后台 agent 与后台 shell） */
-  const openBackgroundTasks = useCallback(() => {
-    setBackgroundTasksFocus(value => value + 1);
-    setRightPanelCollapsed(false);
-    session.requestResources();
-    session.requestAgentTasks();
-  }, [session.requestAgentTasks, session.requestResources]);
 
   /**
    * 处理回退到指定轮次
@@ -1020,22 +1017,28 @@ export default function App() {
     session.newSession(cwd);
   };
 
-  /** 切换右栏折叠/展开：展开时按需请求资源快照（缺省 = 活跃会话所在工作区）。
+  /**
+   * 切换右栏折叠/展开：展开时按需请求资源快照（缺省 = 活跃会话所在工作区）。
+   *
    *  仅当切换时已有文件预览（用户正在覆盖自动布局）才标记为已自定义，后续文件预览不再
    *  自动重置该栏与预览列宽度；仅点开区块栏浏览文件（尚无预览）不标记，保证首次点选
    *  文件后仍自动折叠区块栏并让预览列占满最大宽度。
    *  展开时若已有文件预览，收紧预览列宽度，使「区块栏 + 预览列」总量不超出 1/2 屏上限
    *  （避免在已有最大宽度预览列上继续叠加导致超限）。
    *  收起（隐藏）区块栏时，若两栏之和已到达最大宽度，则预览列自动占满最大宽度（按需接管
-   *  释放的空间）；反之保持原预览宽度。关闭文件预览不受影响，保持正常逻辑。 */
-  const toggleRightPanel = useCallback(() => {
-    const willExpand = rightPanelCollapsed;
+   *  释放的空间）；反之保持原预览宽度。关闭文件预览不受影响，保持正常逻辑。
+   *
+   * @param next - 目标状态；expanded 时按需拉取资源与任务快照
+   */
+  const changeRightPanel = useCallback((next: RightPanelState) => {
+    const willExpand = next !== 'collapsed';
     const previewActive = session.previewTabs.length > 0 && !previewPopOut;
     // 仅当切换时已有文件预览（用户在覆盖自动布局）才标记为已自定义，避免首次点选文件前的
     // 普通展开被误判为用户自定义设置、从而跳过首次预览的自动折叠与满宽
     if (previewActive) userAdjustedPanelsRef.current = true;
     if (willExpand) {
       session.requestResources();
+      session.requestAgentTasks();
       // 展开区块栏时若已有文件预览，收紧预览列以便容纳区块栏，总量不超 1/2 屏上限
       if (previewActive) {
         const maxTotal = Math.floor(window.innerWidth * MAX_RIGHT_STACK_RATIO);
@@ -1049,8 +1052,8 @@ export default function App() {
         setPreviewPanelWidth(maxTotal);
       }
     }
-    setRightPanelCollapsed(willExpand ? false : true);
-  }, [rightPanelCollapsed, session.requestResources, session.previewTabs, previewPopOut, previewPanelWidth, rightPanelWidth]);
+    setRightPanelState(next);
+  }, [session.requestResources, session.requestAgentTasks, session.previewTabs, previewPopOut, previewPanelWidth, rightPanelWidth]);
 
   // 右栏数据源回调：useCallback 稳定引用，避免内联箭头导致
   // FileTreeSection / GitSection 的自动拉取 effect 每帧重跑（无效抖动）
@@ -1103,6 +1106,30 @@ export default function App() {
     session.openExecutionTab(toolUseId, title, toolName);
   }, [session.openExecutionTab]);
 
+  /**
+   * 在预览列查看任务，区块栏与后台运行浮层共用同一条路径。
+   *
+   * @param task - 当前会话中用户点击的智能体或命令任务
+   */
+  const handleViewAgentTask = (task: AgentTaskItem) => {
+    if (task.type === 'agent' && task.tool_use_id) {
+      handleOpenExecution(task.tool_use_id, task.title, 'agent');
+      return;
+    }
+    setPreviewHidden(false);
+    setPreviewPopOut(false);
+    // 命令和没有过程 ID 的活跃任务可读取当前输出；历史智能体沿用摘要视图。
+    if (task.type === 'task' || task.can_stop) session.openTaskOutput(task.id, task.title);
+    else session.viewAgentSummary(task.id, t(lang, 'agent_summary'));
+  };
+  const agentTaskProps = {
+    agentTasks: session.agentTasks,
+    onRequestAgentTasks: session.requestAgentTasks,
+    onViewAgentTask: handleViewAgentTask,
+    onStopAgentTask: handleStopAgentTask,
+    stoppingTaskIds,
+  };
+
   // 分叉会话（聊天气泡底部 fork 按钮触发）：保留前 N 轮复制为新会话，
   // 后端完成后经 web_restore_completed 自动切换视图
   const handleForkTurn = useCallback((turnsToKeep: number) => {
@@ -1151,7 +1178,7 @@ export default function App() {
     prevActiveSessionRef.current = session.activeSessionId;
     if (browserPaneOpen) return; // 浏览器面板锁存期间不重置布局
     setPreviewHidden(false);
-    setRightPanelCollapsed(true);
+    setRightPanelState('collapsed');
     setPreviewPopOut(false);
     autoWidenKeysRef.current = new Set();
     userAdjustedPanelsRef.current = false;
@@ -1424,7 +1451,7 @@ export default function App() {
   /** 输入框 + 工具栏合并为单卡片（欢迎态注入标题下方，非欢迎态置于底部） */
   const composer = (
     <div className="glass-surface rounded-3xl focus-within:shadow-glow">
-      <PromptInput ref={promptInputRef} lang={lang} busy={session.busy} connected={session.connected}
+      <PromptInput ref={promptInputRef} lang={lang} status={session.status} busy={session.busy} connected={session.connected}
         images={imageAttachments.images} imagesReading={imageAttachments.reading} imageError={imageAttachments.error}
         onImageFiles={imageAttachments.addFiles} onRemoveImage={imageAttachments.remove}
         onSubmit={handleSubmit} onStop={handleStop} stopping={session.stopping}
@@ -1475,7 +1502,8 @@ export default function App() {
         onDeleteSession={handleDeleteOneSession}
         collapsed={sidebarCollapsed} onToggle={() => setSidebarCollapsed(!sidebarCollapsed)}
         width={sidebarWidth} restoringSessionId={session.restoringSessionId}
-        onOpenSettings={() => { setSetupInitialTab('settings'); setShowSetupForm(true); }} />
+        onOpenSettings={() => { setSetupInitialTab('settings'); setShowSetupForm(true); }}
+        onSetLanguage={handleSetUiLanguage} />
       <div className="flex flex-col flex-1 min-w-0 min-h-0 relative">
         <ChatArea lang={lang} staticItems={session.staticItems} assistantBuffer={session.assistantBuffer}
           liveTurnStartIndex={session.liveTurnStartIndex}
@@ -1518,40 +1546,27 @@ export default function App() {
             {composer}
           </div>
         )}
-        {/* 顶部右侧按钮组（展开右栏/主题/上下文占比）：右栏折叠时显示。
-            悬浮于聊天列右侧 40px 常驻预留带内（sm+：4px 外边距 + 8px 滚动条槽
-            + 28px 右内边距，与左侧轮次导航条等宽对称）——按钮挂载/卸载自身
-            不占布局位，预留带保证聊天内容中轴稳定、且与输入框卡片同轴对齐 */}
-        {rightPanelCollapsed && !hideRightPanelForWelcome && !session.restoringSessionId && (
-          <RightPanelControls
-            lang={lang} status={session.status} onToggle={toggleRightPanel}
-            showPreviewRestore={previewHidden && session.previewTabs.length > 0}
-            onRestorePreview={() => setPreviewHidden(false)}
-            backgroundTaskCount={session.agentTasks.filter((task) => task.can_stop
-              && (task.type !== 'agent' || task.execution === 'background')).length}
-            onOpenBackgroundTasks={openBackgroundTasks}
-          />
-        )}
-        {/* 预览列恢复（右栏展开、控件组不渲染时的独立入口；位于聊天列内不压右栏）。
-            欢迎态同样需要：右栏可用时可点资源行打开预览，收起后须能恢复 */}
-        {previewHidden && !rightPanelCollapsed && session.previewTabs.length > 0 && !session.restoringSessionId && (
-          <button
-            onClick={() => setPreviewHidden(false)}
-            title={t(lang, 'preview_restore')}
-            aria-label={t(lang, 'preview_restore')}
-            className="absolute top-3 right-3 z-20 w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-primary transition-colors cursor-pointer"
-          >
-            <MaximizeIcon className="w-[15px] h-[15px]" />
-          </button>
-        )}
-        {/* 顶部左侧按钮组（Sidebar 折叠态承载）：侧栏折叠即显示（欢迎态也可用），
-            不与右栏显隐条件绑定 */}
-        {sidebarCollapsed && (
-          <SidebarControls lang={lang} connected={session.connected}
-            onExpand={() => setSidebarCollapsed(false)}
-            onNewSession={() => handleNewSession()}
-            onDeleteSessions={handleDeleteSessions}
-            onOpenSettings={() => { setSetupInitialTab('settings'); setShowSetupForm(true); }} />
+        {/* 区块栏折叠后浮出窄条按钮组：不占布局列，高度随按钮数量收缩 */}
+        {!session.restoringSessionId && (showRightControls || showPreviewRestore) && (
+          <div className="panel-dock absolute top-3 right-3 z-20 select-none">
+            {showRightControls ? (
+              <RightPanelControls
+                sessionId={session.activeSessionId}
+                lang={lang}
+                {...agentTaskProps}
+                onExpand={() => changeRightPanel('expanded')}
+                showPreviewRestore={showPreviewRestore}
+                onRestorePreview={() => setPreviewHidden(false)}
+              />
+            ) : showPreviewRestore && (
+              /* 区块栏已展开时窄条不渲染，单独保留预览恢复入口 */
+              <button onClick={() => setPreviewHidden(false)}
+                title={t(lang, 'preview_restore')} aria-label={t(lang, 'preview_restore')}
+                className="w-8 h-8 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary transition-colors cursor-pointer">
+                <MaximizeIcon className="w-[15px] h-[15px]" />
+              </button>
+            )}
+          </div>
         )}
       </div>
       {!rightPanelCollapsed && !hideRightPanelForWelcome && (
@@ -1559,31 +1574,10 @@ export default function App() {
         {/* 右侧（聊天区|右栏）拉伸热区：透明、不占布局、无视觉条（置于卡片外避免裁剪） */}
         <div className="absolute inset-y-0 -left-2 w-4 cursor-col-resize z-10"
           onPointerDown={(e) => handleResizeStart('right', e)} />
-        <RightPanel lang={lang} status={session.status}
-          collapsed={rightPanelCollapsed} onToggle={toggleRightPanel}
+        <RightPanel lang={lang} onToggle={() => changeRightPanel('collapsed')}
           onRefreshResources={handleRefreshResources}
           todoItems={session.todoItems}
-          agentTasks={session.agentTasks}
-          onRequestAgentTasks={() => session.requestAgentTasks()}
-          onViewAgentTask={(id) => {
-            const item = session.agentTasks.find((task) => task.id === id);
-            setPreviewHidden(false);
-            // 任务/执行详情是合成 Tab（payload 恒为 null），先退出弹窗放大
-            setPreviewPopOut(false);
-            if (item?.type === 'agent' && item.tool_use_id) {
-              session.openExecutionTab(item.tool_use_id, item.title, 'agent');
-              return;
-            }
-            if (item && item.type !== 'agent') {
-              // 后台 shell 任务：打开专用任务输出卡片（不复用文件预览）
-              session.openTaskOutput(item.id, item.title);
-              return;
-            }
-            // 无 tool_use_id 的历史子智能体：回退到 /agent 摘要文本
-            session.viewAgentSummary(id, t(lang, 'agent_summary'));
-          }}
-          onStopAgentTask={handleStopAgentTask} stoppingTaskIds={stoppingTaskIds}
-          backgroundTasksFocus={backgroundTasksFocus}
+          {...agentTaskProps}
           fileTree={session.fileTree} fileTreeLoadingPaths={session.fileTreeLoadingPaths}
           gitStatus={session.gitStatus} gitLoading={session.gitLoading}
           sessionFiles={session.sessionFiles}

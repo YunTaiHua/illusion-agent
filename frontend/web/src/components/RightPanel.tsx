@@ -10,25 +10,25 @@
  * - MCP 服务器列表
  * - 插件列表
  * - 规则列表
- * - 上下文窗口使用量
+ * - 主题切换与折叠窄条上的后台运行预览
  *
  * @module RightPanel
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
-import { useTheme, type Theme } from '../hooks/useTheme';
 import AutoScrollText from './AutoScrollText';
 import TodoPanel from './TodoPanel';
 import FileTreeSection from './FileTreeSection';
 import GitSection from './GitSection';
 import SessionFilesSection from './SessionFilesSection';
 import BrowserSection from './BrowserSection';
+import ThemeButton from './ThemeButton';
 import ToggleSwitch from './ToggleSwitch';
 import {
-  AgentTypeIcon, ChartBarIcon, ChevronRightIcon, CpuIcon, LayersIcon, McpIcon, MonitorIcon,
-  MoonIcon, PanelRightIcon, PluginsIcon, RefreshIcon, RulesIcon, SparkleIcon, SunIcon,
-  TerminalIcon, MaximizeIcon, StopIcon } from './icons';
+  AgentTypeIcon, ChevronRightIcon, CpuIcon, MaximizeIcon, McpIcon, PanelRightIcon,
+  PluginsIcon, RefreshIcon, RulesIcon, SparkleIcon, SpinnerIcon, StopIcon, TerminalIcon,
+} from './icons';
 import type {
   AgentTaskItem,
   BrowserState,
@@ -42,31 +42,30 @@ import type {
   TodoItemSnapshot,
 } from '../types/protocol';
 
-/**
- * RightPanel 组件属性接口
- */
-interface RightPanelProps {
+/** 区块栏与后台运行浮层共用当前会话的任务快照和操作 */
+interface AgentTaskProps {
   /** 当前 UI 语言 */
   lang: UiLanguage;
-  /** 后端状态 */
-  status: Record<string, unknown>;
-  /** 是否折叠 */
-  collapsed: boolean;
-  /** 折叠/展开切换回调 */
-  onToggle: () => void;
-  /** 待办事项列表 */
-  todoItems: TodoItemSnapshot[];
   /** 智能体与后台任务列表（随会话） */
   agentTasks: AgentTaskItem[];
   /** 拉取智能体与任务 */
   onRequestAgentTasks: () => void;
-  /** 查看智能体/任务详情（执行详情或任务输出卡片） */
-  onViewAgentTask: (id: string) => void;
-  /** 终止单个后台任务（仅真实运行中任务） */
+  /** 查看执行过程、任务输出或历史摘要 */
+  onViewAgentTask: (task: AgentTaskItem) => void;
+  /** 终止单个后台任务 */
   onStopAgentTask: (id: string) => void;
   /** 正在终止的任务 ID 集合（终止按钮禁用态） */
   stoppingTaskIds?: readonly string[];
-  backgroundTasksFocus?: number;
+}
+
+/**
+ * RightPanel 组件属性接口
+ */
+interface RightPanelProps extends AgentTaskProps {
+  /** 折叠区块栏回调 */
+  onToggle: () => void;
+  /** 待办事项列表 */
+  todoItems: TodoItemSnapshot[];
   /** 文件树缓存（目录相对路径 → 子条目，'' 为根） */
   fileTree: Record<string, FileTreeNode[]>;
   /** 文件树正在加载的目录路径列表 */
@@ -129,8 +128,8 @@ interface RightPanelProps {
  * @returns 返回右侧面板的 JSX 元素
  */
 export default function RightPanel({
-  lang, status, collapsed, onToggle, todoItems,
-  agentTasks, onRequestAgentTasks, onViewAgentTask, onStopAgentTask, stoppingTaskIds, backgroundTasksFocus = 0,
+  lang, onToggle, todoItems,
+  agentTasks, onRequestAgentTasks, onViewAgentTask, onStopAgentTask, stoppingTaskIds,
   fileTree, fileTreeLoadingPaths, gitStatus, gitLoading,
   sessionFiles, sessionFilesLoading, onRequestSessionFiles, onOpenSessionFile,
   onRequestFileTree, onRequestGitStatus, onOpenFile, onOpenFileDiff,
@@ -138,81 +137,25 @@ export default function RightPanel({
   browserState, browserOpActive, onOpenBrowserPreview, onCloseBrowser,
   onOpenAndNavigate, onPluginToggle,
 }: RightPanelProps) {
-  // 主题（浅色/深色/跟随系统）— 移动到底部按钮，与左栏设置按钮风格一致
-  const { theme, toggleTheme } = useTheme();
-  const themeLabels: Record<Theme, string> = {
-    light: t(lang, 'theme_light'),
-    dark: t(lang, 'theme_dark'),
-    system: t(lang, 'theme_system'),
-  };
-  const themeTitle = themeLabels[theme];
-  // tab 视图：'usage' = 上下文窗口 + 累积 API 用量（默认）；
-  // 'sections' = 智能体与任务…规则各区块。切换 tab 时顶部标题栏、待办卡片与底部主题按钮保持不变
-  const [tab, setTab] = useState<'sections' | 'usage'>(backgroundTasksFocus ? 'sections' : 'usage');
-  useEffect(() => {
-    if (backgroundTasksFocus) setTab('sections');
-  }, [backgroundTasksFocus]);
-  // 上下文使用量
-  const contextWindow = Number(status?.context_window ?? 0);
-  const contextTokens = Number(status?.context_tokens ?? 0);
-  const contextPercent = contextWindow > 0 ? Math.min(100, Math.round(contextTokens * 1000 / contextWindow) / 10) : 0;
-  // token 计量分项数据（累积）
-  const inputTokens = Number(status?.input_tokens ?? 0);
-  const outputTokens = Number(status?.output_tokens ?? 0);
-  const cacheReadTokens = Number(status?.cache_read_input_tokens ?? 0);
-  const cacheCreationTokens = Number(status?.cache_creation_input_tokens ?? 0);
-  // 最后一次 API 调用的真实分项（Context Window 区块）
-  const contextCacheRead = Number(status?.context_cache_read ?? 0);
-  const contextCacheCreation = Number(status?.context_cache_creation ?? 0);
-  const contextInput = Number(status?.context_input ?? 0);
-  const contextOutput = Number(status?.context_output ?? 0);
-  const contextCached = contextCacheRead + contextCacheCreation;
-  const hasLastApiBreakdown = contextCached > 0 || contextInput > 0 || contextOutput > 0;
-  // 缓存命中率 = cache_read / (cache_read + cache_creation + input_tokens)，保留一位小数
-  // 右栏不计算输入/输出/缓存占窗口的百分比，只计算缓存命中率
-  const totalInputWithCache = contextCached + contextInput;
-  const cacheHitRate = totalInputWithCache > 0 ? Math.round(contextCacheRead * 1000 / totalInputWithCache) / 10 : 0;
-
   // 两个区块的运行指示互不影响：子智能体只看 agent
   const tasksRunning = agentTasks.some((task) => task.type === 'agent' && task.can_stop === true);
 
-  // 折叠态：整个右栏（含侧边窄条）一并隐藏，展开/主题/上下文圆环由顶部右侧
-  // 按钮组（RightPanelControls，见文件底部导出）承载
-  if (collapsed) return null;
-
   return (
     <aside className="panel-card panel-card-right-stack flex flex-col h-full shrink-0 select-none" style={{ width: `${width}px` }}>
-      {/* 标题行：tab 切换按钮 + 居中标题 + 折叠按钮（3 列 grid 严格居中） */}
-      <div className="grid grid-cols-3 items-center px-5 pt-4 pb-3 shrink-0">
-        <button
-          onClick={() => setTab((t) => (t === 'sections' ? 'usage' : 'sections'))}
-          title={tab === 'sections' ? t(lang, 'panel_tab_usage') : t(lang, 'panel_tab_sections')}
-          aria-label={tab === 'sections' ? t(lang, 'panel_tab_usage') : t(lang, 'panel_tab_sections')}
-          className="justify-self-start w-7 h-7 flex items-center justify-center rounded-lg text-content-secondary hover:text-primary transition-colors cursor-pointer"
-        >
-          {tab === 'sections' ? (
-            /* 当前在区块，点击切到用量：条形图图标 */
-            <ChartBarIcon className="w-4 h-4" />
-          ) : (
-            /* 当前在用量，点击切到区块：层叠菱形图标 */
-            <LayersIcon className="w-4 h-4" />
-          )}
-        </button>
-        <span className="justify-self-center font-body font-bold text-content-primary text-sm tracking-wider">{t(lang, 'management_title')}</span>
-        <button onClick={onToggle} title={t(lang, 'collapse_panel')}
-          className="justify-self-end w-7 h-7 flex items-center justify-center rounded-lg text-content-secondary hover:text-content-primary transition-colors cursor-pointer">
+      {/* 标题居中，收起按钮独立占据右侧网格 */}
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center px-5 pt-4 pb-3 shrink-0">
+        <span className="col-start-2 font-body font-bold text-content-primary text-sm tracking-wider">{t(lang, 'management_title')}</span>
+        <button onClick={onToggle} title={t(lang, 'collapse_panel')} aria-label={t(lang, 'collapse_panel')}
+          className="justify-self-end w-8 h-8 shrink-0 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-primary transition-colors cursor-pointer">
           <PanelRightIcon className="w-4 h-4" />
         </button>
       </div>
 
-      {/* tab 内容区（顶部标题栏、待办卡片与底部主题按钮固定保留，仅此区域随 tab 切换） */}
+      {/* 待办与资源区块共享滚动区，标题和底部主题按钮固定 */}
       <div className="flex-1 min-h-0 overflow-y-auto scrollbar-hidden">
-      {/* Todo 列表（常驻所有 tab；空列表显示占位；置于切换区之外保证切 tab 时保留） */}
       <div className="px-4 py-3">
         <TodoPanel items={todoItems} lang={lang} />
       </div>
-      {tab === 'sections' ? (
-      <>
       {/* 内置浏览器启动器（点击在预览卡片中打开；本体为预览卡片浏览器 Tab） */}
       <BrowserSection
         lang={lang}
@@ -223,7 +166,7 @@ export default function RightPanel({
         onOpenAndNavigate={(url) => onOpenAndNavigate?.(url)}
       />
 
-      {/* 子智能体（前后台 agent）：查看过程与停止是独立动作 */}
+      {/* 子智能体（前后台 agent）：运行中即可查看过程，终止按钮独立 */}
       <CollapsibleSection
         title={t(lang, 'subagents_title')}
         count={agentTasks.filter((task) => task.type === 'agent').length}
@@ -247,7 +190,7 @@ export default function RightPanel({
         )}
       </CollapsibleSection>
 
-      {/* 后台任务（真实后台 shell）：原入口与停止按钮不变 */}
+      {/* 后台任务（真实后台 shell）：运行中同样可查看实时输出，终止按钮独立 */}
       <CollapsibleSection
         title={t(lang, 'background_tasks')}
         count={agentTasks.filter((task) => task.type !== 'agent').length}
@@ -395,104 +338,11 @@ export default function RightPanel({
           />
         ))}
       </CollapsibleSection>
-      </>
-      ) : (
-      <>
-        {/* 上下文窗口（标题风格对齐左栏会话列表标题；标题与正文间保留 gap） */}
-        {contextWindow > 0 && (
-          <div className="px-4 pb-3">
-            <div className="py-2 pb-2 text-[11px] text-content-disabled font-semibold px-1 uppercase tracking-widest">{t(lang, 'context_window')}</div>
-            <div className="px-1 pt-1">
-              {/* 最后一次 API 调用的真实分项（无数据时显示估算汇总） */}
-              {hasLastApiBreakdown ? (
-                <>
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="text-content-secondary">{t(lang, 'inputCachedLabel')}</span>
-                    <span className="text-content-primary tabular-nums">{formatTokens(contextCached)}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="text-content-secondary">{t(lang, 'inputUncachedLabel')}</span>
-                    <span className="text-content-primary tabular-nums">{formatTokens(contextInput)}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="text-content-secondary">{t(lang, 'outputLabel')}</span>
-                    <span className="text-content-primary tabular-nums">{formatTokens(contextOutput)}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs mb-2">
-                    <span className="text-content-secondary">{t(lang, 'cacheHitRate')}</span>
-                    <span className="text-content-primary tabular-nums">{cacheHitRate.toFixed(1)}%</span>
-                  </div>
-                </>
-              ) : null}
-              {/* 进度条 */}
-              <div className="flex items-center gap-3 mb-1">
-                <div className="flex-1 h-1.5 bg-black/10 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all duration-500 ${contextPercent >= 95 ? 'bg-danger' : contextPercent >= 80 ? 'bg-warning' : 'bg-primary'}`}
-                    style={{ width: `${contextPercent}%` }}
-                  />
-                </div>
-                <span className={`text-xs font-medium tabular-nums ${contextPercent >= 95 ? 'text-danger' : 'text-content-secondary'}`}>
-                  {contextPercent.toFixed(1)}%
-                </span>
-              </div>
-              <div className="text-xs text-content-secondary tabular-nums">
-                {formatTokens(contextTokens)} / {formatTokens(contextWindow)}
-              </div>
-              <div className="text-xs text-content-secondary tabular-nums mt-1">
-                {t(lang, 'remaining')} {formatTokens(Math.max(0, contextWindow - contextTokens))}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 累积 API 用量（标题风格与上下文窗口一致，标题与正文间保留 gap） */}
-        {(inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreationTokens > 0) && (
-          <div className="px-4 pb-3">
-            <div className="py-2 pb-2 text-[11px] text-content-disabled font-semibold px-1 uppercase tracking-widest">{t(lang, 'cumulativeApiUsage')}</div>
-            <div className="px-1 pt-1">
-              <div className="flex items-center justify-between text-xs mb-1">
-                <span className="text-content-secondary">{t(lang, 'inputCachedLabel')}</span>
-                <span className="text-content-primary tabular-nums">{formatTokens(cacheReadTokens + cacheCreationTokens)} ↓</span>
-              </div>
-              <div className="flex items-center justify-between text-xs mb-1">
-                <span className="text-content-secondary">{t(lang, 'inputUncachedLabel')}</span>
-                <span className="text-content-primary tabular-nums">{formatTokens(inputTokens)} ↓</span>
-              </div>
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-content-secondary">{t(lang, 'outputLabel')}</span>
-                <span className="text-content-primary tabular-nums">{formatTokens(outputTokens)} ↑</span>
-              </div>
-            </div>
-          </div>
-        )}
-      </>
-      )}
       </div>
 
-      {/* 底部：主题切换按钮（svg + 文字，风格对齐左栏设置按钮；切换 tab 时保持保留） */}
+      {/* 底部：主题切换按钮（图标与文字对齐左栏设置按钮） */}
       <div className="px-4 py-3 shrink-0">
-        <button
-          onClick={toggleTheme}
-          title={`${t(lang, 'theme')}: ${themeTitle}`}
-          aria-label={themeTitle}
-          className="pill-badge w-full flex items-center justify-center gap-2 text-xs text-content-secondary hover:text-content-primary rounded-lg px-2 py-2 transition-colors cursor-pointer"
-          style={{ borderColor: 'var(--border-medium)' }}
-        >
-          {theme === 'light' && (
-            /* 太阳图标（当前浅色，点击切换到深色）——尺寸与左栏设置按钮图标（14×14）一致 */
-            <SunIcon className="w-3.5 h-3.5" />
-          )}
-          {theme === 'dark' && (
-            /* 月亮图标（当前深色，点击切换到跟随系统） */
-            <MoonIcon className="w-3.5 h-3.5" />
-          )}
-          {theme === 'system' && (
-            /* 显示器图标（当前跟随系统，点击切换到浅色） */
-            <MonitorIcon className="w-3.5 h-3.5" />
-          )}
-          <span className="text-[11px] font-medium">{themeTitle}</span>
-        </button>
+        <ThemeButton lang={lang} />
       </div>
     </aside>
   );
@@ -721,23 +571,28 @@ function taskStatusInfo(lang: UiLanguage, status: string): { label: string; cls:
 }
 
 /**
- * 智能体/任务行（与会话文件行同款风格）：类型图标（agent=CPU / task=清单，
- * 主色）+ 标题 + 状态徽标（固定最小宽度保证各行对齐）。
+ * 区块栏与后台运行浮层共用的任务行
  *
- * 点击查看摘要/输出：子智能体恒可点击（有 tool_use_id 打开执行详情，否则打开
- * 摘要标签页）；后台 shell 任务在终态（can_stop=false，含 completed/failed/
- * killed）可点击，运行中保留终止按钮，避免"点了没反应"与误触终止混淆。
+ * 运行中的任务同样可点击：命令打开实时输出卡片（边跑边可看），子智能体打开
+ * 执行详情，没有过程记录的条目回退到摘要。终止按钮独立成键并阻断冒泡，
+ * 不会把点击标题区的查看意图变成终止。
  *
- * 运行中行用 aria-disabled 而非 disabled：disabled 的表单控件不显示悬浮提示
- * （父行的 id/摘要 tooltip 会整体失效），点击由守卫拦截即可。
+ * @param props.lang - 当前 UI 语言
+ * @param props.task - 当前会话的任务条目
+ * @param props.onView - 查看执行过程或任务输出
+ * @param props.onStop - 仅终止该任务，不触发查看操作
+ * @param props.stopping - 正在等待终止回执
+ * @param props.preview - 浮层内的紧凑布局（区块栏沿用列表缩进风格）
+ * @returns 任务标题以及独立的终止按钮或终态徽标
  */
-function AgentTaskRow({ lang, task, onView, onStop, stopping }: {
-  lang: UiLanguage; task: AgentTaskItem; onView: (id: string) => void; onStop: (id: string) => void; stopping?: boolean;
+function AgentTaskRow({ lang, task, onView, onStop, stopping, preview = false }: {
+  lang: UiLanguage; task: AgentTaskItem; onView: (task: AgentTaskItem) => void;
+  onStop: (id: string) => void; stopping?: boolean; preview?: boolean;
 }) {
   const status = taskStatusInfo(lang, task.status);
-  const viewable = task.type === 'agent' || !task.can_stop;
-  // 背景 shell 任务终态才提示"查看任务输出"；子智能体行沿用原有执行详情入口
-  const viewHint = task.type !== 'agent' && viewable ? t(lang, 'view_task_output') : '';
+  const viewHint = task.type === 'agent' && task.tool_use_id ? t(lang, 'view_process')
+    : task.type === 'agent' && !task.can_stop ? t(lang, 'agent_summary') : t(lang, 'view_task_output');
+  const stopHint = t(lang, stopping ? 'task_stopping' : 'stop_background_task');
   const title = [
     task.id,
     task.execution ? t(lang, `task_execution_${task.execution}`) : '',
@@ -747,18 +602,23 @@ function AgentTaskRow({ lang, task, onView, onStop, stopping }: {
   ].filter(Boolean).join(' · ');
 
   return (
-    <div className="as-host w-[calc(100%_+_1rem)] flex items-center gap-1.5 -mx-2 pl-4 pr-2 py-1 rounded-lg text-xs transition-colors glass-option-hover"
-      title={`${title}${task.summary ? `\n${task.summary}` : ''}`}>
+    <div className={`as-host flex items-center gap-1.5 rounded-lg text-xs transition-colors glass-option-hover ${
+      preview ? 'px-2 py-1.5' : 'w-[calc(100%_+_1rem)] -mx-2 pl-4 pr-2 py-1'
+    }`} title={`${title}${task.summary ? `\n${task.summary}` : ''}`}>
       <button
         type="button"
-        onClick={() => { if (viewable) onView(task.id); }}
-        aria-disabled={!viewable}
-        className={`flex flex-1 min-w-0 items-center gap-1.5 py-0.5 text-left ${viewable ? 'cursor-pointer' : 'cursor-default'}`}
+        onClick={() => onView(task)}
+        className="flex flex-1 min-w-0 items-center gap-1.5 py-0.5 text-left rounded-md focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
       >
         <AgentTypeIcon type={task.type} className="w-3.5 h-3.5 shrink-0 text-primary" />
-        <AutoScrollText trigger="parent" className="text-content-primary font-medium flex-1 min-w-0 text-left">
-          {task.title}
-        </AutoScrollText>
+        <span className="flex-1 min-w-0">
+          <AutoScrollText trigger="parent" className="text-content-primary font-medium">{task.title}</AutoScrollText>
+          {preview && (
+            <span className="mt-0.5 block truncate text-[11px] text-content-secondary">
+              {task.id} · {viewHint}
+            </span>
+          )}
+        </span>
       </button>
       {!task.can_stop && (
         <span className={`shrink-0 min-w-[48px] text-center text-[10px] bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium ${status.cls}`}>
@@ -767,151 +627,168 @@ function AgentTaskRow({ lang, task, onView, onStop, stopping }: {
       )}
       {task.can_stop && (
         <button
+          type="button"
           onClick={(e) => { e.stopPropagation(); onStop(task.id); }}
           disabled={stopping}
-          title={t(lang, 'stop_background_task')}
-          aria-label={t(lang, 'stop_background_task')}
-          className="shrink-0 rounded-md p-1 text-danger transition-colors hover:bg-danger/10 disabled:opacity-40 disabled:cursor-wait cursor-pointer"
+          title={stopHint}
+          aria-label={`${stopHint} · ${task.title}`}
+          className={`shrink-0 rounded-md text-danger transition-colors hover:bg-danger/10 focus-visible:ring-2 focus-visible:ring-danger disabled:opacity-50 disabled:cursor-wait cursor-pointer ${preview ? 'p-2' : 'p-1'}`}
         >
-          <StopIcon className="w-2.5 h-2.5" />
+          {stopping ? <SpinnerIcon className="w-2.5 h-2.5 animate-spin" /> : <StopIcon className="w-2.5 h-2.5" />}
         </button>
       )}
     </div>
   );
 }
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
+/**
+ * 右栏折叠窄条里的线性图标按钮
+ *
+ * 无背景、无边框，悬停时浮现浅色底。圆角 12px 与窄条 16px 外角同心
+ * （16 = 12 + 4px 内边距），按钮间距同为首尾一致的 4px。
+ */
+const DOCK_BUTTON = 'relative w-8 h-8 shrink-0 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-primary transition-colors cursor-pointer';
+
+/**
+ * 后台运行入口与任务预览
+ *
+ * 打开时刷新当前会话快照，后续沿用会话的任务推送与轮询。查看过程时关闭浮层，
+ * 终止任务则保留浮层，等待回执更新列表，最后一项结束后显示空态。
+ *
+ * @param props - 当前会话的任务快照、终止状态与操作回调
+ * @returns 常驻按钮和锚定在折叠窄条旁的任务列表
+ */
+function BackgroundTaskPreview({
+  lang, agentTasks, onRequestAgentTasks, onViewAgentTask, onStopAgentTask, stoppingTaskIds,
+}: AgentTaskProps) {
+  const [open, setOpen] = useState(false);
+  // 打开后等待本会话的新快照：切换会话时缓存为空，不能把「尚未返回」当成「没有任务」
+  const [refreshing, setRefreshing] = useState(false);
+  const panelId = useId();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const snapshotRef = useRef(agentTasks);
+  const refreshTimerRef = useRef(0);
+  // can_stop 也包含等待中的任务；徽标和列表仅统计已开始执行的后台任务。
+  const running = agentTasks.filter((task) =>
+    task.execution === 'background' && task.status === 'running' && task.can_stop === true,
+  );
+  const label = t(lang, 'background_running');
+  const title = running.length ? `${label} (${running.length})` : label;
+
+  // 新快照到达（引用变化）或超时兜底后结束加载态，避免断连时一直转圈
+  useEffect(() => {
+    if (agentTasks === snapshotRef.current) return;
+    snapshotRef.current = agentTasks;
+    setRefreshing(false);
+    window.clearTimeout(refreshTimerRef.current);
+  }, [agentTasks]);
+  useEffect(() => () => window.clearTimeout(refreshTimerRef.current), []);
+
+  // 按钮与浮层同属一个容器，点击任务行和终止按钮不会触发外部关闭。
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (event: Event) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      if (wrapRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+      setOpen(false);
+    };
+    document.addEventListener('pointerdown', onOutside, true);
+    document.addEventListener('focusin', onOutside);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onOutside, true);
+      document.removeEventListener('focusin', onOutside);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={wrapRef}>
+      <button ref={triggerRef} type="button" title={title} aria-label={title}
+        aria-expanded={open} aria-controls={open ? panelId : undefined}
+        onClick={() => {
+          if (open) {
+            setOpen(false);
+            return;
+          }
+          // 每次展开都刷新一次，并进入加载态直到快照返回
+          setRefreshing(true);
+          onRequestAgentTasks();
+          window.clearTimeout(refreshTimerRef.current);
+          refreshTimerRef.current = window.setTimeout(() => setRefreshing(false), 4000);
+          setOpen(true);
+        }}
+        className={`${DOCK_BUTTON} ${running.length ? 'task-section-running' : ''} ${open ? 'bg-surface-hover text-primary' : ''}`}>
+        <TerminalIcon className="w-[15px] h-[15px]" />
+        {running.length > 0 && (
+          <span className="absolute right-0 top-0 z-10 min-w-[14px] h-[14px] px-0.5 rounded-full bg-surface-card-alt border border-border-medium text-content-primary text-[9px] font-bold flex items-center justify-center tabular-nums">
+            {running.length}
+          </span>
+        )}
+      </button>
+      {/* 窄条位于聊天滚动区外，浮层对齐窄条上沿，不占布局宽度 */}
+      {open && (
+        <section id={panelId} aria-label={label}
+          className="absolute right-full top-0 mr-2 w-[300px] max-w-[calc(100vw-72px)] rounded-2xl border border-border-medium bg-surface-card-alt shadow-card animate-fade">
+          <h3 className="flex items-center gap-2 px-4 py-3 text-[13px] font-semibold text-content-primary border-b border-border-light">
+            {label}
+            {running.length > 0 && <span className="text-xs text-primary tabular-nums">{running.length}</span>}
+          </h3>
+          {/* 有缓存数据时直接展示，只有「无数据」才区分加载中与确认空态 */}
+          {running.length === 0 ? (
+            <p role="status" className="px-4 py-4 text-xs text-content-secondary">
+              {refreshing ? t(lang, 'loading') : t(lang, 'no_running_background_tasks')}
+            </p>
+          ) : (
+            <div className="max-h-[50vh] overflow-y-auto overscroll-contain p-1.5">
+              {running.map((task) => (
+                <AgentTaskRow key={task.id} lang={lang} task={task} preview
+                  onView={(item) => { setOpen(false); onViewAgentTask(item); }}
+                  onStop={onStopAgentTask} stopping={stoppingTaskIds?.includes(task.id)} />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
 }
 
 /**
- * 顶部右侧控制按钮组（右栏折叠态的替代承载）
+ * 右栏折叠窄条按钮组
  *
- * 原折叠态在右边缘显示一个 12px 窄条；现优化为在聊天区顶部右侧纵向排布三个按钮：
- * - 展开按钮：点击展开/收起右栏
- * - 主题按钮：循环切换浅色/深色/跟随系统
- * - 上下文占比：以百分数展示上下文窗口使用量（点击展开右栏查看明细）
- *
- * 定位：absolute top，悬浮于聊天列右侧 40px 常驻预留带内（sm+ 下为 4px
- * 外边距 + 8px 滚动条槽 + 28px 右内边距，与左侧轮次导航条等宽对称；主视图
- * 滚动条贴列缘渲染，按钮组经 scrollbar-track 的 132px 顶部留空与滑块避让，
- * 避免被遮挡）。
- *
- * @param props.lang - 当前 UI 语言
- * @param props.status - 后端状态（读 context_window / context_tokens）
- * @param props.onToggle - 折叠/展开切换回调
+ * @param props - 区块栏展开、主题、后台任务与可选的预览恢复操作
+ * @param props.sessionId - 会话切换时仅重置任务浮层，不重挂主题按钮
+ * @returns 竖排的图标按钮组
  */
 export function RightPanelControls({
-  lang, status, onToggle, showPreviewRestore, onRestorePreview,
-  backgroundTaskCount = 0, onOpenBackgroundTasks,
-}: {
-  lang: UiLanguage;
-  status: Record<string, unknown>;
-  onToggle: () => void;
-  /** 活跃会话正在运行的后台任务数（>0 时显示入口） */
-  backgroundTaskCount?: number;
-  /** 打开右栏并定位智能体与任务区块 */
-  onOpenBackgroundTasks?: () => void;
-  /** 预览列收起中：按钮组首位显示恢复入口 */
+  sessionId, onExpand, showPreviewRestore, onRestorePreview, ...taskProps
+}: AgentTaskProps & {
+  sessionId: string | null;
+  onExpand: () => void;
   showPreviewRestore?: boolean;
   onRestorePreview?: () => void;
 }) {
-  const { theme, toggleTheme } = useTheme();
-  const themeLabels: Record<Theme, string> = {
-    light: t(lang, 'theme_light'),
-    dark: t(lang, 'theme_dark'),
-    system: t(lang, 'theme_system'),
-  };
-  const themeTitle = themeLabels[theme];
-  // 上下文使用量
-  const contextWindow = Number(status?.context_window ?? 0);
-  const contextTokens = Number(status?.context_tokens ?? 0);
-  const contextPercent = contextWindow > 0 ? Math.min(100, Math.round(contextTokens * 1000 / contextWindow) / 10) : 0;
-  // 占比文字颜色随用量变化（与右栏进度条的 bg-primary/bg-warning/bg-danger 色值一致）
-  const usageColor = contextPercent >= 95 ? '#d45b5b' : contextPercent >= 80 ? '#e8a84c' : '#2a9d99';
-  const usageTitle = contextWindow > 0
-    ? `${t(lang, 'context_window')}: ${contextPercent.toFixed(1)}% (${formatTokens(contextTokens)}/${formatTokens(contextWindow)})`
-    : t(lang, 'context_window');
+  const { lang } = taskProps;
 
   return (
-    <div className="absolute top-3 right-[20px] z-20 flex flex-col items-center gap-2 select-none">
-      {/* 恢复预览列（收起中的 tab 与浏览器全部保活） */}
+    <>
       {showPreviewRestore && onRestorePreview && (
-        <button
-          onClick={onRestorePreview}
-          title={t(lang, 'preview_restore')}
-          aria-label={t(lang, 'preview_restore')}
-          className="w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-primary transition-colors cursor-pointer"
-        >
+        <button onClick={onRestorePreview} title={t(lang, 'preview_restore')} aria-label={t(lang, 'preview_restore')}
+          className={DOCK_BUTTON}>
           <MaximizeIcon className="w-[15px] h-[15px]" />
         </button>
       )}
-      {/* 展开/收起右栏 */}
-      <button
-        onClick={onToggle}
-        title={t(lang, 'expand_panel')}
-        aria-label={t(lang, 'expand_panel')}
-        className="w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-content-primary transition-colors cursor-pointer"
-      >
-        {/* 上级仅在折叠态渲染本按钮组，始终表示"展开右栏"（面板图标竖条在右） */}
+      <button onClick={onExpand} title={t(lang, 'expand_panel')} aria-label={t(lang, 'expand_panel')}
+        className={DOCK_BUTTON}>
         <PanelRightIcon className="w-[15px] h-[15px]" />
       </button>
-
-      {/* 主题切换（三态循环：浅色→深色→跟随系统→浅色） */}
-      <button
-        onClick={toggleTheme}
-        title={`${t(lang, 'theme')}: ${themeTitle}`}
-        aria-label={themeTitle}
-        className="w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-content-primary transition-colors cursor-pointer"
-      >
-        {theme === 'light' && (
-          /* 太阳图标（当前浅色，点击切换到深色） */
-          <SunIcon className="w-[15px] h-[15px]" />
-        )}
-        {theme === 'dark' && (
-          /* 月亮图标（当前深色，点击切换到跟随系统） */
-          <MoonIcon className="w-[15px] h-[15px]" />
-        )}
-        {theme === 'system' && (
-          /* 显示器图标（当前跟随系统，点击切换到浅色） */
-          <MonitorIcon className="w-[15px] h-[15px]" />
-        )}
-      </button>
-
-      {/* 上下文用量占比（环形饼状图，点击展开右栏查看明细） */}
-      <button
-        onClick={onToggle}
-        title={usageTitle}
-        aria-label={usageTitle}
-        className="w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-content-primary transition-colors cursor-pointer"
-      >
-        <svg width="15" height="15" viewBox="0 0 30 30" aria-hidden="true">
-          {/* 轨道圆 */}
-          <circle cx="15" cy="15" r="11.5" fill="none" stroke="currentColor" strokeOpacity="0.15" strokeWidth="4" />
-          {/* 用量弧（从 12 点方向顺时针；0% 不渲染避免 round cap 残点，
-              上限 99.5% 周长避免 100% 时两端 cap 在接缝处重叠加粗） */}
-          {contextPercent > 0 && (
-            <circle
-              cx="15" cy="15" r="11.5" fill="none" stroke={usageColor} strokeWidth="4" strokeLinecap="round"
-              transform="rotate(-90 15 15)"
-              strokeDasharray={`${Math.min(contextPercent, 99.5) / 100 * 2 * Math.PI * 11.5} ${2 * Math.PI * 11.5}`}
-            />
-          )}
-        </svg>
-      </button>
-      {backgroundTaskCount > 0 && (
-        <button onClick={onOpenBackgroundTasks}
-          title={`${t(lang, 'background_running')} (${backgroundTaskCount})`}
-          aria-label={`${t(lang, 'background_running')} (${backgroundTaskCount})`}
-          className="task-section-running relative w-8 h-8 flex items-center justify-center rounded-full glass-surface text-content-secondary glass-option-hover hover:text-content-primary transition-colors cursor-pointer">
-          <TerminalIcon className="w-[15px] h-[15px]" />
-          <span className="absolute -right-0.5 -top-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-surface-card-alt border border-border-medium text-content-secondary text-[8px] font-bold flex items-center justify-center tabular-nums">
-            {backgroundTaskCount}
-          </span>
-        </button>
-      )}
-    </div>
+      <ThemeButton lang={lang} variant="icon" />
+      <BackgroundTaskPreview key={sessionId} {...taskProps} />
+    </>
   );
 }

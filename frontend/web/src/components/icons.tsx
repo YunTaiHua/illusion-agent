@@ -7,8 +7,8 @@
  * - FolderClosedIcon / FolderOpenIcon：目录项的折叠/展开双图标
  *   （展开为打开文件夹、折叠为关闭文件夹）
  * - PanelLeftIcon / PanelRightIcon：左/右栏的折叠/展开面板图标
- * - ChartBarIcon：用量 tab 条形图；LayersIcon：区块 tab 层叠菱形
- * - CpuIcon / FolderOutlineIcon / SparkleIcon / GitBranchIcon / LayersIcon /
+ * - ContextRingIcon：输入框工具行的上下文用量圆环
+ * - CpuIcon / FolderOutlineIcon / SparkleIcon / GitBranchIcon /
  *   SunIcon / MoonIcon / MonitorIcon / ListChecksIcon：描边风格字形
  *   线宽按 viewBox 折算对齐插件基准（16 viewBox=1.4；24 viewBox=2.1；
  *   256 viewBox=22.5），14px 显示下视觉等宽
@@ -54,7 +54,7 @@ export function FolderClosedIcon({ className }: { className?: string }) {
  *
  * 用于左栏的折叠/展开按钮：
  * - 展开态点击收起左栏（竖条在左侧，语义=左侧面板）；
- * - 折叠态浮出按钮点击展开左栏（同一图标）。
+ * - 折叠态点击窄栏顶部按钮展开左栏（同一图标）。
  */
 export function PanelLeftIcon({ className }: { className?: string }) {
   return (
@@ -80,18 +80,21 @@ export function PanelRightIcon({ className }: { className?: string }) {
 }
 
 /**
- * 条形图图标（lucide bar-chart 描边风格）。
+ * 上下文用量圆环（从 12 点方向顺时针绘制）
  *
- * 轴线 + 三根由低到高的竖柱，留白描边。
- * stroke 2.1 为 24 viewBox 折算值（=1.4×24/16），14px 显示下与插件图标等宽。
+ * @param props.percent - 窗口使用百分比，范围 0 到 100
+ * @param props.color - 用量弧颜色，与浮层进度条共用
+ * @returns 带底轨的圆环图标
  */
-export function ChartBarIcon({ className }: { className?: string }) {
+export function ContextRingIcon({ percent, color }: { percent: number; color: string }) {
   return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-      {/* 坐标轴 */}
-      <path d="M3 3v18h18" />
-      {/* 三根竖柱（高度递增） */}
-      <path d="M8 17v-5M13 17V7M18 17v-8" />
+    <svg width="18" height="18" viewBox="0 0 30 30" fill="none" strokeWidth="4" aria-hidden="true">
+      <circle cx="15" cy="15" r="11.5" stroke="currentColor" strokeOpacity="0.15" />
+      {/* 周长归一化为 100；零用量时隐藏弧，满环时略留接缝，避免圆形端点叠粗 */}
+      {percent > 0 && (
+        <circle cx="15" cy="15" r="11.5" stroke={color} strokeLinecap="round" transform="rotate(-90 15 15)"
+          pathLength="100" strokeDasharray={`${Math.min(percent, 99.5)} 100`} />
+      )}
     </svg>
   );
 }
@@ -306,20 +309,6 @@ export function RulesIcon({ className }: { className?: string }) {
   );
 }
 
-/** 区块视图（lucide layers 三段层叠菱形，用量/区块 tab 切换用） */
-export function LayersIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-      {/* 顶层 */}
-      <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
-      {/* 中层 */}
-      <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
-      {/* 底层 */}
-      <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
-    </svg>
-  );
-}
-
 /** 主题：浅色（太阳） */
 export function SunIcon({ className }: { className?: string }) {
   return (
@@ -405,6 +394,32 @@ export function GearIcon({ className }: { className?: string }) {
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="12" cy="12" r="3" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
+/** 权限模式（盾牌，lucide shield 描边风格） */
+export function ShieldIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+    </svg>
+  );
+}
+
+/** 思考强度（大脑，lucide brain 描边风格：左右半球 + 中央沟回） */
+export function BrainIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+      <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+      <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+      <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+      <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+      <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+      <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+      <path d="M6 18a4 4 0 0 1-1.967-.516" />
+      <path d="M19.967 17.484A4 4 0 0 1 18 18" />
     </svg>
   );
 }

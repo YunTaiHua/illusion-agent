@@ -10,17 +10,17 @@
  * 仅渲染下拉（不持有卡片表面、不包含发送按钮）。
  *
  * 窄态（PromptInput 测量到工具行空间不足，经 CompactToolsContext 通知）：
- * 目录 / Mode / Model / Effort 合并进单个按钮，点开后在浮层里原样呈现
- * 这几个控件——每个控件保持各自原有的下拉行为，仅收起外层浮层。
+ * 目录 / Mode / Model / Effort 由文字胶囊收成四个等宽的线性图标按钮，
+ * 各自的下拉行为与面板宽度规则保持不变。
  *
  * @module Toolbar
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import { useCompactTools } from '../hooks/useCompactTools';
 import WorkspacePicker, { type WorkspacePickerData } from './WorkspacePicker';
-import { ChevronDownIcon, GearIcon } from './icons';
+import { BrainIcon, CpuIcon, ShieldIcon } from './icons';
 
 /**
  * 选项类型
@@ -43,11 +43,11 @@ interface ToolbarProps {
   onRequestModels: () => void;
   /** 模型是否正在切换中（用于显示加载动画） */
   modelSwitching?: boolean;
-  /** 当前展开的唯一下拉标识（mode/model/effort），null 表示全部收起；与 PromptInput 的 plus/ws 互斥 */
+  /** 当前展开的唯一下拉标识（ws/mode/model/effort），与输入区的 plus/usage 互斥 */
   activeMenu: string | null;
   /** 下拉展开/收起回调（打开时传 key，收起时传 null），用于跨组件互斥收起 */
   onMenuOpen: (key: string | null) => void;
-  /** 目录选择数据（欢迎态显示：宽屏为独立按钮，窄态并入合并浮层） */
+  /** 目录选择数据（欢迎态显示；窄态收成图标按钮） */
   workspace?: WorkspacePickerData;
   /** 是否显示目录入口（欢迎界面且尚未选定工作区时由上层传 true） */
   showWorkspace?: boolean;
@@ -82,21 +82,19 @@ const MODE_ENUM_VALUES = ['default', 'plan', 'full_auto', 'yolo'];
  * @param props.open - 是否展开（受控）
  * @param props.onOpenChange - 展开状态变更回调
  */
-function Dropdown({ value, matchValue, placeholder, options, onChange, onOpen, loading, title, open, onOpenChange, displayMaxWidth, labelOverride, menuPlacement, buttonClassName }: {
+function Dropdown({ value, matchValue, placeholder, options, onChange, onOpen, loading, title, open, onOpenChange, displayMaxWidth, icon, iconOnly }: {
   value: string; matchValue?: string; placeholder?: string; options: Option[];
   onChange: (v: string) => void; onOpen?: () => void; loading?: boolean; title?: string;
   open: boolean; onOpenChange: (open: boolean) => void;
   /** 触发按钮显示文本的最大宽度（超出省略号截断）；不传则不限制（短固定文案不需要截断） */
   displayMaxWidth?: string;
-  /** 触发器显示文本覆盖：窄态合并浮层内显示功能名（mode/model/effort）而非当前值 */
-  labelOverride?: string;
-  /** 面板展开方向：'panel-right' 时贴在浮层右侧、与浮层底部对齐（相对浮层定位） */
-  menuPlacement?: 'panel-right';
-  /** 触发器附加类：窄态下固定宽度、文本居中 */
-  buttonClassName?: string;
+  /** 窄态图标按钮的线性图标（与当前值二选一显示） */
+  icon?: React.ReactNode;
+  /** 仅显示图标（窄态工具行）：按钮收成正方形，当前值落在悬浮提示里 */
+  iconOnly?: boolean;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
-  const displayValue = labelOverride ?? (value || placeholder || '-');
+  const displayValue = value || placeholder || '-';
   const match = matchValue !== undefined ? matchValue : value;
   // 选中项：优先后端标记的 active，否则按匹配值比对（大小写不敏感）
   const isActive = (opt: Option) =>
@@ -116,17 +114,21 @@ function Dropdown({ value, matchValue, placeholder, options, onChange, onOpen, l
   }, [open, onOpenChange]);
 
   return (
-    <div ref={wrapRef} className={`select-none min-w-0 ${menuPlacement ? '' : 'relative'}`} onBlur={(e) => { if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) { onOpenChange(false); } }}>
-      <button title={labelOverride ?? displayValue} onClick={() => { if (!open && onOpen) onOpen(); onOpenChange(!open); }}
-        className={`pill-badge flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-full cursor-pointer transition-colors min-w-0 ${open ? 'text-primary' : 'text-content-secondary hover:text-content-primary'} ${buttonClassName ?? ''}`}
+    <div ref={wrapRef} className="select-none min-w-0 relative" onBlur={(e) => { if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) { onOpenChange(false); } }}>
+      {/* 图标态只显示当前值，悬浮与读屏靠「功能名: 当前值」区分四个控件 */}
+      <button title={iconOnly && title ? `${title}: ${displayValue}` : displayValue}
+        aria-haspopup="listbox" onClick={() => { if (!open && onOpen) onOpen(); onOpenChange(!open); }}
+        className={`pill-badge flex items-center text-sm rounded-full cursor-pointer transition-colors min-w-0 ${iconOnly ? 'w-8 h-8 justify-center' : 'gap-1.5 px-3 py-1.5'} ${open ? 'text-primary' : 'text-content-secondary hover:text-content-primary'}`}
         style={{ borderColor: 'var(--border-medium)' }}>
         {loading ? (
           <svg className="animate-spin w-3.5 h-3.5 text-primary flex-shrink-0" viewBox="0 0 24 24" fill="none">
             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
           </svg>
+        ) : iconOnly ? (
+          icon
         ) : (
-          <span className={`truncate ${!value && !labelOverride ? 'text-content-disabled' : ''}`}
+          <span className={`truncate ${!value ? 'text-content-disabled' : ''}`}
             style={displayMaxWidth ? { maxWidth: displayMaxWidth } : undefined}>
             {displayValue}
           </span>
@@ -134,7 +136,7 @@ function Dropdown({ value, matchValue, placeholder, options, onChange, onOpen, l
       </button>
       {open && (
         <div
-          className={`absolute bg-surface-card-alt border border-border-medium rounded-2xl z-20 p-1 max-h-[40vh] overflow-y-auto dropdown-scroll dropdown-panel ${menuPlacement === 'panel-right' ? 'left-full ml-2 bottom-0 w-[180px]' : 'left-0 bottom-full mb-1 min-w-[160px] max-w-[320px]'}`}
+          className="absolute left-0 bottom-full mb-1 min-w-[160px] max-w-[320px] bg-surface-card-alt border border-border-medium rounded-2xl z-20 p-1 max-h-[40vh] overflow-y-auto dropdown-scroll dropdown-panel"
         >
           {title && <div className="px-3 py-1.5 text-[10px] text-content-disabled font-semibold uppercase tracking-widest border-b border-border-light mb-1 text-center">{title}</div>}
           {options.map((opt) => {
@@ -161,29 +163,6 @@ function Dropdown({ value, matchValue, placeholder, options, onChange, onOpen, l
 
 export default function Toolbar({ lang, status, modelOptions, onSetSetting, onRequestModels, modelSwitching, activeMenu, onMenuOpen, workspace, showWorkspace }: ToolbarProps) {
   const compact = useCompactTools();
-  /** 窄态合并浮层展开状态：独立于 activeMenu（内部各控件仍按 activeMenu 互斥） */
-  const [toolsOpen, setToolsOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  // 与 + 号快捷指令菜单互斥：快捷菜单打开时收起合并浮层
-  useEffect(() => {
-    if (activeMenu === 'plus') setToolsOpen(false);
-  }, [activeMenu]);
-
-  // 回到宽态时收起合并浮层，避免窄→宽→窄切换后浮层残留
-  useEffect(() => {
-    if (!compact) setToolsOpen(false);
-  }, [compact]);
-
-  // 点击合并浮层外部时收起（浮层内各控件的点击不触发）
-  useEffect(() => {
-    if (!toolsOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setToolsOpen(false);
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [toolsOpen]);
 
   // 权限模式选项为前端静态常量（固定枚举，无需从后端拉取）
   const modeOptions = useMemo(() => [
@@ -219,62 +198,29 @@ export default function Toolbar({ lang, status, modelOptions, onSetSetting, onRe
   // 模型选项来自后端 web_models 推送，空时仅显示当前值
   const modelOpts = modelOptions.length > 0 ? modelOptions : [{ value: currentModel, label: currentModel, active: true }];
 
-  // 窄态下各控件统一显示功能名、纵向等宽排列；下拉面板贴在合并浮层右侧，
-  // 且统一与浮层底部对齐（相对浮层定位，见 Dropdown 的 menuPlacement）
-  const compactButtonCls = compact ? 'w-full justify-center !text-[13px]' : undefined;
-  const compactMenuPlacement: 'panel-right' | undefined = compact ? 'panel-right' : undefined;
+  // 窄态下每个控件换成线性图标；图标本身描述功能，当前值留在悬浮提示里
+  const iconOnly = compact;
 
-  // 目录入口（欢迎态）：宽态独立显示，窄态并入合并浮层
+  // 目录入口（欢迎态）：宽态独立显示，窄态收成图标按钮
   const workspacePicker = showWorkspace && workspace ? (
     <WorkspacePicker
       lang={lang}
       data={workspace}
       open={activeMenu === 'ws'}
       onOpenChange={(o) => onMenuOpen(o ? 'ws' : null)}
-      labelOverride={compact ? t(lang, 'tools_directory') : undefined}
-      menuPlacement={compactMenuPlacement}
-      buttonClassName={compactButtonCls}
+      iconOnly={iconOnly}
     />
   ) : null;
 
   const modeDropdown = (
-    <Dropdown value={currentMode} matchValue={currentModeEnum} title="Mode" options={modeOptions} onChange={(v) => onSetSetting('permission_mode', v)} open={activeMenu === 'mode'} onOpenChange={(o) => onMenuOpen(o ? 'mode' : null)} labelOverride={compact ? t(lang, 'tools_mode') : undefined} menuPlacement={compactMenuPlacement} buttonClassName={compactButtonCls} />
+    <Dropdown value={currentMode} matchValue={currentModeEnum} title="Mode" options={modeOptions} onChange={(v) => onSetSetting('permission_mode', v)} open={activeMenu === 'mode'} onOpenChange={(o) => onMenuOpen(o ? 'mode' : null)} icon={<ShieldIcon className="w-3.5 h-3.5" />} iconOnly={iconOnly} />
   );
   const modelDropdown = (
-    <Dropdown value={currentModelLabel} matchValue={currentModel} title="Model" placeholder="Model" options={modelOpts} onChange={(v) => onSetSetting('model', v)} onOpen={onRequestModels} loading={modelSwitching} open={activeMenu === 'model'} onOpenChange={(o) => onMenuOpen(o ? 'model' : null)} displayMaxWidth={compact ? undefined : '200px'} labelOverride={compact ? t(lang, 'tools_model') : undefined} menuPlacement={compactMenuPlacement} buttonClassName={compactButtonCls} />
+    <Dropdown value={currentModelLabel} matchValue={currentModel} title="Model" placeholder="Model" options={modelOpts} onChange={(v) => onSetSetting('model', v)} onOpen={onRequestModels} loading={modelSwitching} open={activeMenu === 'model'} onOpenChange={(o) => onMenuOpen(o ? 'model' : null)} displayMaxWidth={compact ? undefined : '200px'} icon={<CpuIcon className="w-3.5 h-3.5" />} iconOnly={iconOnly} />
   );
   const effortDropdown = (
-    <Dropdown value={currentEffortLabel} matchValue={currentEffort} title="Effort" placeholder={t(lang, 'effort_default')} options={effortOpts} onChange={(v) => onSetSetting('effort', v)} open={activeMenu === 'effort'} onOpenChange={(o) => onMenuOpen(o ? 'effort' : null)} labelOverride={compact ? t(lang, 'tools_effort') : undefined} menuPlacement={compactMenuPlacement} buttonClassName={compactButtonCls} />
+    <Dropdown value={currentEffortLabel} matchValue={currentEffort} title="Effort" placeholder={t(lang, 'effort_default')} options={effortOpts} onChange={(v) => onSetSetting('effort', v)} open={activeMenu === 'effort'} onOpenChange={(o) => onMenuOpen(o ? 'effort' : null)} icon={<BrainIcon className="w-3.5 h-3.5" />} iconOnly={iconOnly} />
   );
-
-  // 窄态：目录 / Mode / Model / Effort 合并为单个按钮；点开后的浮层里
-  // 原样呈现这几个控件——点击时各自弹出原有下拉，仅外层浮层保持展开
-  if (compact) {
-    return (
-      <div ref={wrapRef} className="relative min-w-0">
-        <button
-          onClick={() => { setToolsOpen((v) => !v); onMenuOpen(null); }}
-          title={[currentMode, currentModelLabel, currentEffortLabel].filter(Boolean).join(' · ')}
-          aria-label={[currentMode, currentModelLabel, currentEffortLabel].filter(Boolean).join(' · ')}
-          aria-expanded={toolsOpen}
-          className={`pill-badge flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-full cursor-pointer transition-colors min-w-0 ${toolsOpen ? 'text-primary' : 'text-content-secondary hover:text-content-primary'}`}
-          style={{ borderColor: 'var(--border-medium)' }}
-        >
-          <GearIcon className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate max-w-[140px]">{currentModelLabel || currentMode}</span>
-          <ChevronDownIcon className={`w-3 h-3 shrink-0 transition-transform ${toolsOpen ? 'rotate-180' : ''}`} />
-        </button>
-        {toolsOpen && (
-          <div className="absolute bottom-full left-0 mb-1 bg-surface-card-alt border border-border-medium rounded-2xl z-20 p-1.5 flex flex-col gap-1.5 w-[140px]">
-            {workspacePicker}
-            {modeDropdown}
-            {modelDropdown}
-            {effortDropdown}
-          </div>
-        )}
-      </div>
-    );
-  }
 
   return (
     <div className="flex items-center gap-2 min-w-0 select-none">
