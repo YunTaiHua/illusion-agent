@@ -101,3 +101,37 @@ async def test_pending_task_output_is_not_empty(tmp_path, monkeypatch):
     )
     assert "Status: pending" in result.output
     assert "not started" in result.output
+
+
+@pytest.mark.asyncio
+async def test_task_output_report_marks_truncated_shell_output(tmp_path: Path, monkeypatch):
+    """task_output_report.truncated：只保留尾部时如实标记（右栏任务卡片提示）"""
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    manager = get_task_manager()
+    record = await manager.create_shell_task(
+        description="big output",
+        cwd=str(tmp_path),
+        command="printf 'abcdefghij'",
+    )
+    await asyncio.wait_for(manager._waiters[record.id], timeout=5)  # type: ignore[attr-defined]
+
+    small = manager.task_output_report(record.id, max_bytes=4)
+    assert small["truncated"] is True
+    assert small["output"].endswith("ghij")
+    assert small["command"] == "printf 'abcdefghij'"
+
+    full = manager.task_output_report(record.id, max_bytes=4096)
+    assert full["truncated"] is False
+    assert "abcdefghij" in full["output"]
+
+
+@pytest.mark.asyncio
+async def test_task_output_report_marks_truncated_in_memory_result(tmp_path: Path, monkeypatch):
+    """进程内 agent 结果按字节判断截断"""
+    monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+    manager = get_task_manager()
+    record = manager.register_in_process_agent_task(description="review", cwd=tmp_path)
+    manager.complete_in_process_agent(record.id, success=True, result="x" * 100)
+
+    assert manager.task_output_report(record.id, max_bytes=50)["truncated"] is True
+    assert manager.task_output_report(record.id, max_bytes=4096)["truncated"] is False

@@ -57,6 +57,8 @@ async def test_agent_foreground_returns_tool_result():
     ctx, _ = _ctx(messages)
     result = await agent_handler(tool_use_id, ctx)
     assert result.message == "前台 agent 的最终回复"
+    # 真实输出按原样返回（registry 跳过 Usage 追加与本地化）
+    assert result.raw_output is True
 
 
 @pytest.mark.asyncio
@@ -119,6 +121,7 @@ async def test_agent_background_returns_notification_result():
     ctx, _ = _ctx(messages)
     result = await agent_handler(task_id, ctx)
     assert result.message == "这是 agent 的最终摘要回复"
+    assert result.raw_output is True
 
 
 @pytest.mark.asyncio
@@ -162,6 +165,34 @@ async def test_agent_background_empty_result_returns_hint():
     ctx, _ = _ctx(messages)
     result = await agent_handler(task_id, ctx)
     assert result.message == f"Agent '{task_id}' has no captured output."
+    # 兜底提示仍走常规本地化（不能被打上 raw_output）
+    assert result.raw_output is False
+
+
+@pytest.mark.asyncio
+async def test_agent_foreground_nonstandard_tool_id():
+    """provider 工具调用 ID 可含 `-`（如 Call-A）：不得被日志路径校验误拒。"""
+    tool_use_id = "Call-A"
+    messages = [
+        ConversationMessage(role="assistant", content=[
+            ToolUseBlock(id=tool_use_id, name="agent", input={"description": "非标准 id"}),
+        ]),
+        ConversationMessage(role="user", content=[
+            ToolResultBlock(tool_use_id=tool_use_id, content="非标准 id 的前台回复"),
+        ]),
+    ]
+    ctx, _ = _ctx(messages)
+    result = await agent_handler(tool_use_id, ctx)
+    assert result.message == "非标准 id 的前台回复"
+
+
+@pytest.mark.asyncio
+async def test_agent_invalid_task_id_rejected():
+    """伪造任务 ID（路径片段）不得进入日志路径拼接。"""
+    ctx, _ = _ctx()
+    result = await agent_handler("../../secret", ctx)
+    assert "No task found with id" in (result.message or "")
+    assert result.raw_output is False
 
 
 @pytest.mark.asyncio

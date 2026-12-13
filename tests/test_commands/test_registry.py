@@ -798,3 +798,32 @@ async def test_render_command_result_no_usage_when_none(tmp_path: Path):
     )
     assert len(emitted) == 1
     assert "Usage:" not in emitted[0][0]
+
+
+@pytest.mark.asyncio
+async def test_localized_handler_skips_usage_and_translation_for_raw_output(tmp_path: Path):
+    """raw_output：任务/智能体原样输出不加 Usage，也不走逐行本地化"""
+    from illusion.commands.registry import CommandRegistry, SlashCommand
+
+    registry = CommandRegistry()
+
+    async def handler(args, context):
+        del args, context
+        # 日志里常见的 "Mode: ..."/"Updated ..." 会被中文替换表误改
+        return CommandResult(message="Mode: dev\nUpdated 3 files", raw_output=True)
+
+    registry.register(SlashCommand(
+        name="dummyraw", description="raw output test", handler=handler, usage="/dummyraw",
+    ))
+    looked_up = registry.lookup("/dummyraw")
+    assert looked_up is not None
+    command, args = looked_up
+
+    context = _make_context(tmp_path)
+    context.app_state = AppStateStore(
+        AppState(model="claude-test", permission_mode="default", ui_language="zh-CN")
+    )
+    result = await command.handler(args, context)
+
+    assert result.message == "Mode: dev\nUpdated 3 files"
+    assert "Usage:" not in (result.message or "")

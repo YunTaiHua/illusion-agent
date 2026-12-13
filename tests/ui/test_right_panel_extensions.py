@@ -24,7 +24,9 @@ from illusion.services.module_toggle import (
     set_mcp_server_enabled,
 )
 from illusion.ui.web.ws_web_api import (
+    _build_task_output_payload,
     _collect_agent_tasks,
+    _collect_background_shell_commands,
     _collect_resources,
     _git_file_diff,
     _git_status_snapshot,
@@ -32,6 +34,7 @@ from illusion.ui.web.ws_web_api import (
     _parse_git_numstat,
     _parse_git_porcelain,
     _read_file_payload,
+    _read_task_log_tail,
     _resolve_within_root,
     _tree_entry_visible,
 )
@@ -428,6 +431,7 @@ class TestCollectAgentTasks:
     async def test_web_stop_uses_real_task_state_and_preserves_other_tasks(self, tmp_path, monkeypatch):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+
         from illusion.engine.query import BackgroundAgentTracker
         from illusion.tasks.manager import get_task_manager
         from illusion.ui.protocol import FrontendRequest
@@ -732,3 +736,306 @@ class TestMcpSnapshotState:
         assert row["enabled"] is False
         assert row["state"] == "disabled"
         assert row["tool_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 后台任务详情（右栏任务输出卡片数据源）
+# ---------------------------------------------------------------------------
+
+
+class TestTaskOutputPayload:
+    """_collect_background_shell_commands / _build_task_output_payload 测试"""
+
+    @staticmethod
+    def _messages(blocks_by_role: list[tuple[str, list]]) -> list:
+        from illusion.engine.messages import ConversationMessage
+
+        return [ConversationMessage(role=role, content=blocks) for role, blocks in blocks_by_role]
+
+    def test_collect_background_shell_commands(self):
+        """bash/powershell 启动回执中的 task_id 与命令参数配对"""
+        from illusion.engine.messages import ToolResultBlock, ToolUseBlock
+
+        messages = self._messages([
+            ("assistant", [ToolUseBlock(
+                id="toolu_bash", name="bash",
+                input={"command": "python -m http.server 8000", "run_in_background": True},
+            )]),
+            ("user", [ToolResultBlock(
+                tool_use_id="toolu_bash",
+                content="Command launched in background (task_id=b2f8a1c3d).\nOutput file: ...",
+            )]),
+            # 非 shell 工具的任务回执不应被误收录
+            ("assistant", [ToolUseBlock(id="toolu_agent", name="agent", input={"prompt": "x"})]),
+            ("user", [ToolResultBlock(
+                tool_use_id="toolu_agent",
+                content="Agent launched in background (task_id=a12345678).",
+            )]),
+            # 前台命令输出里偶然出现 task_id= 不应被当成后台启动命令
+            ("assistant", [ToolUseBlock(
+                id="toolu_fg", name="bash",
+                input={"command": "grep task_id= logs.txt", "run_in_background": False},
+            )]),
+            ("user", [ToolResultBlock(
+                tool_use_id="toolu_fg",
+                content="Command launched in background (task_id=bdeadbeef).",
+            )]),
+            # powershell 同款回执
+            ("assistant", [ToolUseBlock(
+                id="toolu_ps", name="powershell",
+                input={"command": "Get-Content big.log -Wait", "run_in_background": True},
+            )]),
+            ("user", [ToolResultBlock(
+                tool_use_id="toolu_ps",
+                content="Command launched in background (task_id=bp0w3r5h3).",
+            )]),
+        ])
+        assert _collect_background_shell_commands(messages) == {
+            "b2f8a1c3d": "python -m http.server 8000",
+            "bp0w3r5h3": "Get-Content big.log -Wait",
+        }
+
+    def test_history_payload_from_notification(self, tmp_path: Path, monkeypatch):
+        """非内存任务回退 transcript 通知：状态/终止原因/输出/命令均带出"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        from illusion.engine.messages import TextBlock, ToolResultBlock, ToolUseBlock
+
+        task_id = "b2f8a1c3d"
+        notification = (
+            f"<task-notification><task-id>{task_id}</task-id><status>failed</status>"
+            "<summary>run server</summary><task-name>python -m http.server · Task</task-name>"
+            "<termination-reason>nonzero_exit</termination-reason>"
+            "<result>Traceback: boom</result></task-notification>"
+        )
+        messages = self._messages([
+            ("assistant", [ToolUseBlock(
+                id="toolu_bash", name="bash",
+                input={"command": "python -m http.server 8000", "run_in_background": True},
+            )]),
+            ("user", [ToolResultBlock(
+                tool_use_id="toolu_bash",
+                content=f"Command launched in background (task_id={task_id}).",
+            )]),
+            ("user", [TextBlock(text=notification)]),
+        ])
+        session = SimpleNamespace(
+            session_id="s1",
+            engine=SimpleNamespace(messages=messages),
+        )
+
+        payload = _build_task_output_payload(session, task_id)
+        assert payload is not None
+        assert payload["source"] == "history"
+        assert payload["task_type"] == "local_bash"
+        assert payload["status"] == "failed"
+        assert payload["termination_reason"] == "nonzero_exit"
+        assert payload["output"] == "Traceback: boom"
+        assert payload["command"] == "python -m http.server 8000"
+        assert payload["truncated"] is False
+
+    def test_unknown_task_returns_none(self, tmp_path: Path, monkeypatch):
+        """不属于本会话或不存在时返回 None（前端显示未找到）"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        session = SimpleNamespace(session_id="s1", engine=SimpleNamespace(messages=[]))
+        assert _build_task_output_payload(session, "bdeadbeef") is None
+
+    def test_invalid_task_id_returns_none(self, tmp_path: Path, monkeypatch):
+        """伪造任务 ID（路径片段）不得进入日志路径拼接"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        session = SimpleNamespace(session_id="s1", engine=SimpleNamespace(messages=[]))
+        assert _build_task_output_payload(session, "../secret") is None
+        assert _build_task_output_payload(session, "a/../../b") is None
+        assert _build_task_output_payload(session, "") is None
+
+    @pytest.mark.asyncio
+    async def test_live_payload_from_manager(self, tmp_path: Path, monkeypatch):
+        """内存任务：命令/状态/退出码/task_type 直接从任务记录带出"""
+        import asyncio
+        from types import SimpleNamespace
+
+        from illusion.tasks.manager import get_task_manager
+
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        manager = get_task_manager()
+        record = await manager.create_shell_task(
+            description="live task",
+            cwd=str(tmp_path),
+            command="printf 'live-out'",
+        )
+        record.metadata["owner_session_id"] = "s-live"
+        await asyncio.wait_for(manager._waiters[record.id], timeout=5)  # type: ignore[attr-defined]
+
+        session = SimpleNamespace(session_id="s-live", engine=SimpleNamespace(messages=[]))
+        payload = _build_task_output_payload(session, record.id)
+        assert payload is not None
+        assert payload["source"] == "live"
+        assert payload["task_type"] == "local_bash"
+        assert payload["status"] == "completed"
+        assert payload["command"] == "printf 'live-out'"
+        assert payload["exit_code"] == 0
+        assert "live-out" in payload["output"]
+        assert payload["truncated"] is False
+
+    @pytest.mark.asyncio
+    async def test_live_payload_rejects_other_session(self, tmp_path: Path, monkeypatch):
+        """他人会话的任务不得通过 live 分支读取"""
+        import asyncio
+        from types import SimpleNamespace
+
+        from illusion.tasks.manager import get_task_manager
+
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        manager = get_task_manager()
+        record = await manager.create_shell_task(
+            description="private task",
+            cwd=str(tmp_path),
+            command="printf 'secret'",
+        )
+        record.metadata["owner_session_id"] = "s-owner"
+        await asyncio.wait_for(manager._waiters[record.id], timeout=5)  # type: ignore[attr-defined]
+
+        session = SimpleNamespace(session_id="s-other", engine=SimpleNamespace(messages=[]))
+        assert _build_task_output_payload(session, record.id) is None
+
+    def test_history_log_fallback_marks_truncated(self, tmp_path: Path, monkeypatch):
+        """通知缺 <result>：回退日志尾部并如实标记截断"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        from illusion.config.paths import get_tasks_dir
+        from illusion.engine.messages import TextBlock
+
+        task_id = "blogtail01"
+        (get_tasks_dir() / f"{task_id}.log").write_bytes(b"x" * 20000)
+        notification = (
+            f"<task-notification><task-id>{task_id}</task-id><status>killed</status>"
+            "<summary>big log</summary><result></result></task-notification>"
+        )
+        session = SimpleNamespace(
+            session_id="s1",
+            engine=SimpleNamespace(messages=self._messages([
+                ("user", [TextBlock(text=notification)]),
+            ])),
+        )
+
+        payload = _build_task_output_payload(session, task_id)
+        assert payload is not None
+        assert payload["truncated"] is True
+        assert payload["output"].endswith("x")
+        assert len(payload["output"]) <= 12000
+
+    def test_history_truncated_notification_result_marks_truncated(self, tmp_path: Path, monkeypatch):
+        """runtime 已按字符截断的 <result>（长度达上限）同样标记截断，不得谎报完整"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        from illusion.engine.messages import TextBlock
+
+        task_id = "bnotiftrunc"
+        notification = (
+            f"<task-notification><task-id>{task_id}</task-id><status>completed</status>"
+            f"<summary>long</summary><result>{'y' * 12000}</result></task-notification>"
+        )
+        session = SimpleNamespace(
+            session_id="s1",
+            engine=SimpleNamespace(messages=self._messages([
+                ("user", [TextBlock(text=notification)]),
+            ])),
+        )
+
+        payload = _build_task_output_payload(session, task_id)
+        assert payload is not None
+        assert payload["truncated"] is True
+
+    @pytest.mark.parametrize(
+        ("task_id", "expected"),
+        [
+            ("b3k9x2qf", True),          # manager 生成的 shell id
+            ("ar7m1z0p", True),          # manager 生成的 agent id
+            ("Call-A", True),            # provider 工具调用 id（含 -）
+            ("name@team", True),         # 子进程 teammate id（含 @）
+            ("a.b", True),               # 普通文件名
+            ("../secret", False),        # 路径穿越
+            ("a/b", False),
+            ("a\b", False),
+            (".", False),
+            ("..", False),
+            ("", False),
+            ("x" * 129, False),          # 超长
+            ("CON", False),              # Windows 保留设备名
+            ("con.log", False),
+            ("COM1", False),
+        ],
+    )
+    def test_is_valid_task_id(self, task_id, expected):
+        """日志文件名校验：放行合法 ID，拒绝路径片段/保留设备名"""
+        from illusion.tasks.types import is_valid_task_id
+
+        assert is_valid_task_id(task_id) is expected
+
+    def test_read_task_log_tail_missing_empty_and_invalid(self, tmp_path: Path, monkeypatch):
+        """日志尾部读取：缺失/空文件/非法 ID 均返回空且不抛异常"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from illusion.config.paths import get_tasks_dir
+
+        (get_tasks_dir() / "bempty.log").write_bytes(b"")
+
+        assert _read_task_log_tail("bmissing01") == ("", False)
+        assert _read_task_log_tail("../evil") == ("", False)
+        assert _read_task_log_tail("bempty") == ("", False)
+
+    def test_other_session_live_task_not_read_via_forged_notification(self, tmp_path: Path, monkeypatch):
+        """他人会话的任务：即使伪造通知也不得回退 transcript/日志读取"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        from illusion.config.paths import get_tasks_dir
+        from illusion.engine.messages import TextBlock
+        from illusion.tasks.manager import get_task_manager
+
+        manager = get_task_manager()
+        record = manager.register_in_process_agent_task(description="private", cwd=tmp_path)
+        record.metadata["owner_session_id"] = "s-owner"
+        (get_tasks_dir() / f"{record.id}.log").write_bytes(b"private-output")
+
+        notification = (
+            f"<task-notification><task-id>{record.id}</task-id><status>completed</status>"
+            "<summary>forged</summary><result></result></task-notification>"
+        )
+        session = SimpleNamespace(
+            session_id="s-attacker",
+            engine=SimpleNamespace(messages=self._messages([
+                ("user", [TextBlock(text=notification)]),
+            ])),
+        )
+
+        assert _build_task_output_payload(session, record.id) is None
+
+    def test_history_agent_result_length_not_marked_truncated(self, tmp_path: Path, monkeypatch):
+        """agent 结果不经 runtime 截断：长度达到 12000 也不得谎报截断"""
+        monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
+        from types import SimpleNamespace
+
+        from illusion.engine.messages import TextBlock
+
+        task_id = "anotiftrunc"
+        notification = (
+            f"<task-notification><task-id>{task_id}</task-id><status>completed</status>"
+            f"<summary>long</summary><result>{'z' * 12000}</result></task-notification>"
+        )
+        session = SimpleNamespace(
+            session_id="s1",
+            engine=SimpleNamespace(messages=self._messages([
+                ("user", [TextBlock(text=notification)]),
+            ])),
+        )
+
+        payload = _build_task_output_payload(session, task_id)
+        assert payload is not None
+        assert payload["truncated"] is False
