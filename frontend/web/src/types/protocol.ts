@@ -345,6 +345,35 @@ export interface AgentTaskItem {
 }
 
 /**
+ * 后台任务详情载荷（web_task_output 事件携带）
+ *
+ * 右栏任务卡片的唯一数据源：状态/命令/输出尾部。内存任务优先，
+ * 历史任务回退 transcript 通知与任务日志尾部。
+ */
+export interface TaskOutputPayload {
+  task_id: string;
+  /** 展示标题（任务名或启动命令摘要） */
+  title: string;
+  /** 后端任务类型（local_bash / in_process_agent / ...） */
+  task_type: string;
+  /** 原始状态（completed / failed / killed / running / pending） */
+  status: string;
+  /** 是否仍在运行 */
+  running?: boolean;
+  /** 启动命令（历史任务可能缺失） */
+  command?: string | null;
+  exit_code?: number | null;
+  termination_reason?: string | null;
+  termination_detail?: string | null;
+  /** 输出正文：shell 日志读取尾部（最多 12000 字节），agent 结果原样返回 */
+  output: string;
+  /** 输出是否被截断（只保留尾部） */
+  truncated?: boolean;
+  /** 数据来源：live=进程内任务管理器；history=transcript/日志回退 */
+  source?: 'live' | 'history';
+}
+
+/**
  * 文件树节点接口
  *
  * web_file_tree 推送的单个目录条目（单层，前端按需逐层拉取）。
@@ -517,9 +546,9 @@ export interface PreviewTab {
   key: string;
   /** 文件路径（工作区内相对路径或绝对路径，请求原串；浏览器 tab 为页面标题或 URL） */
   path: string;
-  /** 视图类型：'content' | 'diff' | 'browser' | 'execution'（执行详情） */
-  kind: 'content' | 'diff' | 'browser' | 'execution';
-  /** 预览载荷（读取完成前为 null；执行详情为 null） */
+  /** 视图类型：'content' | 'diff' | 'browser' | 'execution' | 'task'（后台任务输出） */
+  kind: 'content' | 'diff' | 'browser' | 'execution' | 'task';
+  /** 预览载荷（读取完成前为 null；执行详情/任务输出为 null） */
   payload: FileContentPayload | null;
   /** 读取中（首个载荷到达前为 true） */
   loading: boolean;
@@ -532,6 +561,8 @@ export interface PreviewTab {
   toolUseId?: string;
   /** 执行详情的工具名称：agent / bash / powershell */
   toolName?: string;
+  /** 后台任务 ID（kind==='task'） */
+  taskId?: string;
 }
 
 /** 执行过程侧车事件（仅用于人类查看，不进入模型上下文）。 */
@@ -582,6 +613,7 @@ export type FrontendRequest =
   | { type: 'web_file_diff'; path: string; session_id?: string; cwd?: string }
   | { type: 'web_request_agent_tasks'; session_id?: string }
   | { type: 'web_execution_events'; tool_use_id: string; session_id?: string }
+  | { type: 'web_task_output'; task_id: string; session_id?: string }
   | { type: 'web_request_session_files'; session_id?: string }
   | { type: 'web_read_session_file'; path: string; session_id?: string }
   | { type: 'web_request_file_mentions'; query?: string; request_id?: string; session_id?: string; cwd?: string }
@@ -814,6 +846,8 @@ export interface BackendEvent {
   web_agent_tasks?: AgentTaskItem[];
   /** web_execution_events 推送的已保存过程事件（可选） */
   execution_events?: ExecutionEvent[];
+  /** web_task_output 推送的后台任务详情（可选；null=任务不存在或不属于该会话） */
+  web_task_output?: TaskOutputPayload | null;
   task_id?: string;
   /** web_agents 推送的代理分组列表（global + projects，可选） */
   web_agents?: AgentCatalog;
