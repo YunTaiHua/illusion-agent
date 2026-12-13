@@ -65,6 +65,31 @@ function finalReplyIndex(items: TranscriptItem[]): number {
 }
 
 /**
+ * 历史轮次是否「未正常完成」（用户停止/断线/错误）。
+ *
+ * 从轮尾向前扫描：最后一次工具调用之后必须存在助手最终正文才算完成；
+ * 工具之后直接到轮首 → 中断。工具调用之前的助手前导文本不算最终回复
+ * （恢复后的转录会保留它，不能用"任意 assistant 文本"判定）。
+ *
+ * 仅思考、无正文的尾部按中断处理（用户多在思考阶段停止；模型无正文
+ * 直接结束的情况极少，两害相权取其常见者）。
+ * plan 轮次由弹窗承载，不参与判定。
+ *
+ * @param items - 单轮转录项列表
+ * @returns 是否未正常完成
+ */
+function isUnfinishedTurn(items: TranscriptItem[]): boolean {
+  if (items.some((item) => item.role === "plan")) return false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.role === "tool" || item.role === "tool_result") return true;
+    if (item.role === "assistant" && item.text.trim().length > 0) return false;
+  }
+  // 没有过程条目也没有最终输出（仅 user/system）：不判定为中断
+  return false;
+}
+
+/**
  * 将一轮对话的 items 拆分为三部分：
  * - userItems：用户消息（始终可见）
  * - thinkingItems：工具调用 + 中间 assistant 消息（各自独立折叠）
@@ -313,6 +338,12 @@ const TurnView = memo(function TurnView({
 
   const finalReasoning = finalAssistant?.reasoning?.trim() ? finalAssistant.reasoning : undefined;
   const hasProcessHistory = thinkingItems.length > 0 || !!finalReasoning;
+  // 会话重新载入后 terminatedTurns 已丢失：从转录结构补判中断轮次，
+  // 让历史里的中断任务与实时中断一致地保持过程展开（最后活跃轮执行中不判定）
+  const derivedTerminated = useMemo(
+    () => !turnStreaming && !(isLastTurn && busy) && isUnfinishedTurn(turn),
+    [turn, turnStreaming, isLastTurn, busy],
+  );
 
   return (
     <div className={hasTopGap ? "pt-12" : ""} data-turn={turnNumber}>
@@ -332,7 +363,7 @@ const TurnView = memo(function TurnView({
           items={thinkingItems}
           toolInputMap={toolInputMap}
           finalReasoning={finalReasoning}
-          terminated={terminated}
+          terminated={terminated || derivedTerminated}
           {...liveProcess}
         />
       )}
