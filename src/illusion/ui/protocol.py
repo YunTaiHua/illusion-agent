@@ -98,6 +98,7 @@ class FrontendRequest(BaseModel):
         "web_file_diff",
         "web_request_agent_tasks",
         "web_execution_events",
+        "web_task_output",
         "web_stop_task",
         "web_request_session_files",
         "web_read_session_file",
@@ -364,6 +365,7 @@ class BackendEvent(BaseModel):
         "web_media_content",
         "web_agent_tasks",
         "web_execution_events",
+        "web_task_output",
         "web_task_stopped",
         "web_session_files",
         "web_file_mentions",
@@ -468,6 +470,7 @@ class BackendEvent(BaseModel):
     web_file_content: dict[str, Any] | None = None      # web_file_content 推送的文件内容（预览）
     web_media_content: dict[str, Any] | None = None     # web_read_media 推送的嵌入媒体资源
     web_agent_tasks: list[dict[str, Any]] | None = None # web_agent_tasks 推送的智能体与后台任务列表
+    web_task_output: dict[str, Any] | None = None       # web_task_output 推送的后台任务详情（状态 + 命令 + 输出）
     task_id: str | None = None
     web_session_files: list[dict[str, Any]] | None = None  # web_session_files 推送的会话内修改文件列表（会话文件区块）
     web_file_mentions: dict[str, Any] | None = None     # web_file_mentions 推送的 @ 提及补全候选（query + candidates）

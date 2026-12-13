@@ -332,6 +332,7 @@ class WebApiDispatcher:
             "web_file_diff": self.handle_web_file_diff,
             "web_request_agent_tasks": self.handle_web_request_agent_tasks,
             "web_execution_events": self.handle_web_execution_events,
+            "web_task_output": self.handle_web_task_output,
             "web_stop_task": self.handle_web_stop_task,
             "web_request_session_files": self.handle_web_request_session_files,
             "web_read_session_file": self.handle_web_read_session_file,
@@ -1483,6 +1484,30 @@ class WebApiDispatcher:
         await self._emit(BackendEvent(
             type="web_execution_events", session_id=session_id,
             tool_use_id=tool_use_id or None, execution_events=events,
+        ))
+
+    async def handle_web_task_output(self, request: FrontendRequest) -> None:
+        """读取后台任务详情（状态 + 命令 + 输出尾部）。
+
+        数据源与 /agent <id> 一致：优先内存任务管理器（当前进程、归属校验），
+        否则回退到会话 transcript 的 task-notification 与任务 .log 尾部。
+        只暴露当前宿主会话名下的任务；未知任务返回空载荷。
+        """
+        session_id = request.session_id or self._host._active_session_id
+        task_id = request.task_id or ""
+        session = self._host._sessions.get(session_id or "")
+        payload = None
+        if session is not None and task_id:
+            try:
+                payload = await asyncio.to_thread(_build_task_output_payload, session, task_id)
+            except Exception:
+                # 读取失败也必须回执空载荷，否则前端标签页会永久 loading
+                log.exception("读取后台任务详情失败: task_id=%s", task_id)
+        await self._emit(BackendEvent(
+            type="web_task_output",
+            session_id=session.session_id if session is not None else None,
+            task_id=task_id or None,
+            web_task_output=payload,
         ))
 
     async def handle_web_stop_task(self, request: FrontendRequest) -> None:
@@ -3531,6 +3556,179 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
 
     latest = {str(item["id"]): item for item in items}
     return list(reversed(latest.values()))
+
+
+# 任务输出尾部截断上限（与任务管理器 task_output_report 默认值一致，按字节）
+_TASK_OUTPUT_MAX_BYTES = 12000
+# 任务完成通知里 <result> 的截断上限（runtime._on_task_complete 按字符截断）
+_TASK_NOTIFICATION_MAX_CHARS = 12000
+
+
+def _read_task_log_tail(task_id: str) -> tuple[str, bool]:
+    """读取任务日志尾部（只 seek 尾部，不整文件加载）。
+
+    Args:
+        task_id: 任务 ID（非法格式拒绝拼接路径）
+
+    Returns:
+        tuple[str, bool]: (日志尾部文本, 是否被截断)
+    """
+    from illusion.config.paths import get_tasks_dir
+    from illusion.tasks.types import is_valid_task_id
+
+    if not is_valid_task_id(task_id):
+        return "", False
+    tasks_dir = get_tasks_dir().resolve()
+    log_file = tasks_dir / f"{task_id}.log"
+    try:
+        # 双重保险：解析后仍须落在 tasks 目录内（防御符号链接/异常文件名）
+        if log_file.resolve().parent != tasks_dir:
+            return "", False
+        size = log_file.stat().st_size
+        with log_file.open("rb") as handle:
+            handle.seek(max(0, size - _TASK_OUTPUT_MAX_BYTES))
+            data = handle.read(_TASK_OUTPUT_MAX_BYTES).decode("utf-8", errors="ignore")
+        return data, size > _TASK_OUTPUT_MAX_BYTES
+    except OSError:
+        return "", False
+
+
+def _collect_background_shell_commands(messages: list[Any]) -> dict[str, str]:
+    """后台 shell 任务 ID → 启动命令（历史任务无内存记录时回填命令展示）。
+
+    bash/powershell 的后台启动回执文本带 ``task_id=bXXXXXX``：先把工具调用 ID
+    与 command 参数配对，再在对应 tool_result 中解析任务 ID。只收录
+    ``run_in_background`` 且回执明确为后台启动的调用，避免把前台命令输出里
+    偶然出现的 ``task_id=`` 文本误当启动命令。数据全部来自当前会话 transcript。
+
+    Args:
+        messages: 会话引擎消息列表（engine.messages）
+
+    Returns:
+        dict[str, str]: task_id → 启动命令
+    """
+    from illusion.engine.messages import ToolResultBlock
+
+    pending: dict[str, str] = {}
+    commands: dict[str, str] = {}
+    for msg in messages:
+        role = getattr(msg, "role", None)
+        if role == "assistant":
+            for block in getattr(msg, "tool_uses", []) or []:
+                if block.name not in ("bash", "powershell"):
+                    continue
+                inputs = block.input or {}
+                if inputs.get("run_in_background") is not True:
+                    continue
+                command = inputs.get("command")
+                if isinstance(command, str) and command.strip():
+                    pending[block.id] = command
+        elif role == "user":
+            for block in getattr(msg, "content", []) or []:
+                if not isinstance(block, ToolResultBlock):
+                    continue
+                command = pending.pop(block.tool_use_id, None)
+                if not command:
+                    continue
+                text = block.text_content or ""
+                if "launched in background" not in text.lower():
+                    continue
+                match = re.search(r"task_id=([A-Za-z0-9_]+)", text)
+                if match:
+                    commands[match.group(1)] = command
+    return commands
+
+
+def _find_task_notification(messages: list[Any], task_id: str) -> Any | None:
+    """从 transcript 取指定任务最近一条 task-notification 的匹配结果。"""
+    from illusion.engine.messages import TextBlock
+    from illusion.tasks.types import TASK_NOTIFICATION_RE
+
+    for msg in reversed(messages):
+        if getattr(msg, "role", None) != "user":
+            continue
+        for block in getattr(msg, "content", []) or []:
+            if not isinstance(block, TextBlock):
+                continue
+            matches = [
+                match for match in TASK_NOTIFICATION_RE.finditer(block.text)
+                if match.group("task_id").strip() == task_id
+            ]
+            if matches:
+                return matches[-1]
+    return None
+
+
+def _build_task_output_payload(session: Any, task_id: str) -> dict[str, Any] | None:
+    """组装右栏任务详情载荷（内存任务优先，历史任务回退 transcript/日志）。
+
+    Args:
+        session: 目标会话运行时（仅允许读取其名下任务）
+        task_id: 任务 ID（b=后台 shell；a/r/t=后台智能体）
+
+    Returns:
+        dict[str, Any] | None: 任务详情载荷；任务不属于该会话或不存在时 None
+    """
+    from illusion.tasks.manager import get_task_manager
+
+    manager = get_task_manager()
+    task = manager.get_task(task_id)
+    if task is not None:
+        # 任务存在但不属于当前会话：直接视为不存在，绝不回退 transcript/日志
+        # （否则伪造通知 + 空 <result> 可跨会话读取任务日志）
+        if task.metadata.get("owner_session_id") != session.session_id:
+            return None
+        report = manager.task_output_report(task_id)
+        return {
+            "task_id": task.id,
+            "title": task.metadata.get("name") or task.description or task.id,
+            "task_type": task.type,
+            "status": task.status,
+            "running": report["running"],
+            "command": report["command"],
+            "exit_code": report["exit_code"],
+            "termination_reason": report["termination_reason"],
+            "termination_detail": report["termination_detail"],
+            "output": report["output"],
+            "truncated": report["truncated"],
+            "source": "live",
+        }
+
+    items = {str(item["id"]): item for item in _collect_agent_tasks(session.engine.messages)}
+    item = items.get(task_id)
+    if item is None:
+        return None
+    notification = _find_task_notification(session.engine.messages, task_id)
+    status = str(item.get("status") or "")
+    termination_reason = item.get("termination_reason")
+    output = ""
+    if notification is not None:
+        status = notification.group("status").strip() or status
+        termination_reason = (notification.group("termination_reason") or "").strip() or termination_reason
+        output = (notification.group("result") or "").strip()
+
+    # 截断判定：shell 通知 <result> 在 runtime 侧已按字符截断，日志文件按字节
+    # 截断；任一来源表明"只拿到尾部"即如实标记。agent 结果未经过截断，不套用。
+    is_shell = task_id[:1] == "b"
+    log_tail, log_truncated = _read_task_log_tail(task_id)
+    truncated = log_truncated or (is_shell and len(output) >= _TASK_NOTIFICATION_MAX_CHARS)
+    if not output:
+        output = log_tail
+    return {
+        "task_id": task_id,
+        "title": str(item.get("title") or task_id),
+        "task_type": "local_bash" if is_shell else "agent",
+        "status": status,
+        "running": False,
+        "command": _collect_background_shell_commands(session.engine.messages).get(task_id),
+        "exit_code": None,
+        "termination_reason": termination_reason,
+        "termination_detail": None,
+        # 空输出交给前端 i18n 渲染「暂无输出」，不在协议里塞英文占位
+        "output": output,
+        "truncated": truncated,
+        "source": "history",
+    }
 
 
 # 会话内直接修改文件的工具（输入含 file_path/path 字段，路径可界定）

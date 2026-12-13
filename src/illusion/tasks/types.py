@@ -159,3 +159,36 @@ def is_task_notification(text: str) -> bool:
         bool: 是否为后台任务完成通知
     """
     return bool(text and text.lstrip().startswith("<task-notification>"))
+
+
+# 任务 ID 的安全格式：既覆盖 manager 生成的 `[abrt][0-9a-z]{8}`，也覆盖
+# provider 工具调用 ID（`Call-A`）与子进程 agent id（`name@team`）。
+# 只拒绝路径分隔符、`.`/`..` 与 Windows 保留设备名——任务 ID 仅用于日志文件名，
+# 不要求与内部 ID 生成格式一致，避免误拒 transcript 里的合法 ID。
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_@.\-]{1,128}$")
+# Windows 保留设备名（CON.log 会打开控制台设备而非文件）
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def is_valid_task_id(task_id: str) -> bool:
+    """判断任务 ID 是否可安全用于日志文件名拼接。
+
+    仅允许字母/数字/下划线/`@`/`.`/`-`，并拒绝 `.`、`..` 与 Windows
+    保留设备名；`/`、`\\` 等路径分隔符一律拒绝，防止伪造的通知
+    ``<task-id>`` 把日志路径带出 tasks 目录。
+
+    Args:
+        task_id: 待校验的任务 ID
+
+    Returns:
+        bool: 可安全拼进文件名时 True
+    """
+    if not task_id or task_id in {".", ".."}:
+        return False
+    if _TASK_ID_RE.fullmatch(task_id) is None:
+        return False
+    return task_id.split(".", 1)[0].upper() not in _WINDOWS_RESERVED_NAMES

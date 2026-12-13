@@ -738,10 +738,22 @@ class BackgroundTaskManager:
         return record
 
     def task_output_report(self, task_id: str, *, max_bytes: int = 12000) -> dict[str, Any]:
-        """状态与已捕获内容始终同时返回；读取失败不吞掉任务状态。"""
+        """状态与已捕获内容始终同时返回；读取失败不吞掉任务状态。
+
+        ``truncated`` 标记输出是否被截断（只保留尾部 max_bytes），供右栏
+        任务详情如实提示"仅显示末尾部分"，避免把尾部当成完整日志。
+        """
         task = self._require_task(task_id)
+        truncated = False
         try:
             output = self.read_task_output(task_id, max_bytes=max_bytes)
+            if task.type == "in_process_agent" and task.result:
+                truncated = len(task.result.encode("utf-8")) > max_bytes
+            else:
+                try:
+                    truncated = task.output_file.stat().st_size > max_bytes
+                except OSError:
+                    truncated = False
         except OSError as exc:
             output = f"Unable to read captured output: {exc}"
         if not output:
@@ -756,6 +768,7 @@ class BackgroundTaskManager:
             "running": task.status == "running", "exit_code": task.return_code,
             "termination_reason": task.termination_reason,
             "termination_detail": task.termination_detail,
+            "command": task.command, "truncated": truncated,
             "output": output, "status_text": task_status_text(task),
         }
 
