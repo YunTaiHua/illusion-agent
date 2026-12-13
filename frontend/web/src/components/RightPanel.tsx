@@ -733,7 +733,7 @@ function BackgroundTaskPreview({
       {/* 窄条位于聊天滚动区外，浮层对齐窄条上沿，不占布局宽度 */}
       {open && (
         <section id={panelId} aria-label={label}
-          className="absolute right-full top-0 mr-2 w-[300px] max-w-[calc(100vw-72px)] rounded-2xl border border-border-medium bg-surface-card-alt shadow-card animate-fade">
+          className="absolute right-full top-0 mr-2 w-[260px] max-w-[calc(100vw-72px)] rounded-2xl border border-border-medium bg-surface-card-alt shadow-card animate-fade">
           <h3 className="flex items-center gap-2 px-4 py-3 text-[13px] font-semibold text-content-primary border-b border-border-light">
             {label}
             {running.length > 0 && <span className="text-xs text-primary tabular-nums">{running.length}</span>}
