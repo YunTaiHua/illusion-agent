@@ -30,6 +30,7 @@ class CommandResult:
         continue_pending: 是否继续待处理的工具循环
         continue_turns: 继续的回合数
         refresh_state: 命令处理后是否刷新 app_state
+        raw_output: message 为任务/智能体原样输出数据（跳过 Usage 追加与本地化）
     """
 
     message: str | None = None  # 返回消息
@@ -45,6 +46,9 @@ class CommandResult:
     rewind_restored_text: str | None = None  # rewind 被回退的最后一条 user 消息（供前端回填输入框）
     rewind_restored_images: list[dict[str, Any]] | None = None
     drive_goal: bool = False  # 命令后立即驱动 goal 轮次（/goal 创建 / resume 后）
+    # 原样返回：message 是任务/智能体的真实输出数据，跳过命令消息本地化与
+    # Usage 追加（逐行替换会把日志里的 Mode:/Updated 等行改写成中文）
+    raw_output: bool = False
 
 
 @dataclass

@@ -92,6 +92,10 @@ class CommandRegistry:
 
         async def _localized_handler(args: str, context: CommandContext) -> CommandResult:
             result = await original_handler(args, context)
+            # raw_output：message 是任务/智能体真实输出，原样返回（不追加 Usage、
+            # 不做逐行本地化——替换表会把日志里的 Mode:/Updated 等行改写成中文）
+            if result.raw_output:
+                return result
             # 追加命令用法到 message（避免与 handler 已返回的 Usage 重复）
             if result.message and command.usage and "usage:" not in result.message.lower():
                 result.message = f"{result.message}\n\nUsage: {command.usage}"

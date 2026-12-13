@@ -68,9 +68,13 @@ async def agent_handler(args: str, context: CommandContext) -> CommandResult:
 
     manager = get_task_manager()
     task = manager.get_task(query_id)
-    if task is not None and task.metadata.get("owner_session_id", "") == context.session_id:
+    if task is not None:
+        # 任务存在但归属其他会话：直接视为不存在，绝不回退 transcript/日志
+        if task.metadata.get("owner_session_id", "") != context.session_id:
+            return CommandResult(message=f"No task found with id: {query_id}")
         report = manager.task_output_report(query_id)
-        return CommandResult(message=f"{report['status_text']}\n\n{report['output']}")
+        # 任务输出是数据：跳过命令层本地化与 Usage 追加（CommandResult.raw_output）
+        return CommandResult(message=f"{report['status_text']}\n\n{report['output']}", raw_output=True)
 
     # 1. 前台 agent：从 transcript 找 tool_use_id 匹配的 tool_result
     #    跳过 "launched in background/as subprocess" 启动通知（非摘要，
@@ -84,7 +88,7 @@ async def agent_handler(args: str, context: CommandContext) -> CommandResult:
                 if text and ("launched in background" in text or "launched as subprocess" in text):
                     continue  # 启动通知非摘要，跳过继续查找 task-notification
                 if text:
-                    return CommandResult(message=text)
+                    return CommandResult(message=text, raw_output=True)
                 return CommandResult(message=f"Agent tool result '{query_id}' is empty.")
 
     # 2. 后台任务（agent / bash / powershell 等）：从 transcript 的 task-notification 提取 <result>
@@ -106,20 +110,31 @@ async def agent_handler(args: str, context: CommandContext) -> CommandResult:
                 if status in {"failed", "killed"} and match.group("result"):
                     reason = match.group("termination_reason")
                     reason_text = f"\nTermination reason: {reason}" if reason else ""
-                    return CommandResult(message=f"Task ID: {query_id}\nStatus: {status}{reason_text}\n\n{match.group('result')}")
+                    return CommandResult(
+                        message=f"Task ID: {query_id}\nStatus: {status}{reason_text}\n\n{match.group('result')}",
+                        raw_output=True,
+                    )
                 return CommandResult(message=f"Agent '{query_id}' is not completed (status: {status}).")
             result_text = (match.group("result") or "").strip()
             # 若 <result> 为空，从 tasks 目录的 .log 文件提取实际输出
+            # （只有文件名安全的 ID 才允许拼接路径，防止伪造通知路径穿越）
             if not result_text:
                 try:
                     from illusion.config.paths import get_tasks_dir
-                    log_file = get_tasks_dir() / f"{query_id}.log"
-                    if log_file.exists():
-                        content = log_file.read_text(encoding="utf-8", errors="replace")
-                        result_text = content[-12000:] if len(content) > 12000 else content
+                    from illusion.tasks.types import is_valid_task_id
+
+                    if is_valid_task_id(query_id):
+                        log_file = get_tasks_dir() / f"{query_id}.log"
+                        if log_file.exists():
+                            content = log_file.read_text(encoding="utf-8", errors="replace")
+                            result_text = content[-12000:] if len(content) > 12000 else content
                 except OSError:
                     pass
-            return CommandResult(message=result_text or f"Agent '{query_id}' has no captured output.")
+            return CommandResult(
+                message=result_text or f"Agent '{query_id}' has no captured output.",
+                # 只有真实输出才按原样返回；兜底提示仍需走常规本地化
+                raw_output=bool(result_text),
+            )
 
     # 3. 找不到
     return CommandResult(message=f"No task found with id: {query_id}")
