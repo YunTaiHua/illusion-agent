@@ -213,7 +213,16 @@ function buildRoundView(round: AgentRound, live: boolean) {
       if (block.toolId && block.input) inputs.set(block.toolId, block.input);
       return;
     }
-    const toolId = block.toolId ?? `agent-tool-${index}`;
+    // 空字符串 id 一并兜底：TaskCompleteSection 用 falsy 判断锚点，
+    // 否则会出现「中断气泡 + 末尾 pending」同 key 重复行。
+    const toolId = block.toolId || `agent-tool-${index}`;
+    // 在途工具必须保留调用位置的锚点条目：只放进 pending 会被
+    // TaskCompleteSection 追加到已完成工具之后，并行调用时（后发起的先完成）
+    // 工具行会在各自完成瞬间上下跳动。
+    items.push({
+      role: 'tool', text: block.name, tool_name: block.name,
+      tool_use_id: toolId, tool_input: block.input,
+    });
     pending.push({ tool_name: block.name, tool_use_id: toolId, tool_input: block.input });
     if (block.input) inputs.set(toolId, block.input);
   });
