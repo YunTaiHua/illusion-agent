@@ -136,7 +136,7 @@ Usage: SendMessage({ to: "researcher", message: "..." })
         return ToolResult(output=f"No agent or resumable task found matching {target!r} in the current parent session. Use an exact name or ID returned by Agent.", is_error=True)
 
     @staticmethod
-    def _agent_metadata(task_metadata: dict) -> dict[str, str]:
+    def _agent_metadata(task_metadata: dict[str, str]) -> dict[str, str]:
         """回执附带目标 agent 的身份与过程侧车定位键。
 
         agent_tool_use_id 是目标 agent 发起派发的工具调用 ID：前端据此在
