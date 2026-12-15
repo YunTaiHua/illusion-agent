@@ -223,11 +223,11 @@ class AgentSessionManager:
         if session.execution is not None:
             session.pending.append(message)
         else:
-            self.start(session, message, background=True)
+            self.start(session, message)
 
-    def start(self, session: AgentSession, prompt: str, *, background: bool,
+    def start(self, session: AgentSession, prompt: str, *,
               on_progress: ProgressCallback | None = None) -> tuple[asyncio.Task[None], asyncio.Future[AgentResult]]:
-        """启动一轮执行，重新登记状态、完成通知与工作树收尾。
+        """启动一轮后台执行，重新登记状态、完成通知与工作树收尾。
 
         每轮重取父引擎当前的权限策略与工具池（会话级放行不迁移，显式
         deny 延续），不复用旧检查器；执行器经 conversation 参数就地维护
@@ -240,12 +240,10 @@ class AgentSessionManager:
         Args:
             session: 目标会话。
             prompt: 本轮提示词（首次为原派发 prompt，续聊为追问）。
-            background: 后台模式注册 tracker 通知并刷新活动；前台由调用方等待。
-            on_progress: 前台进度回调，透传给执行器。
+            on_progress: 进度回调，透传给执行器。
 
         Returns:
-            tuple: (执行任务, 结果 Future)。前台调用方等待两者；后台仅由
-                内部完成回调消费。
+            tuple: (执行任务, 结果 Future)。结果由内部完成回调消费。
 
         Raises:
             ValueError: 管理器已关闭或该会话已有执行代次在运行。
@@ -274,7 +272,7 @@ class AgentSessionManager:
         async def report_progress(message: str, progress_type: str = "status") -> None:
             """上报本轮过程：优先调用方回调，其次引擎级 sink（侧车 + 宿主实时推送）。
 
-            续轮没有前台回调：过程统一走 sink，与发起派发的工具调用共用同一份
+            续轮没有单独回调：过程统一走 sink，与发起派发的工具调用共用同一份
             执行过程侧车，右栏因此能持续看到追问后的思考与工具。
             """
             if on_progress is not None:
@@ -282,9 +280,8 @@ class AgentSessionManager:
             elif sink is not None and source_tool_id:
                 await sink(source_tool_id, message, progress_type)
 
-        tracker = self._engine._bg_agent_tracker
-        if background:
-            tracker.register(record.id)
+        tracker = self._engine._background_tracker
+        tracker.register(record.id)
         outcome: asyncio.Future[AgentResult] = asyncio.get_running_loop().create_future()
 
         def on_complete(task: TaskRecord) -> None:
@@ -293,8 +290,6 @@ class AgentSessionManager:
             killed 走延迟通知（停止时由 drain_deferred 投递），其余直接
             唤醒主循环消费；usage 取自本轮 outcome（尚未落定时省略）。
             """
-            if not background:
-                return
             result = outcome.result() if outcome.done() and not outcome.cancelled() else None
             text = task.result or ""
             if task.status != "completed":
@@ -343,9 +338,9 @@ class AgentSessionManager:
                     with contextlib.suppress(Exception):
                         await report_progress(prompt, "user_message")
                 result = await run_agent_in_process(
-                    config, query, query.tool_registry, is_async=background, existing_context=ctx,
+                    config, query, query.tool_registry, existing_context=ctx,
                     conversation=session.messages, on_progress=report_progress,
-                    on_activity=on_activity if background else None,
+                    on_activity=on_activity,
                 )
                 note = await session.finish_worktree()
                 if note:
@@ -400,7 +395,7 @@ class AgentSessionManager:
             session.execution = None
             session.settlement = None
             if not self._closed and record.status == "completed" and session.pending:
-                self.start(session, session.pending.popleft(), background=True)
+                self.start(session, session.pending.popleft())
             elif record.status != "completed":
                 session.pending.clear()
 

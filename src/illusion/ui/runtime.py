@@ -61,16 +61,18 @@ from illusion.commands.registry import CommandRegistry
 from illusion.config import load_settings
 from illusion.config.settings import Settings
 from illusion.engine import QueryEngine
+from illusion.engine.background import BackgroundWorkTracker
 from illusion.engine.messages import (
     ConversationMessage,
     ImageAttachment,
     ToolResultBlock,
     ToolUseBlock,
 )
-from illusion.engine.query import BackgroundAgentTracker, MaxTurnsExceeded
-from illusion.engine.stream_events import StreamEvent
-from illusion.goal.manager import GoalManager
+from illusion.engine.query import MaxTurnsExceeded
+from illusion.engine.stream_events import GoalStatusEvent, StreamEvent
+from illusion.goal.model import GoalSettings as GoalModelSettings
 from illusion.goal.prompts import is_goal_system_message
+from illusion.goal.service import GoalService
 from illusion.hooks import HookEvent, HookExecutionContext, HookExecutor
 from illusion.hooks.loader import load_hook_registry
 from illusion.hooks.types import AggregatedHookResult
@@ -80,6 +82,7 @@ from illusion.permissions import PermissionChecker
 from illusion.plugins.loader import load_plugins, native_browser_enabled
 from illusion.plugins.types import LoadedPlugin
 from illusion.prompts import build_runtime_system_prompt
+from illusion.runtime.session_driver import SessionWork, drive_until_idle
 from illusion.services.session_reference import is_session_reference_snapshot
 from illusion.skills.types import SlashReferences
 from illusion.state import AppState, AppStateStore
@@ -96,7 +99,7 @@ SystemPrinter = Callable[[str], Awaitable[None]]  # 系统消息打印回调
 StreamRenderer = Callable[[StreamEvent], Awaitable[None]]  # 流式事件渲染回调
 ClearHandler = Callable[[], Awaitable[None]]  # 清空输出回调
 TranscriptItemSender = Callable[[dict[str, Any]], Awaitable[None]]  # 发送 transcript_item 的回调
-CommandResultEmitter = Callable[[str, str], Awaitable[None]]  # 指令结果发射回调（message, type）
+CommandResultEmitter = Callable[[str, str, bool], Awaitable[None]]  # 指令结果发射回调（message, type, suppress_toast）
 ReplaceTranscriptItems = Callable[[list[dict[str, Any]]], Awaitable[None]]  # 替换转录项列表的回调
 
 
@@ -187,27 +190,70 @@ class RuntimeBundle:
         return "\n".join(lines)
 
 
-def _build_goal_manager(settings: Settings) -> GoalManager | None:
-    """按 settings.goal 构建 GoalManager（未启用时 None）。
+def _build_goal_service(settings: Settings) -> GoalService | None:
+    """按 settings.goal 构建 GoalService（未启用时 None）。
 
     Args:
         settings: 当前 Settings
 
     Returns:
-        GoalManager | None: goal 域管理器
+        GoalService | None: goal 域服务
     """
     goal = getattr(settings, "goal", None)
     if goal is None or not goal.enabled:
         return None
-    from illusion.goal.types import GoalSettings as _GoalRuntimeSettings
-
-    return GoalManager(_GoalRuntimeSettings(
+    return GoalService(GoalModelSettings(
         enabled=goal.enabled,
-        default_max_goal_rounds=goal.default_max_goal_rounds,
-        blocked_after_consecutive_rounds=goal.blocked_after_consecutive_rounds,
-        verification_enabled=goal.verification_enabled,
-        verification_max_attempts=goal.verification_max_attempts,
+        max_continuations=goal.max_continuations,
+        default_token_budget=goal.default_token_budget,
     ))
+
+
+def _resolve_goal_service(
+    existing: GoalService | None, settings: Settings
+) -> GoalService | None:
+    """热切换时优先复用已有 GoalService，保留进行中的目标状态。"""
+    goal = getattr(settings, "goal", None)
+    if goal is None or not goal.enabled:
+        return None
+    if existing is not None:
+        existing.update_settings(
+            max_continuations=goal.max_continuations,
+            default_token_budget=goal.default_token_budget,
+        )
+        return existing
+    return _build_goal_service(settings)
+
+
+async def apply_goal_ui_action(engine: Any, action: str, objective: str = "") -> tuple[bool, str]:
+    """执行 GoalBar/快捷键操作，返回 (成功, 错误消息)。"""
+    from illusion.goal.model import GoalError
+
+    service = getattr(engine, "goal_service", None)
+    if service is None:
+        return False, "goal feature is disabled"
+    is_plan_mode = getattr(engine, "_is_plan_mode", None)
+    if callable(is_plan_mode) and is_plan_mode():
+        return False, "Goal actions are unavailable in Plan mode."
+    try:
+        if action == "clear":
+            service.clear()
+        elif action == "pause":
+            if service.record is None:
+                raise GoalError("no goal is currently set")
+            service.pause()
+        elif action == "resume":
+            if service.record is None:
+                raise GoalError("no goal is currently set")
+            service.resume()
+        elif action == "edit":
+            service.edit(objective)
+        else:
+            raise GoalError(f"unknown goal action: {action}")
+    except GoalError as exc:
+        return False, exc.message
+    await engine.flush_goal_state()
+    return True, ""
 
 
 def build_session_engine(
@@ -222,7 +268,7 @@ def build_session_engine(
     """构建与共享运行时隔离的会话引擎（Web 多会话并发用）。
 
     Web 多会话模式下，每个会话持有独立的 QueryEngine（消息历史、
-    checkpoint、cost、bg_agent_tracker 完全隔离），但共享 bundle 的
+    checkpoint、cost、background_tracker 完全隔离），但共享 bundle 的
     api_client / tool_registry / permission_checker / mcp_manager /
     hook_executor 等基础设施。行任务在各自引擎上并发执行互不干扰。
 
@@ -243,7 +289,7 @@ def build_session_engine(
     """
     settings = bundle.current_settings()
     # 工具元数据：共享 mcp_manager / app_state_store / session_hook_store，
-    # 会话专属 query_engine / bg_agent_tracker 由新引擎自身提供
+    # 会话专属 query_engine / background_tracker 由新引擎自身提供
     tool_metadata = dict(bundle.engine.tool_metadata)
     tool_metadata["session_id"] = session_id
     # 每个会话持有独立检查器：计划模式等会话级覆盖不能经共享实例
@@ -272,16 +318,16 @@ def build_session_engine(
         effort=bundle.engine.effort,
         session_id=session_id,
         print_mode=print_mode,
-        goal_manager=_build_goal_manager(settings),
+        goal_service=_build_goal_service(settings),
         # 媒体能力惰性解析：每轮查询时现读盘解析当前模型能力，
         # /model set 后无需重建引擎即可生效
         capabilities_resolver=lambda: bundle.current_settings().get_model_capabilities(),
     )
     # 将引擎自身与后台代理追踪器加入工具元数据（与 build_runtime 同构）
     engine._tool_metadata["query_engine"] = engine
-    engine._tool_metadata["bg_agent_tracker"] = engine._bg_agent_tracker
-    if engine.goal_manager is not None:
-        engine._tool_metadata["goal_manager"] = engine.goal_manager
+    engine._tool_metadata["background_tracker"] = engine._background_tracker
+    if engine.goal_service is not None:
+        engine._tool_metadata["goal_service"] = engine.goal_service
     # 构造 CheckpointStore 并 attach（懒创建策略与 build_runtime 一致：
     # 不立即 mkdir，第一条用户消息提交时才落盘）
     from illusion.services.checkpoint_store import CheckpointStore
@@ -321,9 +367,9 @@ def build_session_bundle(
 def _on_task_complete(
     task_id: str,
     task: TaskRecord,
-    tracker: BackgroundAgentTracker,
+    tracker: BackgroundWorkTracker,
 ) -> None:
-    """后台任务完成后，通过 bg_agent_tracker 注入通知 XML。
+    """后台任务完成后，通过 background_tracker 注入通知 XML。
 
     支持 agent 类任务（local_agent/remote_agent/in_process_teammate）
     和 bash/powershell 后台命令（local_bash）。其他类型忽略。
@@ -405,7 +451,7 @@ def _on_task_complete(
 
 
 def _on_task_restart(
-    task_id: str, task: TaskRecord, tracker: BackgroundAgentTracker,
+    task_id: str, task: TaskRecord, tracker: BackgroundWorkTracker,
 ) -> None:
     """续聊重启的 agent 重新登记，允许新一代完成通知通过。"""
     del task_id
@@ -829,7 +875,7 @@ async def build_runtime(
         session_id=session_id,
         print_mode=print_mode,
         sandbox_permission_prompt=sandbox_permission_prompt,
-        goal_manager=_build_goal_manager(settings),
+        goal_service=_build_goal_service(settings),
         # 媒体能力惰性解析：每轮查询时现读盘解析当前模型能力，
         # /model set 后无需重建引擎即可生效
         capabilities_resolver=lambda: (
@@ -849,20 +895,20 @@ async def build_runtime(
     # 将引擎自身添加到工具元数据中，供子 agent 使用
     engine._tool_metadata["query_engine"] = engine
     # 将后台代理追踪器添加到工具元数据中，供 AgentTool 使用
-    engine._tool_metadata["bg_agent_tracker"] = engine._bg_agent_tracker
+    engine._tool_metadata["background_tracker"] = engine._background_tracker
     # 将 goal 域管理器添加到工具元数据中，供 goal 工具使用
-    if engine.goal_manager is not None:
-        engine._tool_metadata["goal_manager"] = engine.goal_manager
+    if engine.goal_service is not None:
+        engine._tool_metadata["goal_service"] = engine.goal_service
 
-    # 注册 on_task_complete 回调：后台任务完成后通知 bg_agent_tracker
-    # 闭包仅捕获 engine._bg_agent_tracker，实际逻辑委托给模块级 _on_task_complete
+    # 注册 on_task_complete 回调：后台任务完成后通知 background_tracker
+    # 闭包仅捕获 engine._background_tracker，实际逻辑委托给模块级 _on_task_complete
     def _on_task_complete_callback(task_id: str, task: TaskRecord) -> None:
-        _on_task_complete(task_id, task, engine._bg_agent_tracker)
+        _on_task_complete(task_id, task, engine._background_tracker)
 
     from illusion.tasks.manager import get_task_manager
     get_task_manager().on_task_complete = _on_task_complete_callback
     get_task_manager().on_task_restart = (
-        lambda task_id, task: _on_task_restart(task_id, task, engine._bg_agent_tracker)
+        lambda task_id, task: _on_task_restart(task_id, task, engine._background_tracker)
     )
     # 从保存的会话恢复消息（如果提供）
     if restore_messages:
@@ -1280,14 +1326,14 @@ def _update_session_meta(bundle: RuntimeBundle) -> None:
             break
     # 回退：首条真实用户消息不存在（如 goal 注入消息开局）时摘要为空，
     # 用当前 goal 的 objective 兜底，避免会话列表标题为空
-    if not summary and bundle.engine.goal_manager is not None:
-        snap = bundle.engine.goal_manager.snapshot
-        if snap is not None:
-            summary = snap.objective.strip()[:80]
+    if not summary and bundle.engine.goal_service is not None:
+        record = bundle.engine.goal_service.record
+        if record is not None:
+            summary = record.objective.strip()[:80]
     # 计算 turn_count：按真正由用户输入的消息数计算（排除 tool_result 等）
     # 一轮对话 = 一个用户输入 + 一个或多个 assistant 回复（含工具调用的中间回复）。
     # /goal 命令原文已作为真实 user 消息入库（record_goal_command），计入轮次；
-    # goal 自动续跑的 <goal_round> 注入消息非用户输入，不再单独加成
+    # goal 自动续跑的 <goal_continuation> 注入消息非用户输入，不再单独加成
     turn_count = sum(m.is_user_submission for m in bundle.engine.messages)
     # 保留原始 created_at（首次调用时不存在则用当前时间）
     existing = read_meta_from(session_dir, session_id) or {}
@@ -1457,13 +1503,6 @@ async def handle_line(
                     await print_system(pending)
             # 更新会话 meta（替代旧 save_session_snapshot）
             _update_session_meta(bundle)
-        # 处理 goal 驱动标志（/goal 创建 / resume 后立即续跑 goal 轮次）
-        if result.drive_goal and bundle.engine.goal_manager is not None:
-            try:
-                async for event in bundle.engine.drive_goal_rounds():
-                    await render_event(event)
-            except MaxTurnsExceeded as exc:
-                await print_system(f"Stopped after {exc.max_turns} turns (max_turns).")
         # 命令路径（不走 submit_message）补触发会话自动标题：/goal 创建目标的
         # 命令原文已作为 user 消息入库，需在回合结束后调度标题生成
         try:
@@ -1519,6 +1558,66 @@ async def handle_line(
     return True
 
 
+def schedule_task_snapshot(host: Any) -> None:
+    """异步推送任务快照（后台任务完成回调共用）。"""
+    from illusion.tasks import get_task_manager
+    from illusion.ui.protocol import BackendEvent
+
+    host._create_background_task(
+        host._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
+    )
+
+
+async def stop_session_work(
+    engine: Any,
+    bundle: RuntimeBundle,
+    task: asyncio.Task[Any] | None,
+    *,
+    session_ids: list[str] | None = None,
+) -> bool:
+    """暂停 active goal，并取消当前回合或空闲时的后台任务。
+
+    Returns:
+        bool: 是否执行了停止（无任何活动目标/任务时返回 False）
+    """
+    from illusion.tasks.manager import get_task_manager
+
+    stopped = False
+    service = getattr(engine, "goal_service", None)
+    if (
+        service is not None
+        and service.record is not None
+        and service.record.status == "active"
+    ):
+        service.pause("stopped")
+        await engine.flush_goal_state()
+        stopped = True
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("停止会话回合时出错")
+        return True
+    running = [
+        item
+        for item in get_task_manager().list_tasks()
+        if item.status in ("running", "pending")
+    ]
+    if session_ids is not None:
+        running = [
+            item
+            for item in running
+            if item.metadata.get("owner_session_id", "") in session_ids
+        ]
+    if running:
+        await stop_all_tasks(bundle, session_ids=session_ids)
+        return True
+    return stopped
+
+
 async def stop_all_tasks(
     bundle: RuntimeBundle, *, session_ids: list[str] | None = None
 ) -> None:
@@ -1547,9 +1646,28 @@ async def stop_all_tasks(
             import logging
             logging.getLogger(__name__).exception("停止任务 %s 时出错", t.id)
     # 清理 tracker，防止已 kill 任务触发的 notify_completed 导致 auto_resume_bg 恢复
-    tracker = bundle.engine._bg_agent_tracker
+    tracker = bundle.engine._background_tracker
     if tracker is not None:
         tracker.clear()
+
+
+def _prepare_engine_turn(bundle: RuntimeBundle) -> None:
+    """刷新自动回合前的系统提示词与最大轮次设置。"""
+    settings = bundle.current_settings()
+    bundle.engine.set_max_turns(settings.max_turns)
+    system_prompt = build_runtime_system_prompt(
+        settings,
+        cwd=str(bundle.engine.cwd),
+        latest_user_prompt=_last_user_text(bundle.engine.messages),
+        channel_hint=bundle.channel_hint,
+        permission_mode=bundle.engine.permission_checker.effective_mode,
+        plan_session_id=bundle.engine.session_id or None,
+    )
+    # 追加钩子注入的 additionalContext
+    for ctx in bundle.hook_additional_contexts:
+        if ctx:
+            system_prompt = system_prompt + "\n\n" + _wrap_in_system_reminder(ctx)
+    bundle.engine.set_system_prompt(system_prompt)
 
 
 async def handle_background_completions(
@@ -1572,7 +1690,7 @@ async def handle_background_completions(
     Returns:
         bool: 是否继续会话（始终为 True）
     """
-    tracker = bundle.engine._bg_agent_tracker
+    tracker = bundle.engine._background_tracker
     # 仅在有实际完成通知时才处理；任务仍在运行时（pending 但无 completion）
     # 直接返回，避免发起无意义的 LLM 调用
     if tracker is None or not tracker.has_completions():
@@ -1580,21 +1698,7 @@ async def handle_background_completions(
     # 后台任务可能在会话离开工作树后才完成：按会话记录恢复执行目录，
     # 保证续接的那一轮仍在同一目录下继续。
     await bundle.engine.restore_worktree_directory()
-    settings = bundle.current_settings()
-    bundle.engine.set_max_turns(settings.max_turns)
-    system_prompt = build_runtime_system_prompt(
-        settings,
-        cwd=str(bundle.engine.cwd),
-        latest_user_prompt=_last_user_text(bundle.engine.messages),
-        channel_hint=bundle.channel_hint,
-        permission_mode=bundle.engine.permission_checker.effective_mode,
-        plan_session_id=bundle.engine.session_id or None,
-    )
-    # 追加钩子注入的 additionalContext
-    for ctx in bundle.hook_additional_contexts:
-        if ctx:
-            system_prompt = system_prompt + "\n\n" + _wrap_in_system_reminder(ctx)
-    bundle.engine.set_system_prompt(system_prompt)
+    _prepare_engine_turn(bundle)
     try:
         async for event in bundle.engine.process_background_completions():
             await render_event(event)
@@ -1604,6 +1708,71 @@ async def handle_background_completions(
     _update_session_meta(bundle)
     sync_app_state(bundle)
     return True
+
+
+async def handle_goal_work(
+    bundle: RuntimeBundle,
+    work: SessionWork,
+    *,
+    print_system: SystemPrinter,
+    render_event: StreamRenderer,
+) -> bool:
+    """执行一次 goal 自动续跑工作项。
+
+    Args:
+        bundle: 运行时数据 bundle
+        work: SessionDriver 准备的 goal 工作项
+        print_system: 系统消息打印回调
+        render_event: 流式事件渲染回调
+
+    Returns:
+        bool: 是否继续会话（始终为 True）
+    """
+    if work.goal_event is not None:
+        await render_event(work.goal_event)
+    if work.prompt:
+        await bundle.engine.restore_worktree_directory()
+        _prepare_engine_turn(bundle)
+        try:
+            async for event in bundle.engine.continue_goal_turn(work.prompt):
+                await render_event(event)
+        except MaxTurnsExceeded as exc:
+            service = getattr(bundle.engine, "goal_service", None)
+            if (
+                service is not None
+                and service.record is not None
+                and service.record.status == "active"
+            ):
+                service.pause("max_turns")
+                await bundle.engine.flush_goal_state()
+                await render_event(
+                    GoalStatusEvent(kind="paused", reason="max_turns")
+                )
+            await print_system(f"Stopped after {exc.max_turns} turns (max_turns).")
+    _update_session_meta(bundle)
+    sync_app_state(bundle)
+    return True
+
+
+async def drive_session_until_idle(
+    bundle: RuntimeBundle,
+    *,
+    print_system: SystemPrinter,
+    render_event: StreamRenderer,
+) -> None:
+    """headless 路径：循环处理后台通知与 goal 续跑直到无自动工作。"""
+
+    async def _run_work(work: SessionWork) -> None:
+        if work.kind == "background":
+            await handle_background_completions(
+                bundle, print_system=print_system, render_event=render_event
+            )
+        else:
+            await handle_goal_work(
+                bundle, work, print_system=print_system, render_event=render_event
+            )
+
+    await drive_until_idle(bundle.engine, _run_work)
 
 
 def user_replay_item(message: ConversationMessage) -> dict[str, Any]:
@@ -1713,7 +1882,7 @@ async def _render_command_result(
 						})
 		await replace_transcript_items(replay_items)
 		if result.message and command_result_emitter is not None:
-			await command_result_emitter(result.message, "info")
+			await command_result_emitter(result.message, "info", result.suppress_toast)
 		return
 	elif result.clear_screen:
 		await clear_output()
@@ -1788,12 +1957,7 @@ async def _render_command_result(
 	elif result.clear_screen:
 		await clear_output()
 	if result.message and not result.replay_messages:
-		if result.drive_goal and command_result_emitter is not None:
-			# goal 驱动行（创建/resume）：轮次提示（goal_status → 第x轮）随即
-			# 到达并顶掉本回执，web 端再弹一次只会产生"看不清的闪烁"——
-			# 跳过 emitter；终端无 emitter，仍经 print_system 保留回执
-			pass
-		elif command_result_emitter is not None:
-			await command_result_emitter(result.message, "info")
+		if command_result_emitter is not None:
+			await command_result_emitter(result.message, "info", result.suppress_toast)
 		else:
 			await print_system(result.message)

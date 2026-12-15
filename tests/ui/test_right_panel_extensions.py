@@ -321,25 +321,33 @@ class TestCollectAgentTasks:
             "<result>Stopped by the user</result></task-notification>"
         )
         messages = self._messages([
-            ("assistant", [ToolUseBlock(id="front", name="agent", input={"description": "review", "run_in_background": False})]),
+            ("assistant", [ToolUseBlock(id="front", name="agent", input={"description": "review"})]),
             ("user", [ToolResultBlock(tool_use_id="front", content="Tool agent interrupted", is_error=True)]),
             ("user", [TextBlock(text=notification), TextBlock(text=notification)]),
         ])
         items = {item["id"]: item for item in _collect_agent_tasks(messages)}
         assert len(items) == 2
-        assert items["front"]["execution"] == "foreground"
+        assert items["front"]["execution"] == "background"
         assert items["front"]["status"] == "interrupted"
         assert items["a12345678"]["termination_reason"] == "user_stop"
 
-    def test_front_agent_launch_notice_skipped(self):
-        """前台 agent 的后台启动通知（非摘要）被跳过（与 /agent 过滤一致）"""
+    def test_agent_launch_receipt_creates_running_item(self):
+        """agent 启动回执立即生成后台运行中条目，后续通知按 task-id 归并。"""
         from illusion.engine.messages import ToolResultBlock, ToolUseBlock
 
         messages = self._messages([
             ("assistant", [ToolUseBlock(id="toolu_2", name="agent", input={"description": "后台任务"})]),
-            ("user", [ToolResultBlock(tool_use_id="toolu_2", content="Agent launched in background as task agent-1")]),
+            ("user", [ToolResultBlock(
+                tool_use_id="toolu_2",
+                content="Agent 'x' (agent_id=a12345678) launched in background (task_id=a12345678).",
+            )]),
         ])
-        assert _collect_agent_tasks(messages) == []
+        items = _collect_agent_tasks(messages)
+        assert len(items) == 1
+        assert items[0]["id"] == "a12345678"
+        assert items[0]["tool_use_id"] == "toolu_2"
+        assert items[0]["execution"] == "background"
+        assert items[0]["status"] == "running"
 
     def test_task_notification_types(self):
         """后台通知：agent 前缀 → 智能体；bash → 任务；最近的在最前"""
@@ -432,7 +440,7 @@ class TestCollectAgentTasks:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
 
-        from illusion.engine.query import BackgroundAgentTracker
+        from illusion.engine.background import BackgroundWorkTracker
         from illusion.tasks.manager import get_task_manager
         from illusion.ui.protocol import FrontendRequest
         from illusion.ui.runtime import _on_task_complete
@@ -440,7 +448,7 @@ class TestCollectAgentTasks:
 
         monkeypatch.setenv("ILLUSION_DATA_DIR", str(tmp_path / "data"))
         manager = get_task_manager()
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         first = manager.register_in_process_agent_task(description="review", cwd=tmp_path)
         second = manager.register_in_process_agent_task(description="other", cwd=tmp_path)
         for task in (first, second):
@@ -449,10 +457,10 @@ class TestCollectAgentTasks:
         first.metadata["source_tool_use_id"] = "same-call"
         from illusion.engine.messages import ToolResultBlock, ToolUseBlock
         messages = self._messages([
-            ("assistant", [ToolUseBlock(id="same-call", name="agent", input={"description": "review", "run_in_background": True})]),
+            ("assistant", [ToolUseBlock(id="same-call", name="agent", input={"description": "review"})]),
             ("user", [ToolResultBlock(tool_use_id="same-call", content="Tool agent interrupted", is_error=True)]),
         ])
-        session = SimpleNamespace(engine=SimpleNamespace(messages=messages, _bg_agent_tracker=tracker))
+        session = SimpleNamespace(engine=SimpleNamespace(messages=messages, _background_tracker=tracker))
         host = SimpleNamespace(_bundle=object(), _active_session_id="s1", _sessions={"s1": session}, _emit=AsyncMock())
         manager.on_task_complete = lambda task_id, task: _on_task_complete(task_id, task, tracker)
         dispatcher = WebApiDispatcher(host)

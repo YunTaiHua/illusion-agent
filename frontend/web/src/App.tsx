@@ -733,11 +733,11 @@ export default function App() {
       // 注：/agent 斜杠指令已移除，agent 创建/管理/模型设置由设置表单的
       // "代理"标签页承担（AgentsTab）；agent 任务摘要仍在右栏查看。
       // /goal → 走命令注册表（A 通道，不带 treat_as_text）：后端执行 /goal 命令，
-      // drive_goal 轮次正常流式，命令结果以 toast 呈现（创建目标的长任务入口）。
+      // 命令结果以 toast 呈现（创建目标的长任务入口）。
       // busy 时不可用，通过 toast 提示
       if (cmdName === 'goal') {
         if (session.busy) { showToast(t(lang, 'cmd_unavailable_busy').replace('{cmd}', '/goal'), 'info'); return; }
-        // busy 只随「驱动轮次」的 /goal 进入（与后端 drive_goal 标志对齐）：
+        // busy 只随会启动自动续跑的 /goal 进入（与后端命令语义对齐）：
         //   创建（非空且首词非子命令）与 resume 会立即续跑自主轮次 → 占用会话；
         //   空（状态查询）/ clear / pause / edit 为瞬时注册表操作 → 不进 busy，
         //   避免"闪一下"。语义锚点：illusion/commands/goal.py::goal_handler。
@@ -754,7 +754,11 @@ export default function App() {
           showToast(t(lang, 'goal_disabled_hint'), 'info');
           return;
         }
-        if (drivesRounds) session.setBusyTrue();
+        if (drivesRounds) {
+          session.setBusyTrue();
+          // 立即显示“正在开始目标...”，不等后端 goal_status 事件
+          session.setGoalStarting(true);
+        }
         session.sendRequest({ type: 'submit_line', line: trimmed });
         return;
       }
@@ -1509,7 +1513,7 @@ export default function App() {
           liveTurnStartIndex={session.liveTurnStartIndex}
           streamingReasoning={session.streamingReasoning} pendingToolCalls={session.pendingToolCalls}
           reasoningStreaming={session.reasoningStreaming}
-          busy={session.busy} retryStatus={session.retryStatus}
+          busy={session.busy} goalVerifying={session.goalVerifying} goalStarting={session.goalStarting} retryStatus={session.retryStatus}
           terminatedTurns={session.terminatedTurns} connected={session.connected}
           modal={session.modal} onPermissionResponse={handlePermissionResponse}
           onQuestionResponse={handleQuestionResponse}
@@ -1536,13 +1540,7 @@ export default function App() {
               onPause={() => session.sendGoalAction('pause')}
               onResume={() => session.sendGoalAction('resume')}
               onClear={() => session.sendGoalAction('clear')}
-              onDismissError={session.clearGoalActionError}
-              onBlocked={(code, message) => {
-                // blockedReason.code → 本地化文案；model-reported / 未知 code
-                // 回退后端原始 message，避免信息丢失
-                const localized = t(lang, `goal:blocked.${code}`);
-                showToast(localized.startsWith('goal:blocked.') ? message : localized, 'error');
-              }} />
+              onDismissError={session.clearGoalActionError} />
             {composer}
           </div>
         )}

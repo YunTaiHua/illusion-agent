@@ -12,7 +12,7 @@
       不超过 1 时触发；标题素材只取首条真实用户消息，不分析整段对话
     - /goal 场景：/goal 创建命令原文已作为真实 user 消息入库
       （record_goal_command），标题素材直接捕获它；仅当首条消息是 goal
-      harness 注入消息（<goal_round>，非真实用户输入）且无其他真实消息时，
+      harness 注入消息（<goal_continuation>，非真实用户输入）且无其他真实消息时，
       用当前 goal 的 objective 兜底作为标题素材
     - 一次性生成：会话已有 title（手动重命名或已生成过）则跳过
     - 工具限制：标题生成无需任何工具，使用空工具注册表，仅一轮 LLM 调用
@@ -176,7 +176,7 @@ def _user_messages(engine: Any) -> list[str]:
     """收集真实用户消息文本（排除后台任务通知、goal 注入与会话引用快照）。
 
     注：/goal 创建命令原文已作为真实 user 消息入库（record_goal_command），
-    会被收集作为标题素材；goal harness 注入的 <goal_round> 等消息被排除。
+    会被收集作为标题素材；goal harness 注入的 <goal_continuation> 等消息被排除。
     """
     from illusion.engine.messages import ToolResultBlock
     from illusion.goal.prompts import is_goal_system_message
@@ -206,17 +206,17 @@ def _user_messages(engine: Any) -> list[str]:
 def _goal_objective(engine: Any) -> str:
     """提取当前 goal 的 objective（/goal 开局时的标题素材兜底）。
 
-    兜底场景：首条消息为 goal harness 注入消息（<goal_round>，非真实用户
-    输入）且无其他真实消息时使用；/goal 命令原文已入库的场景优先走
-    _user_messages，不会落到这里。
+    兜底场景：首条消息为 goal harness 注入消息（<goal_continuation>，
+    非真实用户输入）且无其他真实消息时使用；/goal 命令原文已入库的场景
+    优先走 _user_messages，不会落到这里。
     """
-    goal_manager = getattr(engine, "goal_manager", None)
-    if goal_manager is None:
+    goal_service = getattr(engine, "goal_service", None)
+    if goal_service is None:
         return ""
-    snapshot = goal_manager.snapshot
-    if snapshot is None:
+    record = goal_service.record
+    if record is None:
         return ""
-    return (getattr(snapshot, "objective", "") or "").strip()
+    return (getattr(record, "objective", "") or "").strip()
 
 
 def _extract_title_source(engine: Any) -> str:
@@ -258,7 +258,7 @@ def maybe_schedule_title(engine: Any) -> None:
         6. 存在标题素材（首条真实用户消息 / goal objective）
 
     Args:
-        engine: QueryEngine 实例（需要 messages、goal_manager、api_client、checkpoint_store）
+        engine: QueryEngine 实例（需要 messages、goal_service、api_client、checkpoint_store）
     """
     try:
         # 子代理守卫：提取/整合/标题生成子代理自身是 QueryEngine，其回合结束

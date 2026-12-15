@@ -186,7 +186,6 @@ class InProcessBackend:
                     config=config,
                     query_context=query_context,
                     parent_registry=parent_registry,
-                    is_async=True,
                     existing_context=ctx,
                 )
             else:

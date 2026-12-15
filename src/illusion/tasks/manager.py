@@ -69,7 +69,7 @@ _TASK_LOG_TTL_DAYS = 7  # task log 保留天数
 # 后台任务（agent / bash / powershell 等）由行任务内的工具调用创建，
 # asyncio 的 contextvars 会随 create_task / 协程调用自动传播，
 # 因此在任务创建处 stamp 归属会话 ID 到 metadata["owner_session_id"]，
-# 供后台任务完成通知按归属路由到对应会话引擎的 bg_agent_tracker
+# 供后台任务完成通知按归属路由到对应会话引擎的 background_tracker
 # （避免全局单回调把完成通知投递到错误的会话）。
 # terminal 端不设置此上下文，stamp 值为空字符串，不影响现有逻辑。
 session_owner_ctx: ContextVar[str | None] = ContextVar(
@@ -103,7 +103,7 @@ class BackgroundTaskManager:
         # 原生代理通过 argv 启动、JSONL stdin 传参，不经过 shell 或全局 CLI 设置。
         self._agent_payloads: dict[str, dict[str, Any]] = {}
         self._agent_argv: dict[str, list[str]] = {}
-        # 子进程退出时回调，用于通知 bg_agent_tracker（由 runtime.py 注册）
+        # 子进程退出时回调，用于通知 background_tracker（由 runtime.py 注册）
         self.on_task_complete: Callable[[str, TaskRecord], None] | None = None
         # agent 任务续聊重启后重新登记 tracker（否则 _settled 会吞掉新完成通知）
         self.on_task_restart: Callable[[str, TaskRecord], None] | None = None

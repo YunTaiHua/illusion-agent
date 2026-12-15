@@ -251,7 +251,7 @@ async def test_run_agent_calls_run_agent_in_process_when_query_context_provided(
     await asyncio.sleep(0.3)  # 等待 _run_agent 执行
 
     assert call_log.get("called") is True
-    assert call_log.get("is_async") is True
+    assert call_log.get("called") is True
 
     await backend.shutdown_all()
 

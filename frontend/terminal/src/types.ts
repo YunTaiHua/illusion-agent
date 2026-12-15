@@ -174,22 +174,31 @@ export type TodoItemSnapshot = {
  * 后端 goal 域视图（state_snapshot.state.goal），GoalStatusLine 的数据源。
  */
 export type GoalStatus = {
-	/** goal ID（goal-<uuid>，CAS 标识） */
+	/** goal ID（goal-<uuid>） */
 	id: string;
-	/** CAS revision */
-	revision: number;
 	/** 完成目标文本 */
 	objective: string;
-	/** 相位：active | paused | blocked | complete */
-	phase: 'active' | 'paused' | 'blocked' | 'complete';
-	/** 已准入的 goal 轮数 */
-	roundsStarted: number;
-	/** 轮次上限 */
-	maxGoalRounds: number;
-	/** 进程内激活状态：armed | disarmed */
-	activation: 'armed' | 'disarmed';
-	/** 受阻原因（仅 blocked 时存在） */
-	blockedReason?: {code: string; message: string};
+	/** 状态：active | paused | complete | budget_limited */
+	status: 'active' | 'paused' | 'complete' | 'budget_limited';
+	/** token 预算（null 表示不限制） */
+	token_budget: number | null;
+	/** 已消耗 token */
+	tokens_used: number;
+	/** 已消耗时间（秒） */
+	time_used_seconds: number;
+	/** 已发起的自动续跑次数 */
+	continuations: number;
+	/** 暂停原因 */
+	pause_reason?: string | null;
+	/** 最近一次完成验证 */
+	last_verification?: {
+		passed: boolean;
+		reason: string;
+		next_action?: string | null;
+		at: number;
+	} | null;
+	created_at: number;
+	updated_at: number;
 };
 
 /**

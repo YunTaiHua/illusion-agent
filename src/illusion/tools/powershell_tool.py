@@ -358,7 +358,7 @@ class PowerShellTool(BaseTool[PowerShellToolInput]):
                 description=arguments.command[:80] or "powershell background",
             )
             task_id = record.id
-            tracker = context.metadata.get("bg_agent_tracker")
+            tracker = context.metadata.get("background_tracker")
             if tracker is not None:
                 tracker.register(task_id)
 

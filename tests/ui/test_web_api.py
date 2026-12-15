@@ -192,6 +192,27 @@ class TestWebRestoreSession:
         assert "command_result" not in types
 
 
+    @pytest.mark.asyncio
+    async def test_restore_schedules_active_goal(self, dispatcher_restore):
+        """恢复带 active goal 的会话后启动自动续跑调度。"""
+        from illusion.goal.model import GoalSettings
+        from illusion.goal.service import GoalService
+        from illusion.ui.protocol import FrontendRequest
+
+        session = dispatcher_restore._host._sessions["s1"]
+        service = GoalService(GoalSettings())
+        service.create("ship it")
+        session.engine.goal_service = service
+        session.busy = False
+        session.stopping = False
+
+        await dispatcher_restore.handle(
+            FrontendRequest(type="web_restore_session", session_id="s1")
+        )
+
+        dispatcher_restore._host._schedule_followup.assert_called_once_with(session)
+
+
 class _FakeEngine:
     """最小 engine 模拟：attach_session 以 store 为唯一权威（与真实 QueryEngine 一致）。
 

@@ -23,7 +23,7 @@ import {enterPlanModeTool, exitPlanModeTool} from './implementations/PlanTool.js
 import {enterWorktreeTool, exitWorktreeTool} from './implementations/WorktreeTool.js';
 import {cronTool} from './implementations/CronTool.js';
 import {mcpTool, listMcpResourcesTool, readMcpResourceTool} from './implementations/McpTool.js';
-import {getGoalTool, createGoalTool, updateGoalTool} from './implementations/GoalTool.js';
+import {getGoalTool} from './implementations/GoalTool.js';
 
 /** 全局工具注册表实例 */
 const registry: ToolRegistry = new Map();
@@ -109,10 +109,8 @@ function ensureInitialized(): void {
 	register(createGenericTool('send_message', 'SendMessage'));
 	register(createGenericTool('mcp_auth', 'McpAuth'));
 
-	// Goal 工具（get_goal / create_goal / update_goal）
+	// Goal 工具（只读 get_goal）
 	register(getGoalTool);
-	register(createGoalTool);
-	register(updateGoalTool);
 
 	// 渠道媒体工具（当前渠道内发/收文件）
 	register(createGenericTool('send_media', 'SendMedia'));

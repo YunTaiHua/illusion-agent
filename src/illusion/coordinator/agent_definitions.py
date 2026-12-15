@@ -105,7 +105,6 @@ class AgentDefinition(BaseModel):
     - ``base_dir``      → ``baseDir``
     - ``critical_system_reminder`` → ``criticalSystemReminder_EXPERIMENTAL``
     - ``required_mcp_servers`` → ``requiredMcpServers``
-    - ``background``    → ``background``
     - ``initial_prompt`` → ``initialPrompt``
     - ``memory``        → ``memory``
     - ``isolation``     → ``isolation``
@@ -143,7 +142,6 @@ class AgentDefinition(BaseModel):
     color: str | None = None  # AGENT_COLORS 之一
 
     # --- lifecycle ---
-    background: bool = False  # 生成时始终作为后台任务运行
     initial_prompt: str | None = None  # 附加到第一个用户回合
     memory: str | None = None  # MEMORY_SCOPES 之一
     isolation: AgentIsolation | None = None  # 与工具执行层使用同一隔离契约
@@ -391,7 +389,6 @@ _BUILTIN_AGENTS: list[AgentDefinition] = [
         system_prompt=_VERIFICATION_SYSTEM_PROMPT,  # 系统提示词
         critical_system_reminder=_VERIFICATION_CRITICAL_REMINDER,  # 关键提醒
         color="red",  # 颜色
-        background=True,  # 后台运行
         model="inherit",  # 模型
         subagent_type="verification",  # 代理类型
         source="builtin",  # 来源
@@ -407,49 +404,6 @@ def get_builtin_agent_definitions() -> list[AgentDefinition]:
         list[AgentDefinition]: 内置代理定义列表
     """
     return list(_BUILTIN_AGENTS)
-
-
-#: goal-verifier 的保留名称：goal 系统的对抗性验证子代理。
-#: 它复用 verification 的系统提示词，但作为独立内置条目可单独配置模型
-#: （settings.agent_models 的独立键），不随 verification 的模型共用。
-GOAL_VERIFIER_AGENT_NAME = "goal-verifier"
-
-
-def get_goal_verifier_definition() -> AgentDefinition:
-    """获取内置 goal-verifier 代理定义（name 与 verification 解耦）。
-
-    内容复用 verification 定义（系统提示词/工具/后台运行等），仅将
-    name 独立为 ``goal-verifier``，使模型覆盖按独立键
-    ``settings.agent_models["goal-verifier"]`` 生效。
-
-    Returns:
-        AgentDefinition: goal-verifier 代理定义
-    """
-    verifier = next(a for a in _BUILTIN_AGENTS if a.name == "verification")
-    return verifier.model_copy(update={
-        "name": GOAL_VERIFIER_AGENT_NAME,
-        "subagent_type": GOAL_VERIFIER_AGENT_NAME,
-    })
-
-
-def get_managed_agent_definitions(cwd: str | None = None) -> list[AgentDefinition]:
-    """获取"可管理"的代理定义视图：全部定义 + 内置 goal-verifier。
-
-    用于设置表单/终端命令的管理列表与内置名校验：
-    - goal-verifier 是内部专用（不在 agent 工具派发列表中）但可独立配置模型
-    - 若已存在用户/项目/插件创建的同名 ``goal-verifier`` 定义，
-      以用户定义为准，不再附加内置项
-
-    Args:
-        cwd: 项目工作目录（项目级/插件代理的加载基准）
-
-    Returns:
-        list[AgentDefinition]: 可管理代理定义列表
-    """
-    agents = get_all_agent_definitions(cwd=cwd)
-    if any(a.name == GOAL_VERIFIER_AGENT_NAME for a in agents):
-        return agents
-    return agents + [get_goal_verifier_definition()]
 
 
 # ---------------------------------------------------------------------------
@@ -562,7 +516,6 @@ def load_agents_dir(directory: Path) -> list[AgentDefinition]:
     * ``mcpServers`` / ``mcp_servers`` — MCP服务器引用或内联配置的列表
     * ``hooks`` — YAML字典的作用域hooks
     * ``color`` — AGENT_COLORS 之一
-    * ``background`` — true/false; 作为后台任务运行
     * ``initialPrompt`` / ``initial_prompt` - 附加到第一个用户回合的字符串
     * ``memory`` — MEMORY_SCOPES 之一
     * ``isolation`` — ISOLATION_MODES 之一
@@ -655,10 +608,6 @@ def load_agents_dir(directory: Path) -> list[AgentDefinition]:
             if isinstance(color_raw, str) and color_raw in AGENT_COLORS:  # 有效值
                 color = color_raw
 
-            # --- background ---
-            bg_raw = frontmatter.get("background")  # 后台
-            background = bg_raw is True or bg_raw == "true"  # 布尔转换
-
             # --- initialPrompt ---
             ip_raw = frontmatter.get("initialPrompt", frontmatter.get("initial_prompt"))  # 初始提示词
             initial_prompt: str | None = None
@@ -715,7 +664,6 @@ def load_agents_dir(directory: Path) -> list[AgentDefinition]:
                     mcp_servers=mcp_servers,  # MCP服务器
                     hooks=hooks,  # hooks
                     color=color,  # 颜色
-                    background=background,  # 后台
                     initial_prompt=initial_prompt,  # 初始提示词
                     memory=memory,  # 记忆
                     isolation=isolation,  # 隔离

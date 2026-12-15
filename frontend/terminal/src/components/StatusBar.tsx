@@ -124,17 +124,17 @@ function AgentIndicator({count}: {count: number}): React.JSX.Element {
 }
 
 /**
- * Goal 轮次指示器
+ * Goal 续跑指示器
  *
- * 显示当前 goal 的轮次进度（round N/M），置于状态栏最末（agent 之后），
+ * 显示当前 goal 的自动续跑次数，置于状态栏最末（agent 之后），
  * 与 Shell/Agent 指示器同款闪烁动画；off 阶段保留宽度占位避免布局跳动。
  * 无 goal 或 goal 已完成时不渲染。
  */
-function GoalIndicator({goal}: {goal: {roundsStarted: number; maxGoalRounds: number; phase: string} | null}): React.JSX.Element | null {
+function GoalIndicator({goal}: {goal: {continuations: number; status: string} | null}): React.JSX.Element | null {
 	const theme = useTheme();
 	const visible = useBlink(true);
-	if (!goal || goal.phase === 'complete') return null;
-	const text = ` · round ${goal.roundsStarted}/${goal.maxGoalRounds}`;
+	if (!goal || goal.status === 'complete') return null;
+	const text = ` · goal #${goal.continuations}`;
 
 	if (!visible) {
 		return <Box><Text>{' '.repeat(stringWidth(text))}</Text></Box>;
@@ -186,8 +186,8 @@ export function StatusBar({
 	const cacheCreationTokens = Number(status.context_cache_creation ?? 0);
 	const inputTokens = Number(status.context_input ?? 0);
 	const outputTokens = Number(status.context_output ?? 0);
-	// goal 视图（roundsStarted/maxGoalRounds/phase；无目标或未加载为 null）
-	const goalStatus = (status.goal as { roundsStarted: number; maxGoalRounds: number; phase: string } | null | undefined) ?? null;
+	// goal 视图（continuations/status；无目标或未加载为 null）
+	const goalStatus = (status.goal as { continuations: number; status: string } | null | undefined) ?? null;
 
 	return (
 		<Box flexDirection="column" marginTop={noMarginTop ? 0 : 1}>

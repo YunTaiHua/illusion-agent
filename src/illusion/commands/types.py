@@ -45,10 +45,10 @@ class CommandResult:
     refresh_state: bool = False  # 命令处理后是否刷新 app_state（sync_app_state）
     rewind_restored_text: str | None = None  # rewind 被回退的最后一条 user 消息（供前端回填输入框）
     rewind_restored_images: list[dict[str, Any]] | None = None
-    drive_goal: bool = False  # 命令后立即驱动 goal 轮次（/goal 创建 / resume 后）
     # 原样返回：message 是任务/智能体的真实输出数据，跳过命令消息本地化与
     # Usage 追加（逐行替换会把日志里的 Mode:/Updated 等行改写成中文）
     raw_output: bool = False
+    suppress_toast: bool = False  # Web 端不发 command_result toast（状态由 GoalBar 等呈现）
 
 
 @dataclass

@@ -464,7 +464,7 @@ async def test_rewind_restore_clears_read_dedup_cache(tmp_path: Path):
     engine._cost_tracker = CostTracker()
     engine._last_api_usage = None
     engine._last_api_usage_message_count = 0
-    engine._goal_manager = None
+    engine._goal_service = None
 
     ctx = ToolExecutionContext(
         cwd=tmp_path,

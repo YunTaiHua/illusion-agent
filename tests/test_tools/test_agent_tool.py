@@ -1,4 +1,4 @@
-"""Tests for agent tool foreground/background behavior in team mode."""
+"""Tests for agent tool always-background behavior."""
 
 from __future__ import annotations
 
@@ -48,13 +48,10 @@ async def test_agent_tool_keeps_background_outside_team_mode(tmp_path: Path, mon
         config,
         query_context,
         parent_registry,
-        *,
-        is_async: bool = False,
-        existing_context=None,
         **kwargs,
     ):
-        del config, query_context, parent_registry, existing_context, kwargs
-        calls["is_async"] = is_async
+        del config, query_context, parent_registry, kwargs
+        calls["ran"] = True
         return AgentResult(agent_id="agent-test", success=True, result_text="agent done")
 
     monkeypatch.setattr(
@@ -66,16 +63,17 @@ async def test_agent_tool_keeps_background_outside_team_mode(tmp_path: Path, mon
         AgentToolInput(
             description="run background task",
             prompt="Do a short task and return.",
-            run_in_background=True,
         ),
         context,
     )
 
     assert result.is_error is False
     assert "launched in background" in result.output
+    assert result.metadata is not None and result.metadata.get("background_launch") is True
 
-    await asyncio.sleep(0)
-    assert calls["is_async"] is True
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert calls["ran"] is True
 
 
 @pytest.mark.asyncio
@@ -118,13 +116,13 @@ async def test_agent_tool_subagent_gets_independent_file_state_cache(tmp_path: P
         AgentToolInput(
             description="run background task",
             prompt="Do a short task and return.",
-            run_in_background=True,
         ),
         context,
     )
     assert result.is_error is False
 
-    await asyncio.sleep(0)
+    for _ in range(5):
+        await asyncio.sleep(0)
     child_cache = captured["file_state_cache"]
     # 独立新缓存：非父缓存实例、初始为空（子 agent 的 read 不会被父的已读标记污染）
     assert isinstance(child_cache, FileStateCache)
@@ -169,13 +167,13 @@ async def test_agent_tool_inherits_parent_tool_metadata(tmp_path: Path, monkeypa
         AgentToolInput(
             description="run background task",
             prompt="Do a short task and return.",
-            run_in_background=True,
         ),
         context,
     )
     assert result.is_error is False
 
-    await asyncio.sleep(0)
+    for _ in range(5):
+        await asyncio.sleep(0)
     inherited = captured["tool_metadata"]
     # 活字典引用（非拷贝）：热切换写入同一字典后子 agent 立即可见
     assert inherited is engine._tool_metadata
@@ -197,10 +195,10 @@ async def test_agent_cancellation_reason_and_notification(tmp_path, monkeypatch,
 
     monkeypatch.setattr("illusion.swarm.agent_executor.run_agent_in_process", run)
     context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
-    tracker = context.metadata["query_engine"]._bg_agent_tracker
-    context.metadata["bg_agent_tracker"] = tracker
+    tracker = context.metadata["query_engine"]._background_tracker
+    context.metadata["background_tracker"] = tracker
     context.metadata["tool_use_id"] = "source-call"
-    await AgentTool().execute(AgentToolInput(description="review", prompt="review", run_in_background=True), context)
+    await AgentTool().execute(AgentToolInput(description="review", prompt="review"), context)
     manager = get_task_manager()
     record = manager.list_tasks()[0]
     await started.wait()
@@ -225,7 +223,7 @@ async def test_agent_cancellation_reason_and_notification(tmp_path, monkeypatch,
     assert "Termination reason:" in notification.result
 
 
-@pytest.mark.parametrize("field,value", [("isolation", "null"), ("mode", "null"), ("run_in_background", "false"), ("unknown", None)])
+@pytest.mark.parametrize("field,value", [("isolation", "null"), ("mode", "null"), ("unknown", None)])
 def test_agent_control_fields_reject_invalid_values(field, value):
     """控制字段不接受字符串占位或隐式布尔转换，名称仍保留字面值。"""
     from pydantic import ValidationError
@@ -265,6 +263,10 @@ async def test_agent_relative_cwd_and_literal_name(tmp_path, monkeypatch):
     context = _context(tmp_path, AppStateStore(AppState(model="demo-model", permission_mode="default")))
     result = await AgentTool().execute(AgentToolInput(description="review", prompt="review", cwd="subdir", name="null"), context)
     assert not result.is_error
+    for _ in range(10):
+        if seen:
+            break
+        await asyncio.sleep(0)
     assert seen == {"cwd": str(subdir), "name": "null"}
 
 

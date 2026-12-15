@@ -1,90 +1,69 @@
 # Goal Feature
 
-IllusionAgent's goal subsystem provides **persisted same-session completion objectives** with **autonomous continuation rounds**: bind a long-running multi-turn task as a goal on the current session, and the driver automatically injects round messages after each turn until completion, blockage, or the round cap. The goal lifecycle and authority are managed by a unified state machine, and completion claims are verified by a single adversarial verifier.
+The goal subsystem provides a **persisted completion objective for the current session**. After the user sets a goal with `/goal`, the runtime automatically starts continuation turns at session idle boundaries and uses a dedicated completion verifier to decide whether the goal is achieved, until it completes, pauses, or runs out of budget.
 
-## Concepts
+## Core Design
 
-- **goal**: one durable completion objective bound to the current session. Phases: `active | paused | blocked | complete`; every durable mutation bumps a `revision` (CAS fence, see below).
-- **goal round**: one autonomous continuation cycle. When a goal is active, the driver injects a `<goal_round>` user message after each turn ends, until completion, blockage, or the round cap (`max_goal_rounds`, default 256).
-- **goal activation**: process-local `armed | disarmed`, **not persisted**. After session restore/new, activation is always `disarmed` — only a human request to continue (model calls `update_goal action=resume`) rearms it.
+- **Single goal per session**: a session holds at most one goal record (`GoalRecord`).
+- **User-controlled**: create/edit/pause/resume/clear are triggered only by user commands (`/goal`) or UI actions (GoalBar / Ctrl+G). The model has only a read-only `get_goal` tool.
+- **Runtime continuation**: at session idle the SessionDriver checks the active goal, verifies first, then continues. Continuation is deferred while background work is running.
+- **Completion verification**: before each continuation turn the runtime sends a tool-less verification request to the current model and expects `{passed, reason, nextAction}`. When verification passes the runtime marks the goal `complete`; the model cannot declare completion itself.
 
-### Phase Transitions
+## Goal States
 
-| Operation | Source Phase | Target Phase | Authority | Notes |
-| --- | --- | --- | --- | --- |
-| `create` | none | `active` (armed) | human | Created armed; autonomous rounds start immediately |
-| `edit` | active / paused / blocked | unchanged | human | Replace objective / round cap; not allowed on complete |
-| `pause` | active | `paused` (disarmed) | human | Stops after the current round finishes |
-| `resume` | paused / blocked | `active` (armed) | human | **Only rearm path** |
-| `complete` | active / paused / blocked | `complete` (disarmed) | human or goal round | Only finalised after adversarial verification |
-| `blocked` | active / paused | `blocked` (disarmed) | human, goal round or internal | Blocked with a reason code |
+```text
+active → complete          verification passed
+active → paused            user pause / user Stop / verifier failed without nextAction / continuation cap
+active → budget_limited    tokens_used reaches token_budget
+paused → active            /goal resume or UI resume (continuations reset to zero)
+any → no goal              /goal clear
+```
 
-> **Note**: `resume` is the only way to rearm. After `/resume`, `/fork`, or any session restore, activation is always `disarmed` — the goal will not auto-continue until a human explicitly instructs continuation.
-
-### CAS Revision Fence
-
-`revision` is a **compare-and-swap (CAS) fence**: starts at 1, incremented on every durable mutation. All mutation operations must carry the exact `(id, revision)` read by the caller; mismatches are rejected with an error message containing the current values, so the model can retry immediately without an extra `get_goal` round-trip.
+| State | Meaning |
+| --- | --- |
+| `active` | Automatically continues when the session becomes idle |
+| `paused` | Stops automatic continuation until `/goal resume` |
+| `complete` | Completion verification passed |
+| `budget_limited` | Token budget exhausted; continuation stopped |
 
 ## Usage
 
-### Human Command
+### User Commands
 
+```text
+/goal [<objective>|replace <objective>|edit <objective>|pause|resume|clear]
 ```
-/goal [<objective>|clear|edit <objective>|pause|resume]
-```
 
-- `/goal fix the login crash`: create a goal and start autonomous rounds immediately
-- `/goal`: show current goal status (objective / phase / activation / rounds / revision)
-- `/goal pause`: pause (stops after the current round)
-- `/goal resume`: resume and immediately drive continuation
-- `/goal edit <new objective>`: edit the objective
-- `/goal clear`: clear the goal
+- `/goal Fix the login crash`: create a goal and start verification/continuation when idle
+- `/goal`: show current goal status
+- `/goal replace <objective>`: replace the goal (new id)
+- `/goal edit <objective>`: edit the objective text
+- `/goal pause` / `/goal resume` / `/goal clear`
+- All goal mutation commands are rejected in Plan mode
 
-`create` and `resume` return `drive_goal=True`, which triggers immediate goal round driving; all other operations are pure state mutations.
-
-### Model Tools
+### Model Tool
 
 | Tool | Purpose |
 | --- | --- |
-| `get_goal` | Read the current goal (exact id/revision/phase/rounds/activation/blocked reason); call before updating |
-| `create_goal` | Create a goal (requires a direct human turn; intent may be inferred without explicit "create a goal" wording) |
-| `update_goal` | `edit / pause / resume / complete / blocked` (edit/pause/resume require human; complete/blocked accept human or goal round) |
+| `get_goal` | Read the current goal JSON (status, continuation count, token usage, last verification) |
 
-All three tools share a unified `GOAL_OUTPUT` compact JSON format: `{ goal: { id, revision, objective, phase, roundsStarted, maxGoalRounds, blockedReason? }, activation }`.
+## Continuation and Verification Flow
 
-## Round Driving
+1. The session becomes idle and the SessionDriver finds an active goal.
+2. Skip/defer in Plan mode or while background work is pending; if `continuations` reached `max_continuations`, pause with `round_limit`.
+3. For a newly created or resumed goal with no goal-driven work yet, run the first work turn directly; verification starts after that turn. Before each later continuation, run the completion verifier (tool-less single model request):
+   - Pass: mark the goal `complete` and stop.
+   - Fail with `nextAction`: start the next continuation turn; the prompt carries the verifier `reason/nextAction`.
+   - Fail without `nextAction`: pause the goal (`verification_failed`).
+4. Continuation turns inject a `<goal_continuation>` user message (model-only, not shown as a real user message in the UI). The prompt includes the objective, budget, the previous verification feedback, and a short completion check, with an explicit instruction not to mark the goal complete.
+5. Per-turn conversation usage accumulates toward the goal; elapsed time is wall-clock (including waiting for background work), while completion-verifier usage counts toward session cost but not the goal token budget. Exceeding `token_budget` marks the goal `budget_limited`.
+6. User Stop during a running continuation turn pauses the goal with `reason=stopped`.
 
-After each turn, the engine checks `should_continue()` and injects the next `<goal_round>` message only when **active + armed + rounds under cap + no pending wrap-up**:
+## Frontend
 
-- `admit_round()` increments `rounds_started` by one; if at the cap, it auto-blocks with `block('round-limit')` and stops.
-- Round messages are tagged with source `goal`, which determines tool authority checks (`human` vs `goal`).
-- Backend drivers (`backend_host` / `ws_host`) immediately drive continuation on `resume` when the session is idle, and guard `active_line_task` uniqueness against rapid double-clicks causing orphan tasks.
-
-## Completion Verification
-
-When the model claims completion via `update_goal(action: "complete")`, the harness (not the model) synchronously spawns **one** adversarial verifier subagent — reusing IllusionAgent's own `verification` agent definition (`coordinator/agent_definitions.py`, whose system prompt requires a trailing `VERDICT: PASS|FAIL|PARTIAL` line).
-
-- Evidence packet layout: `OBJECTIVE / CHANGES_FILE / CHANGED_FILES / PLAN_CHANGES / FINAL_RESPONSE / PRIOR_GAPS` (prefers git porcelain + `git diff HEAD`, falls back to file-history; patch file truncated at 256 KiB).
-- **Fail-closed**: an unparseable verifier output synthesises a FAIL, rejecting the completion claim.
-- **Infra fail-open**: if the verifier cannot be spawned (infrastructure failure), completion is accepted so harness bugs never wedge the user.
-- FAIL/PARTIAL → gaps are fed back to the implementer; the goal stays active.
-- Consecutive rejections reaching `verification_max_attempts` (default 10) → auto-blocked (`verification-cap`).
-- Identical gap fingerprints (normalised report hash) across consecutive attempts → auto-blocked (`verification-stall`).
-- Under goal-round source, `blocked` before `blocked_after_consecutive_rounds` (default 3) rounds is mechanically rejected (`GOAL_TOOL_BLOCK_THRESHOLD`).
-
-### Blocked Reason Codes
-
-| code | Trigger |
-| --- | --- |
-| `round-limit` | Autonomous rounds reached `max_goal_rounds` |
-| `model-reported` | Model reports a blocker via `update_goal(action="blocked")` |
-| `verification-cap` | Verification rejections reached `verification_max_attempts` |
-| `verification-stall` | Same gap fingerprint repeated across consecutive attempts |
-
-## Frontends
-
-- **Web**: GoalBar above the composer — phase label + objective + round counter (`roundsStarted/maxGoalRounds`) + action icons (pause when active, resume when paused, always edit and clear). Edit switches to an inline form (Enter to save, Esc to cancel, blank disables save). Blocked state shows the blocker reason. Editing is available during active state and takes effect on subsequent rounds without interrupting the current one; pause means "stops after the current round finishes".
-- **Terminal**: `Ctrl+G` enters goal operation mode (two-step), then `Ctrl+P` pause, `Ctrl+R` resume, `Ctrl+E` edit, `Ctrl+D` clear, `Esc` exit. Because Chinese IME/input boxes intercept bare characters, the second step only responds to Ctrl combinations. While a goal is active, the bottom Shimmer (Spinner) is replaced by the Goal status line (phase + objective + round counter); `Ctrl+E` opens an inline multi-line editor (`GoalEditBox`) with line wrapping and scrolling.
+- **Web**: GoalBar above the composer shows status label, objective, continuation count, and actions (pause/resume/edit/clear).
+- **Terminal**: `Ctrl+G` two-step mode (`Ctrl+P` pause, `Ctrl+R` resume, `Ctrl+E` edit, `Ctrl+D` clear, `Esc` exit); the status line shows the goal while active.
+- `goal_status` events carry `kind` (`continued|completed|paused|budget_limited`), `iteration`, `reason`, and `message`.
 
 ## Configuration (`settings.json`)
 
@@ -92,10 +71,8 @@ When the model claims completion via `update_goal(action: "complete")`, the harn
 {
   "goal": {
     "enabled": true,
-    "default_max_goal_rounds": 256,
-    "blocked_after_consecutive_rounds": 3,
-    "verification_enabled": true,
-    "verification_max_attempts": 10
+    "max_continuations": 256,
+    "default_token_budget": null
   }
 }
 ```
@@ -103,27 +80,23 @@ When the model claims completion via `update_goal(action: "complete")`, the harn
 | Field | Default | Description |
 | --- | --- | --- |
 | `enabled` | `true` | Enable the goal subsystem |
-| `default_max_goal_rounds` | `256` | Default automatic continuation round limit |
-| `blocked_after_consecutive_rounds` | `3` | Minimum consecutive rounds before `blocked` is allowed under goal-round source |
-| `verification_enabled` | `true` | Enable adversarial verification |
-| `verification_max_attempts` | `10` | Verification rejections before auto-blocking |
+| `max_continuations` | `256` | Maximum automatic continuations per goal; reaching it pauses the goal (`round_limit`) |
+| `default_token_budget` | `null` | Default token budget for new goals (`null` = unlimited) |
 
 ## Persistence
 
-Goal state is persisted as `_goal` rows (last-wins snapshots) in the session's `context.jsonl`; `/resume` and `/fork` restore it automatically, but activation is always `disarmed` afterwards (a human `resume` is required to rearm). `/new` and full_reset clear the goal state entirely.
+The goal is stored as a `_goal` line (last-wins snapshot) in the session `context.jsonl`; rewind keeps line-truncation semantics (rewinding before the goal line means no goal). `/new` and full reset clear the goal.
 
-## Error Codes
+Only the current record format is parsed; incompatible historical `_goal` payloads are treated as no goal.
 
-| code | Semantics |
+## Module Layout
+
+| File | Responsibility |
 | --- | --- |
-| `GOAL_TOOL_INVALID_UPDATE` | Parameter or CAS validation failed (empty objective, id/revision mismatch, etc.) |
-| `GOAL_TOOL_AUTHORITY_REQUIRED` | Insufficient authority: mutation requires human or current goal round |
-| `GOAL_TOOL_BLOCK_THRESHOLD` | `blocked` before the minimum consecutive round count under goal-round source |
-| `GOAL_TOOL_CONFLICT` | State conflict (e.g. creating a goal when one already exists) |
-
-## Typical Workflow
-
-1. User proposes a long-running task → model calls `create_goal` (or the human types `/goal <task>`), the goal enters `active` and is armed.
-2. After each turn, a `<goal_round>` is automatically injected to continue execution until completion or blockage.
-3. Model claims `complete` → adversarial verification: PASS finalises the terminal state; FAIL/PARTIAL feeds gaps back for continued fixing.
-4. The human can interrupt at any time with `/goal pause` (stops after the current round), `/goal edit` (rewrites the objective, takes effect on subsequent rounds), `/goal resume` (resumes and continues), or `/goal clear` (removes the goal).
+| `goal/model.py` | `GoalRecord` / `GoalStatus` / `GoalVerification` / `GoalSettings` |
+| `goal/service.py` | State transitions, usage accounting, persisted payload |
+| `goal/verifier.py` | Completion verification request and JSON parsing (fail-open) |
+| `goal/prompts.py` | Continuation/verification prompts and pseudo-message detection |
+| `commands/goal.py` | `/goal` command |
+| `tools/goal_tools.py` | Read-only `get_goal` tool |
+| `runtime/session_driver.py` | Idle scheduling: background completions first, then goal continuation |

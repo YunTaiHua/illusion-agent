@@ -313,8 +313,6 @@ export interface AgentSnapshot {
   color?: string | null;
   /** 模型覆盖（可选，null 表示继承默认） */
   model?: string | null;
-  /** 是否为后台代理 */
-  background?: boolean;
   /** 是否启用（用户级禁用列表回显；缺省视为启用） */
   enabled?: boolean;
 }
@@ -322,11 +320,10 @@ export interface AgentSnapshot {
 /**
  * 智能体与任务条目接口
  *
- * web_agent_tasks 推送的单个条目（复用 /agent 指令的双数据源：
- * 前台 agent 工具结果 + 后台 task-notification）。
+ * web_agent_tasks 推送的单个条目（agent 启动回执 + task-notification）。
  */
 export interface AgentTaskItem {
-  /** 条目 ID（前台 agent 为 tool_use_id；后台任务为 task_id，可传给 /agent 查摘要） */
+  /** 条目 ID（agent 或后台任务 ID，可传给 /agent 查摘要） */
   id: string;
   /** 展示标题（agent 的 description/name 或任务名） */
   title: string;
@@ -338,7 +335,7 @@ export interface AgentTaskItem {
   summary: string;
   /** 后端确认该任务仍可取消（历史记录无此字段） */
   can_stop?: boolean;
-  execution?: 'foreground' | 'background';
+  execution?: 'background';
   termination_reason?: string | null;
   /** 右栏执行详情关联的工具调用 ID（仅 agent） */
   tool_use_id?: string;
@@ -631,7 +628,7 @@ export type FrontendRequest =
   | { type: 'agent_generate_cancel'; request_id: string }
   | { type: 'agent_wizard_submit'; fields: Record<string, unknown>; scope: 'user' | 'project'; cwd?: string }
   // === Goal 状态栏操作（GoalBar 的 pause/resume/edit/clear）===
-  | { type: 'goal_action'; goal_action: 'pause' | 'resume' | 'edit' | 'clear'; goal_id?: string; revision?: number; objective?: string; session_id?: string }
+  | { type: 'goal_action'; goal_action: 'pause' | 'resume' | 'edit' | 'clear'; objective?: string; session_id?: string }
   // === 内置浏览器（右栏可视化面板；browser-use 插件）===
   | { type: 'web_browser_open' }
   | { type: 'web_browser_close' }
@@ -788,7 +785,7 @@ export interface BackendEvent {
   /** 群体协作通知列表快照（可选） */
   swarm_notifications?: SwarmNotificationSnapshot[];
   /** 指令结果数据（可选） */
-  command_result_data?: { message: string; type: 'success' | 'error' | 'info'; request_id?: string };
+  command_result_data?: { message: string; type: 'success' | 'error' | 'info'; request_id?: string; suppress_toast?: boolean };
   // === rewind / 会话回退事件字段 ===
   /** session_rewind 携带的被回退 user 消息（回填输入框用） */
   restored_text?: string;
@@ -911,13 +908,12 @@ export interface BackendEvent {
   goal_action?: string;
   /** goal_action_result 失败时的 {code, message}（可选） */
   goal_error?: { code: string; message: string };
-  /** goal_status 携带的结构化轮次生命周期（round/wrapup/limit/disarmed） */
+  /** goal_status 携带的生命周期事件（continued/completed/paused/budget_limited） */
   goal_status?: {
     kind: string;
-    round?: number;
-    max_rounds?: number;
-    phase?: string;
-    /** 后端按 ui_language 本地化好的 toast 文案（前端直接展示，不再自行本地化） */
+    iteration?: number;
+    reason?: string;
+    /** 后端按 ui_language 本地化好的 toast 文案（前端直接展示） */
     message?: string;
   };
   /** toast 事件携带的通知载荷（监管外提醒，可透传系统级通知） */
@@ -930,22 +926,31 @@ export interface BackendEvent {
  * 后端 goal 域视图（goal/status_payload），随会话级状态推送。
  */
 export interface GoalStatus {
-  /** goal ID（goal-<uuid>，CAS 标识） */
+  /** goal ID（goal-<uuid>） */
   id: string;
-  /** CAS revision */
-  revision: number;
   /** 完成目标文本 */
   objective: string;
-  /** 相位：active | paused | blocked | complete */
-  phase: 'active' | 'paused' | 'blocked' | 'complete';
-  /** 已准入的 goal 轮数 */
-  roundsStarted: number;
-  /** 轮次上限 */
-  maxGoalRounds: number;
-  /** 进程内激活状态：armed | disarmed */
-  activation: 'armed' | 'disarmed';
-  /** 受阻原因（仅 blocked 时存在） */
-  blockedReason?: { code: string; message: string };
+  /** 状态：active | paused | complete | budget_limited */
+  status: 'active' | 'paused' | 'complete' | 'budget_limited';
+  /** token 预算（null 表示不限制） */
+  token_budget: number | null;
+  /** 已消耗 token */
+  tokens_used: number;
+  /** 已消耗时间（秒） */
+  time_used_seconds: number;
+  /** 已发起的自动续跑次数 */
+  continuations: number;
+  /** 暂停原因（仅 paused/budget_limited） */
+  pause_reason?: string | null;
+  /** 最近一次完成验证 */
+  last_verification?: {
+    passed: boolean;
+    reason: string;
+    next_action?: string | null;
+    at: number;
+  } | null;
+  created_at: number;
+  updated_at: number;
 }
 
 /**
@@ -1047,12 +1052,8 @@ export interface AgentEntry {
   workspace: string | null;
   /** 显示颜色 */
   color: string | null;
-  /** 是否始终后台运行 */
-  background: boolean;
   /** 是否启用（用户级禁用列表回显；缺省视为启用） */
   enabled?: boolean;
-  /** goal 专用标记（仅内置 goal-verifier 为 true，前端展示"Goal 专用"徽标） */
-  goal_specific: boolean;
   /** 生效模型引用（env_N.model_M）；null 表示继承当前会话模型 */
   model: string | null;
   /** 生效模型名（解析后的裸名，用于展示） */

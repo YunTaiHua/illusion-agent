@@ -1,58 +1,30 @@
-"""
-Goal 子系统
-===========
+"""Goal 子系统。
 
-goal 域状态机 + round driver + 模型工具；完成声明由单对抗性验证者
-（复用 illusion 自己的 verification 代理）复核。
+会话级目标记录、自动续跑与完成验证。
 
 主要组件：
-    - GoalManager: goal 域状态机（manager.py）
-    - run_goal_verification: 完成声明的对抗性验证编排（verifier.py）
-    - 提示词原文（prompts.py）
+    - GoalService: 目标状态服务（service.py）
+    - verify_goal_completion: 完成验证（verifier.py）
+    - 提示词与伪消息识别（prompts.py）
 """
 
-from illusion.goal.manager import GoalManager
-from illusion.goal.types import (
-    BLOCK_CODE_MODEL_REPORTED,
-    BLOCK_CODE_ROUND_LIMIT,
-    BLOCK_CODE_VERIFICATION_CAP,
-    BLOCK_CODE_VERIFICATION_STALL,
-    GoalActivation,
-    GoalBlockReason,
+from illusion.goal.model import (
     GoalError,
-    GoalPersistedState,
-    GoalPhase,
+    GoalRecord,
     GoalSettings,
-    GoalSnapshot,
-    GoalTurnSource,
-    GoalView,
-    PendingWrapup,
+    GoalStatus,
+    GoalVerification,
 )
-from illusion.goal.verifier import (
-    VerificationOutcome,
-    gaps_fingerprint,
-    parse_verdict,
-    run_goal_verification,
-)
+from illusion.goal.service import GoalService
+from illusion.goal.verifier import parse_goal_verification, verify_goal_completion
 
 __all__ = [
-    "BLOCK_CODE_MODEL_REPORTED",
-    "BLOCK_CODE_ROUND_LIMIT",
-    "BLOCK_CODE_VERIFICATION_CAP",
-    "BLOCK_CODE_VERIFICATION_STALL",
-    "GoalActivation",
-    "GoalBlockReason",
     "GoalError",
-    "GoalManager",
-    "GoalPersistedState",
-    "GoalPhase",
+    "GoalRecord",
+    "GoalService",
     "GoalSettings",
-    "GoalSnapshot",
-    "GoalTurnSource",
-    "GoalView",
-    "PendingWrapup",
-    "VerificationOutcome",
-    "gaps_fingerprint",
-    "parse_verdict",
-    "run_goal_verification",
+    "GoalStatus",
+    "GoalVerification",
+    "parse_goal_verification",
+    "verify_goal_completion",
 ]

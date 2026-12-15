@@ -54,6 +54,7 @@ from illusion.engine.stream_events import (
     ToolProgressEvent,
 )
 from illusion.goal.prompts import is_goal_system_message
+from illusion.runtime.session_driver import SessionDriver, SessionWork
 from illusion.services.agent_creator import (
     generate_agent_from_description,
     list_available_models,
@@ -74,10 +75,13 @@ from illusion.ui.protocol import (
 )
 from illusion.ui.runtime import (
     RuntimeBundle,
+    apply_goal_ui_action,
     build_runtime,
     close_runtime,
     handle_background_completions,
+    handle_goal_work,
     handle_line,
+    schedule_task_snapshot,
     start_runtime,
     sync_app_state,
 )
@@ -178,6 +182,8 @@ class ReactBackendHost:
         self._question_requests: dict[str, asyncio.Future[str | dict[Any, Any]]] = {}      # 用户问答
         self._session_allowed_tools: set[str] = set()          # 本会话内允许的工具（不持久化）
         self._busy = False            # 忙碌状态
+        self._auto_busy = False       # 当前 busy 是否由自动回合持有
+        self._pending_lines: list[str] = []  # 自动回合期间提交的用户输入
         self._running = True           # 运行状态
         self._active_line_task: asyncio.Task[bool] | None = None    # 当前任务
         # 跟踪每个工具名称的最后输入，用于富事件发射
@@ -247,20 +253,14 @@ class ReactBackendHost:
             _original_on_task_complete = _task_manager.on_task_complete
 
             def _wrapped_on_task_complete(task_id: str, task: TaskRecord) -> None:
-                # 先调用原回调（通知 bg_agent_tracker）
+                # 先调用原回调（通知 background_tracker）
                 if _original_on_task_complete is not None:
                     _original_on_task_complete(task_id, task)
                 # 异步发送 tasks_snapshot，让前端 statusBar 立即更新
-                self._create_background_task(
-                    self._emit(BackendEvent.tasks_snapshot(_task_manager.list_tasks()))
-                )
-                # 后台任务完成且主循环空闲 → 自动进入 busy 处理积压通知。
-                # 修复：idle 超时/用户退出 busy 后，通知只发前端提示但无人消费，
-                # 只能等手动输入。此处自动调度 _auto_resume_bg 恢复处理。
+                schedule_task_snapshot(self)
+                # 后台任务完成且主循环空闲 → 自动调度下一项工作。
                 if not self._busy and self._bundle is not None:
-                    tracker = self._bundle.engine._bg_agent_tracker
-                    if tracker is not None and tracker.has_completions():
-                        self._create_background_task(self._auto_resume_bg())
+                    self._schedule_followup()
 
             _task_manager.on_task_complete = _wrapped_on_task_complete
 
@@ -306,6 +306,8 @@ class ReactBackendHost:
 
             # 8. 主分发循环
             self._running = True
+            # 恢复出的 active goal 在空闲时继续自动续跑
+            self._schedule_followup()
             while self._running:
                 req = await self._request_queue.get()
                 if req.type == "shutdown":
@@ -479,6 +481,7 @@ class ReactBackendHost:
                 await self._emit(BackendEvent(type="error", message="Session is busy"))
                 return
             self._busy = True
+            self._auto_busy = False
             try:
                 self._active_line_task = asyncio.create_task(
                     self._apply_select_command(
@@ -492,7 +495,7 @@ class ReactBackendHost:
             finally:
                 self._active_line_task = None
                 self._busy = False
-                self._create_background_task(self._check_post_idle_bg())
+                self._schedule_followup()
             if not should_continue:
                 await self._emit(BackendEvent(type="shutdown"))
                 self._running = False
@@ -520,14 +523,19 @@ class ReactBackendHost:
             )
             return
         # 忙碌中
+        line = (req.line or "").strip()
         if self._busy:
+            if self._auto_busy:
+                if line:
+                    self._pending_lines.append(line)
+                return
             await self._emit(BackendEvent(type="error", message="Session is busy"))
             return
         # 处理提交的行
-        line = (req.line or "").strip()
         if not line:
             return
         self._busy = True
+        self._auto_busy = False
         try:
             self._active_line_task = asyncio.create_task(self._process_line(line))
             should_continue = await self._active_line_task
@@ -536,7 +544,7 @@ class ReactBackendHost:
         finally:
             self._active_line_task = None
             self._busy = False
-            self._create_background_task(self._check_post_idle_bg())
+            self._schedule_followup()
         if not should_continue:
             await self._emit(BackendEvent(type="shutdown"))
             self._running = False
@@ -835,17 +843,38 @@ class ReactBackendHost:
                         BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=event.message))
                     )
                 return
-            # goal 轮次生命周期：结构化事件（TUI 的轮次经 StatusBar/Shimmer
-            # 状态呈现，此处仅转发；前端按需忽略）
+            # goal 生命周期事件：结构化转发 + 终端可见提示
             if isinstance(event, GoalStatusEvent):
+                from illusion.config.i18n import goal_pause_reason_label as _reason_label
+                from illusion.config.i18n import t as _t
+
+                if event.kind == "continued":
+                    text = _t("goal_status_continued", iteration=event.iteration or 0)
+                elif event.kind == "completed":
+                    text = _t("goal_status_completed")
+                elif event.kind == "budget_limited":
+                    text = _t("goal_status_budget_limited")
+                else:
+                    text = _t(
+                        "goal_status_paused",
+                        reason=_reason_label(event.reason or ""),
+                    )
+                # 续跑中的状态由 StatusBar 的 goal 指示器呈现，不再刷命令回执行
+                if event.kind != "continued":
+                    await self._emit(
+                        BackendEvent(
+                            type="command_result",
+                            command_result_data={"message": text, "type": "info"},
+                        )
+                    )
                 await self._emit(
                     BackendEvent(
                         type="goal_status",
                         goal_status={
                             "kind": event.kind,
-                            "round": event.round,
-                            "max_rounds": event.max_rounds,
-                            "phase": event.phase,
+                            "iteration": event.iteration,
+                            "reason": event.reason,
+                            "message": event.message or text,
                         },
                     )
                 )
@@ -853,87 +882,128 @@ class ReactBackendHost:
 
         return _render_event
 
-    async def _auto_resume_bg(self) -> None:
-        """后台完成通知到达且主循环空闲时，自动进入 busy 处理通知。
+    def _schedule_followup(self) -> None:
+        """空闲时调度下一项工作：待处理用户输入优先，其次请求队列，最后自动工作。"""
+        if self._busy or self._bundle is None or not self._running:
+            return
+        if self._pending_lines:
+            line = self._pending_lines.pop(0)
+            self._busy = True
+            self._create_background_task(self._run_pending_line(line))
+            return
+        queue = getattr(self, "_request_queue", None)
+        if queue is not None and not queue.empty():
+            return
+        self._create_background_task(self._auto_work())
 
-        修复：idle 超时/用户退出 busy 后，通知只发前端 bg_agent_status 提示
-        但无人消费，只能等手动输入。此方法由 on_task_complete 包装回调调度，
-        自动恢复主循环处理积压通知。
-        """
-        if self._busy or self._bundle is None:
+    async def _run_pending_line(self, line: str) -> None:
+        """执行自动回合期间入队的用户输入。"""
+        if self._bundle is None:
+            self._busy = False
             return
-        tracker = self._bundle.engine._bg_agent_tracker
-        # 仅在有实际完成通知时才恢复处理，避免任务未完成时误触发 LLM 调用
-        if tracker is None or not tracker.has_completions():
-            return
-        self._busy = True
+        self._auto_busy = False
+        self._active_line_task = asyncio.current_task()
+        cancelled = False
+        should_continue = True
         try:
-            self._active_line_task = asyncio.create_task(self._process_bg_completions())
-            await self._active_line_task
+            should_continue = await self._process_line(line)
         except asyncio.CancelledError:
-            pass
+            cancelled = True
+            raise
         except Exception:
-            log.exception("处理后台完成通知时出错")
-            # 确保前端 busy 状态释放，避免异常路径卡死输入框
+            log.exception("待处理用户输入执行出错")
             await self._emit(BackendEvent(type="line_complete"))
         finally:
             self._active_line_task = None
             self._busy = False
+            if not cancelled and self._running:
+                self._schedule_followup()
+        if not should_continue:
+            await self._emit(BackendEvent(type="shutdown"))
+            self._running = False
 
-    async def _check_post_idle_bg(self) -> None:
-        """_busy 变为 False 后检查是否有后台完成通知需要自动恢复。
-
-        弥补斜杠命令执行期间后台完成通知被跳过的缺口：命令执行完后
-        _busy=False，但后台在命令期间完成的通知未被消费，用此方法
-        触发 _auto_resume_bg 恢复处理。
-        """
-        if self._bundle is not None:
-            tracker = self._bundle.engine._bg_agent_tracker
-            if tracker is not None and tracker.has_completions():
-                self._create_background_task(self._auto_resume_bg())
+    async def _auto_work(self) -> None:
+        """执行一项自动工作，结束后继续调度直到没有待处理项。"""
+        if self._busy or self._bundle is None:
+            return
+        self._busy = True
+        self._auto_busy = True
+        self._active_line_task = asyncio.current_task()
+        cancelled = False
+        did_work = False
+        try:
+            driver = SessionDriver(self._bundle.engine)
+            work = await driver.next_work()
+            did_work = work is not None
+            if work is not None:
+                if work.kind == "background":
+                    await self._process_bg_completions()
+                else:
+                    await self._process_goal_work(work)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:
+            log.exception("自动回合执行出错")
+            await self._update_phase("idle")
+            await self._emit(self._status_snapshot())
+            await self._emit(BackendEvent(type="line_complete"))
+        finally:
+            self._auto_busy = False
+            self._active_line_task = None
+            self._busy = False
+            if (did_work or self._pending_lines) and not cancelled and self._running:
+                self._schedule_followup()
 
     async def _process_bg_completions(self) -> bool:
         """处理积压的后台完成通知（自动进入 busy），不新增用户输入。"""
         assert self._bundle is not None
-        # 清除上一轮的工具调用去重记录
         self._emitted_tool_started_ids.clear()
-        # 更新会话阶段为思考中
         await self._update_phase("thinking")
 
         async def _print_system(message: str) -> None:
-            """打印系统消息。"""
             await self._emit(
                 BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=message))
             )
 
-        # 复用共享的事件渲染器（含 TodoWrite/plan_mode_change 处理）
         _render_event = await self._make_render_event()
-
         should_continue = await handle_background_completions(
             self._bundle,
             print_system=_print_system,
             render_event=_render_event,
         )
-
-        # 更新会话阶段为空闲
         await self._update_phase("idle")
         await self._emit(self._status_snapshot())
         await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
         await self._emit(BackendEvent(type="line_complete"))
         return should_continue
 
+    async def _process_goal_work(self, work: SessionWork) -> None:
+        """执行一次 goal 续跑工作并完成宿主收尾。"""
+        assert self._bundle is not None
+        self._emitted_tool_started_ids.clear()
+        await self._update_phase("thinking")
+
+        async def _print_system(message: str) -> None:
+            await self._emit(
+                BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=message))
+            )
+
+        _render_event = await self._make_render_event()
+        await handle_goal_work(
+            self._bundle,
+            work,
+            print_system=_print_system,
+            render_event=_render_event,
+        )
+        await self._update_phase("idle")
+        await self._emit(self._status_snapshot())
+        await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
+        await self._emit(BackendEvent(type="line_complete"))
+
     async def _handle_goal_action(self, req: FrontendRequest) -> None:
-        """处理 goal 快捷键操作（Ctrl+G 两段式的 pause/resume/edit/clear）。
-
-        与 /goal 命令同源的 human 权威操作，但经 stdin 即时分发绕过行任务
-        串行路径，busy 中（goal 自动续跑期间）立即生效：pause/clear 使
-        当前轮结束后停止续跑，edit 对下一轮生效，resume 空闲时立即驱动。
-
-        Args:
-            req: goal_action 请求（带 CAS goal_id/revision）
-        """
+        """处理 goal 快捷键操作（pause/resume/edit/clear）。"""
         from illusion.config.i18n import t as _t
-        from illusion.goal.types import GoalError
 
         _RESULT_KEYS = {
             "pause": "goal_action_paused",
@@ -941,10 +1011,9 @@ class ReactBackendHost:
             "edit": "goal_action_edited",
             "clear": "goal_action_cleared",
         }
-
         action = req.goal_action or ""
         bundle = self._bundle
-        if bundle is None:
+        if bundle is None or bundle.engine.goal_service is None:
             await self._emit(BackendEvent(
                 type="goal_action_result",
                 success=False,
@@ -952,70 +1021,22 @@ class ReactBackendHost:
                 goal_error={"code": "goal-disabled", "message": "goal feature is disabled"},
             ))
             return
-        manager = bundle.engine.goal_manager
-        if manager is None:
+        ok, error = await apply_goal_ui_action(bundle.engine, action, req.objective or "")
+        if not ok:
             await self._emit(BackendEvent(
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": "goal-disabled", "message": "goal feature is disabled"},
-            ))
-            return
-        # 快捷键是人类操作：权威来源切换为 human
-        manager.current_source = "human"
-        try:
-            if action == "clear":
-                manager.clear(req.goal_id, req.revision)
-            else:
-                # pause/resume/edit 需要精确 CAS（goal_id + revision）；缺失时拒绝
-                if (
-                    not req.goal_id
-                    or not isinstance(req.revision, int)
-                    or isinstance(req.revision, bool)
-                    or req.revision < 1
-                ):
-                    raise GoalError(
-                        "goal_id/revision are required for this goal action",
-                        code="GOAL_TOOL_INVALID_UPDATE",
-                    )
-                gid: str = req.goal_id
-                rev: int = req.revision
-                if action == "pause":
-                    manager.pause(gid, rev)
-                elif action == "resume":
-                    manager.resume(gid, rev)
-                elif action == "edit":
-                    objective = (req.objective or "").strip()
-                    if not objective:
-                        raise GoalError(
-                            "objective must be a non-empty string",
-                            code="GOAL_TOOL_INVALID_UPDATE",
-                        )
-                    manager.edit(gid, rev, objective=objective)
-                else:
-                    raise GoalError(
-                        f"unknown goal action: {action}",
-                        code="GOAL_TOOL_INVALID_UPDATE",
-                    )
-        except GoalError as exc:
-            await self._emit(BackendEvent(
-                type="goal_action_result",
-                success=False,
-                goal_action=action,
-                goal_error={"code": exc.code, "message": exc.message},
+                goal_error={"code": "goal-error", "message": error},
             ))
             await self._emit(BackendEvent(
                 type="command_result",
                 command_result_data={
-                    "message": _t("goal_action_failed", message=exc.message),
+                    "message": _t("goal_action_failed", message=error),
                     "type": "error",
                 },
             ))
             return
-        # 成功：goal 状态落盘并立即推送（不等行任务边界）
-        store = bundle.engine.checkpoint_store
-        if store is not None and manager.dirty:
-            await store.append_goal(manager.persisted_state())
         await self._emit(BackendEvent(
             type="goal_action_result",
             success=True,
@@ -1028,57 +1049,10 @@ class ReactBackendHost:
                 "type": "success",
             },
         ))
+        sync_app_state(bundle)
         await self._emit(self._status_snapshot())
-        # resume 且空闲：立即驱动续跑（与 /goal resume 的 drive_goal 路径一致；
-        # busy 时当前轮结束的空闲边界自然续跑，不重复驱动）
-        # 已有活跃行任务时跳过：防止快速连按两次 resume 覆盖 _active_line_task
-        # 造成孤儿任务与 _busy 状态不一致
-        if (
-            action == "resume"
-            and not self._busy
-            and (self._active_line_task is None or self._active_line_task.done())
-        ):
-            self._busy = True
-            try:
-                self._active_line_task = asyncio.create_task(self._drive_goal_line())
-                await self._active_line_task
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._active_line_task = None
-                self._busy = False
-                self._create_background_task(self._check_post_idle_bg())
-
-    async def _drive_goal_line(self) -> bool:
-        """goal 快捷键 resume 后的驱动行任务。
-
-        与 runtime.handle_line 的 drive_goal 路径等价：消费引擎
-        drive_goal_rounds 事件流并渲染，结束后按 _process_line 同款收尾。
-
-        Returns:
-            bool: 是否继续会话（始终 True）
-        """
-        from illusion.engine.query import MaxTurnsExceeded
-
-        assert self._bundle is not None
-        await self._update_phase("thinking")
-        _render_event = await self._make_render_event()
-        try:
-            async for event in self._bundle.engine.drive_goal_rounds():
-                await _render_event(event)
-        except MaxTurnsExceeded as exc:
-            await self._emit(BackendEvent(
-                type="transcript_item",
-                item=TranscriptItem(
-                    role="system",
-                    text=f"Stopped after {exc.max_turns} turns (max_turns).",
-                ),
-            ))
-        await self._update_phase("idle")
-        await self._emit(self._status_snapshot())
-        await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
-        await self._emit(BackendEvent(type="line_complete"))
-        return True
+        if action == "resume":
+            self._schedule_followup()
 
     async def _process_line(
         self,
@@ -1150,8 +1124,11 @@ class ReactBackendHost:
             """清空输出。"""
             await self._emit(BackendEvent(type="clear_transcript"))
 
-        async def _command_result_emitter(message: str, result_type: str) -> None:
-            """发射指令结果事件。"""
+        async def _command_result_emitter(
+            message: str, result_type: str, suppress_toast: bool = False
+        ) -> None:
+            """发射指令结果事件（终端始终展示）。"""
+            del suppress_toast
             await self._emit(BackendEvent(
                 type="command_result",
                 command_result_data={
@@ -1260,10 +1237,12 @@ class ReactBackendHost:
 
         # 执行：进入 busy（用户输入被拒），执行完释放（异常路径兜底发 line_complete）
         self._busy = True
+        self._auto_busy = False
         collected: list[str] = []
         try:
             display = f"[cron] {prompt[:60]}"
             await self._process_line(prompt, transcript_line=display, collect_output=collected)
+            await self._drive_until_idle_collect(collected)
             result: dict[str, Any] = {
                 "status": "success",
                 "returncode": 0,
@@ -1286,9 +1265,6 @@ class ReactBackendHost:
         result["started_at"] = started_at.isoformat()
         result["ended_at"] = _now_local().isoformat()
         await report_delegated_result(job_id, result)
-        # 委托执行期间到达的后台完成通知此时无人消费（用户输入路径在行任务
-        # 结束后调用 _check_post_idle_bg），补一次检查避免通知滞留到下次输入
-        await self._check_post_idle_bg()
 
     # rewind 两步选择的中间状态
     _rewind_target_idx: int | None = None
@@ -1946,11 +1922,11 @@ class ReactBackendHost:
         if command == "agent_model":
             # /agent model 两步选择 步1：列出全部 agent（内置 + 用户级 + 项目级）
             # 供选择，label 附当前生效模型；选中后进入 agent_model_ref 步2
-            from illusion.coordinator.agent_definitions import get_managed_agent_definitions
+            from illusion.coordinator.agent_definitions import get_all_agent_definitions
 
             settings_full = load_settings()
             agent_options: list[dict[str, Any]] = []
-            for agent_def in get_managed_agent_definitions(self._bundle.cwd):
+            for agent_def in get_all_agent_definitions(self._bundle.cwd):
                 override = str(
                     settings_full.agent_models.get(agent_def.name, "") or ""
                 ).strip()
@@ -1977,57 +1953,16 @@ class ReactBackendHost:
             return
 
         if command == "agent":
-            # 双数据源列出已完成任务：
-            #   1. 前台 agent：从 transcript 提取 tool_result（tool_name='agent'，且非后台启动）
-            #   2. 后台任务（agent / bash / powershell 等）：从 transcript 的 task-notification 提取
-            #      直接用 <task-name> 标签获取展示名，摆脱 task_id → tool_use_id 映射依赖
-            #      若 <result> 为空，从 tasks 目录的 .log 文件提取实际输出
+            # 从 transcript 的 task-notification 提取已完成任务摘要。
+            # 若 <result> 为空，从 tasks 目录的 {task_id}.log 文件提取实际输出。
             from illusion.config.paths import get_tasks_dir
-            from illusion.engine.messages import TextBlock, ToolResultBlock
+            from illusion.engine.messages import TextBlock
             from illusion.swarm.agent_executor import agent_type_display
             from illusion.tasks.types import TASK_NOTIFICATION_RE
 
             task_options: list[dict[str, Any]] = []
             order = 0
 
-            # 1. 前台 agent：从 transcript 提取 tool_result（tool_name='agent'，且非后台启动）
-            #    跳过 tool_result 内容为"launched in background/as subprocess"的启动通知（非摘要）
-            pending_labels: dict[str, str] = {}  # tool_use_id -> label（暂存 assistant 的 agent 调用标签）
-            for msg in self._bundle.engine.messages:
-                if msg.role == "assistant":
-                    for use_block in msg.tool_uses:
-                        if use_block.name == "agent":
-                            inp = use_block.input or {}
-                            task_name = str(inp.get("description") or inp.get("name") or "agent")[:30]
-                            # agent 类型：input 完全未到达时显示 "Agent"；
-                            # 到达后转 PascalCase，无 subagent_type 则默认 "GeneralPurpose"
-                            # （与后台 agent 的 task_name 类型段共用同一转换）
-                            if not inp:
-                                agent_type = "Agent"
-                            else:
-                                agent_type = agent_type_display(
-                                    str(sub) if (sub := inp.get("subagent_type")) is not None else None
-                                )
-                            label_name = f"{task_name} · {agent_type}"
-                            pending_labels[use_block.id] = label_name
-                elif msg.role == "user":
-                    for result_block in msg.content:
-                        if isinstance(result_block, ToolResultBlock) and result_block.tool_use_id in pending_labels:
-                            text = result_block.text_content
-                            if text and ("launched in background" in text or "launched as subprocess" in text):
-                                continue  # 后台启动通知，其结果从 task-notification 提取
-                            order += 1
-                            label_name = pending_labels[result_block.tool_use_id]
-                            first_line = text.split("\n", 1)[0][:60] if text else ("（无摘要）" if zh else "(no summary)")
-                            task_options.append({
-                                "value": result_block.tool_use_id,
-                                "label": f"#{order} {label_name}",
-                                "description": first_line,
-                            })
-
-            # 2. 后台任务（agent / bash / powershell 等）：从 transcript 的 task-notification 提取
-            #    直接用 <task-name> 作为 label，不再需要 task_id → tool_use_id 映射
-            #    若 <result> 为空，从 tasks 目录的 {task_id}.log 文件提取实际输出
             tasks_dir = get_tasks_dir()
             for msg in self._bundle.engine.messages:
                 if msg.role != "user":
@@ -2055,10 +1990,7 @@ class ReactBackendHost:
                         except OSError:
                             pass
                     order += 1
-                    # label 优先用 task_name，回退到 summary 提取的名称（兼容旧通知）。
-                    # 旧通知的类型段可能是未转换的原始 subagent_type（如
-                    # "general-purpose"），展示时统一规范化为 PascalCase——
-                    # agent_type_display 对已是驼峰的输入幂等，新旧数据一致
+                    # label 优先用 task_name，回退到 summary 提取的名称
                     if task_name:
                         if " · " in task_name:
                             name_part, _, type_part = task_name.rpartition(" · ")
@@ -2356,11 +2288,11 @@ class ReactBackendHost:
         """
         assert self._bundle is not None
         zh = self._is_zh()
-        from illusion.coordinator.agent_definitions import get_managed_agent_definitions
+        from illusion.coordinator.agent_definitions import get_all_agent_definitions
 
         settings_full = load_settings()
         agent_def = next(
-            (a for a in get_managed_agent_definitions(self._bundle.cwd) if a.name == agent_name),
+            (a for a in get_all_agent_definitions(self._bundle.cwd) if a.name == agent_name),
             None,
         )
         if agent_def is None:
@@ -2583,34 +2515,24 @@ class ReactBackendHost:
                     pass
 
     async def _stop_active_line(self) -> None:
-        task = self._active_line_task
-        # 检查是否有运行中的后台任务：主循环空闲（后台 agent 在跑）时
-        # _active_line_task 为 None，但 Ctrl+X 仍应终止 agent 进程
-        has_running_tasks = False
-        if self._bundle is not None:
-            has_running_tasks = any(
-                t.status in ("running", "pending")
-                for t in get_task_manager().list_tasks()
-            )
-        if (task is None or task.done()) and not has_running_tasks:
-            from illusion.config.i18n import t as _t
+        """停止当前回合；用户主动停止时暂停 active goal。"""
+        from illusion.config.i18n import t as _t
+        from illusion.ui.runtime import stop_session_work
+
+        if self._bundle is None:
+            return
+        stopped = await stop_session_work(
+            self._bundle.engine, self._bundle, self._active_line_task
+        )
+        if not stopped:
             await self._emit(BackendEvent(
                 type="command_result",
                 command_result_data={"message": _t("no_active_task"), "type": "info"},
             ))
             return
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        # 停止所有正在运行的后台任务（agent / bash / powershell 等）
-        if self._bundle is not None:
-            from illusion.ui.runtime import stop_all_tasks
-            await stop_all_tasks(self._bundle)
         self._busy = False
         await self._update_phase("idle")
         await self._emit(BackendEvent(type="modal_request", modal=None))
-        from illusion.config.i18n import t as _t
         stopped_message = _t("task_stopped")
         await self._emit(
             BackendEvent(
@@ -2625,6 +2547,32 @@ class ReactBackendHost:
         await self._emit(self._status_snapshot())
         await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
         await self._emit(BackendEvent(type="line_complete"))
+        if self._pending_lines and self._running:
+            self._schedule_followup()
+
+    async def _drive_until_idle_collect(self, collected: list[str]) -> None:
+        """cron 委托：循环处理后台通知与 goal 续跑并收集最终文本。"""
+        from illusion.ui.runtime import drive_session_until_idle
+
+        if self._bundle is None:
+            return
+        base_render = await self._make_render_event()
+
+        async def _render_collect(ev: Any) -> None:
+            if isinstance(ev, AssistantTextDelta):
+                collected.append(ev.text or "")
+            await base_render(ev)
+
+        async def _print_system(message: str) -> None:
+            await self._emit(
+                BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=message))
+            )
+
+        await drive_session_until_idle(
+            self._bundle,
+            print_system=_print_system,
+            render_event=_render_collect,
+        )
 
     async def _handle_agent_wizard_init(self, req: FrontendRequest) -> None:
         """处理 agent_wizard_init：返回可用工具/模型列表。"""

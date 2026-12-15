@@ -30,6 +30,8 @@ export function normalizeLanguage(raw: unknown): UiLanguage {
 
 const ZH: Record<string, string> = {
   thinking: '思考中...',
+  goal_starting: '正在开始目标...',
+  goal_verifying: '正在验证目标...',
   reconnecting_attempt: '重连中...{n}/{total}',
   tool_using: '正在使用工具...',
   error_occurred: '发生错误',
@@ -303,10 +305,6 @@ const ZH: Record<string, string> = {
   agentsTabScopeUser: '全局',
   agentsTabScopeProject: '项目级',
   agentsTabScopePlugin: '插件',
-  agentsTabBackground: '后台',
-  agentsTabBackgroundTip: '该子智能体总是以后台任务方式运行：派发后立即返回，完成时经任务通知返回结果',
-  agentsTabGoalSpecific: 'Goal 专用',
-  agentsTabGoalSpecificTip: '该子智能体仅用于 goal 系统的完成验证，不会出现在 agent 派发列表中',
   agentsTabVisionBadge: '可读图',
   agentsTabModelLabel: '模型',
   agentsTabModelInherit: '继承默认',
@@ -754,7 +752,7 @@ const ZH: Record<string, string> = {
   // Goal 状态栏
   'goal:phase.active': '进行中的目标',
   'goal:phase.paused': '已暂停的目标',
-  'goal:phase.blocked': '受阻的目标',
+  'goal:phase.budget_limited': '预算已耗尽的目标',
   'goal:objective.aria': '目标内容',
   'goal:action.save': '保存目标',
   'goal:action.cancel': '取消编辑',
@@ -762,15 +760,12 @@ const ZH: Record<string, string> = {
   'goal:action.resume': '恢复目标',
   'goal:action.edit': '编辑目标',
   'goal:action.clear': '清除目标',
-  // 受阻原因 toast 文案（blockedReason.code → 本地化；model-reported 与
-  // 未知 code 直接展示后端原始 message，保证信息不丢失）
-  'goal:blocked.verification-cap': '目标验证多次拒绝完成声明，目标已自动暂停',
-  'goal:blocked.verification-stall': '目标验证陷入相同缺陷循环，目标已自动暂停等待处理',
-  'goal:blocked.round-limit': '已达到轮次上限，目标已自动暂停',
 };
 
 const EN: Record<string, string> = {
   thinking: 'Thinking...',
+  goal_starting: 'Starting goal...',
+  goal_verifying: 'Verifying goal...',
   reconnecting_attempt: 'Reconnecting...{n}/{total}',
   tool_using: 'Using tools...',
   error_occurred: 'An error occurred',
@@ -1044,10 +1039,6 @@ const EN: Record<string, string> = {
   agentsTabScopeUser: 'Global',
   agentsTabScopeProject: 'Project',
   agentsTabScopePlugin: 'Plugin',
-  agentsTabBackground: 'Background',
-  agentsTabBackgroundTip: 'Always runs as a background task: dispatch returns immediately and the result arrives via task notification',
-  agentsTabGoalSpecific: 'Goal-only',
-  agentsTabGoalSpecificTip: 'Used only for goal completion verification; never appears in the agent dispatch list',
   agentsTabVisionBadge: 'vision',
   agentsTabModelLabel: 'Model',
   agentsTabModelInherit: 'Inherit default',
@@ -1494,7 +1485,7 @@ const EN: Record<string, string> = {
   // Goal bar
   'goal:phase.active': 'Ongoing Goal',
   'goal:phase.paused': 'Paused Goal',
-  'goal:phase.blocked': 'Blocked Goal',
+  'goal:phase.budget_limited': 'Budget-limited Goal',
   'goal:objective.aria': 'Goal objective',
   'goal:action.save': 'Save goal',
   'goal:action.cancel': 'Cancel edit',
@@ -1502,11 +1493,6 @@ const EN: Record<string, string> = {
   'goal:action.resume': 'Resume goal',
   'goal:action.edit': 'Edit goal',
   'goal:action.clear': 'Clear goal',
-  // Blocked reason toast copy (blockedReason.code → localized; model-reported
-  // and unknown codes fall back to the backend's raw message to avoid loss)
-  'goal:blocked.verification-cap': 'Goal verification rejected the completion claim multiple times; goal auto-paused',
-  'goal:blocked.verification-stall': 'Goal verification hit the same gaps repeatedly; goal paused for your decision',
-  'goal:blocked.round-limit': 'Goal round limit reached; goal auto-paused',
   cmd_goal: 'Set or view the goal for a long-running task',
 };
 

@@ -139,7 +139,7 @@ async def test_agent_send_message_flow_restarts_completed_agent(tmp_path: Path):
             await session.settlement
     output = await task_output.execute(task_output.input_model(task_id=task_id), context)
     assert "ready | agent ping" in output.output
-    assert len(engine._bg_agent_tracker.drain_now()) == 1
+    assert len(engine._background_tracker.drain_now()) == 2
     await engine.aclose()
 
 

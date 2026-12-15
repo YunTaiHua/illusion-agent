@@ -14,9 +14,8 @@
     - format_task_notification / parse_task_notification: XML 序列化
 
 架构概述：
-    代理通过 AgentTool 派发，分为同步（前台）和异步（后台）两种模式。
-    同步模式直接返回代理最终文本；异步模式通过 task-notification XML 通知完成。
-    代理间通信通过内存中的 asyncio.Queue 实现。
+    代理通过 AgentTool 派发，始终以后台模式运行，完成后通过
+    task-notification XML 通知父会话。代理间通信通过内存中的 asyncio.Queue 实现。
 
 使用示例：
     >>> from illusion.swarm.agent_executor import run_agent_in_process, AgentSpawnConfig
@@ -39,7 +38,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from illusion.coordinator.agent_definitions import (
-    GOAL_VERIFIER_AGENT_NAME,
     AgentDefinition,
 )
 from illusion.engine.messages import ConversationMessage
@@ -236,7 +234,7 @@ def _unregister_agent(agent_id: str) -> None:
 
 
 def agent_type_display(subagent_type: str | None) -> str:
-    """将 subagent_type 转为 PascalCase 展示名（前台 / 后台 agent 通用）。
+    """将 subagent_type 转为 PascalCase 展示名。
 
     分隔符（- 与 _）切词后逐词首字母大写拼接：
     general-purpose → GeneralPurpose、verification → Verification。
@@ -452,10 +450,8 @@ _AGENT_DISALLOWED_TOOLS = frozenset({
     "exit_worktree",
     "ask_user_question",
     "task_stop",
-    # goal 属根会话（goal 工具拒绝子代理权威），同时杜绝验证者递归
+    # goal 属根会话，子代理不可读取或修改
     "get_goal",
-    "create_goal",
-    "update_goal",
 })
 
 
@@ -526,7 +522,6 @@ async def run_agent_in_process(
     query_context: Any,
     parent_registry: ToolRegistry,
     *,
-    is_async: bool = False,
     existing_context: AgentExecutionContext | None = None,
     on_progress: Any | None = None,
     on_activity: Any | None = None,
@@ -540,15 +535,11 @@ async def run_agent_in_process(
         config: 代理生成配置。
         query_context: 预构建的 QueryContext。
         parent_registry: 父级工具注册表（用于解析代理工具）。
-        is_async: 是否为异步（后台）模式。
         existing_context: 后台任务已登记的上下文；生命周期由调用方负责。
         conversation: 可恢复的消息列表，工作进程续聊时传入并就地追加本轮消息。
-        on_progress: 工具进度回调（仅在工具事件触发）。前台模式用于前端进度
-            显示；后台模式不传（与 on_activity 职责重叠）。
+        on_progress: 工具进度回调（仅在工具事件触发），用于前端进度显示。
         on_activity: 活动信号回调（对所有事件触发，含文本生成、工具事件）。
-            用于后台 idle 超时判断：刷新 bg_tracker 的活动时间戳，让主循环
-            保持 busy。仅后台模式需要，前台模式通过 last_activity 共享变量
-            直接刷新。
+            用于 refresh 后台任务的活动时间戳。
 
     Returns:
         AgentResult: 代理执行结果。
@@ -594,15 +585,9 @@ async def run_agent_in_process(
     if system_prompt is None:
         system_prompt = query_context.system_prompt
 
-    # 内置 agent 的默认模型固化覆盖（settings.agent_models）在此统一应用：
-    # 无论经 AgentTool 派发还是 goal-verifier 等直接调用 run_agent_in_process
-    # 的路径都生效；config.model（调用方显式指定）仍优先于该覆盖。
-    # goal-verifier 复用 verification 定义但 name 独立，按名称放行——即使
-    # verification 被用户覆盖为自定义（source=user）副本，模型覆盖仍生效。
-    if agent_def is not None and (
-        agent_def.source == "builtin"
-        or agent_def.name == GOAL_VERIFIER_AGENT_NAME
-    ):
+    # 内置 agent 的默认模型固化覆盖（settings.agent_models）在此统一应用；
+    # config.model（调用方显式指定）仍优先于该覆盖。
+    if agent_def is not None and agent_def.source == "builtin":
         try:
             from illusion.config.settings import load_settings as _load_settings
 
@@ -781,7 +766,7 @@ async def run_agent_in_process(
             emitted_progress_tool_ids: set[str] = set()
             async for event, usage in run_query(agent_query_context, messages):
                 event_count += 1
-                # 任何事件都视为活跃，刷新活动时间戳（前台 idle_watcher 据此判断）
+                # 任何事件都视为活跃，刷新活动时间戳
                 last_activity = time.monotonic()
                 # 后台模式通过 on_activity 回调通知 bg_tracker 保持 busy
                 if on_activity is not None:
@@ -1137,7 +1122,7 @@ async def run_agent_subprocess(
     manager._tasks[record.id] = record
 
     # 架构说明：子进程代理完成后，通过 BackgroundTaskManager.on_task_complete 回调
-    # 通知主循环的 bg_agent_tracker，注入 <task-notification> XML。
+    # 通知主循环的 background_tracker，注入 <task-notification> XML。
     # agent_id 通过 task.metadata["agent_id"] 传递。
 
     return AgentResult(

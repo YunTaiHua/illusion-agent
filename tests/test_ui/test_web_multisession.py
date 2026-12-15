@@ -20,6 +20,7 @@ import pytest
 from illusion.ui.protocol import BackendEvent, FrontendRequest
 from illusion.ui.web.session_runtime import SessionRuntime
 from illusion.ui.web.ws_host import WebBackendHost, _WorkspaceState, _cwd_key
+from illusion.runtime.session_driver import SessionWork
 from illusion.ui.web.ws_web_api import WebApiDispatcher
 from illusion.utils.aioqueue import Queue
 
@@ -74,7 +75,7 @@ def _make_session(host: WebBackendHost, sid: str) -> SessionRuntime:
     session.bundle.cwd = host._bundle.cwd
     session.engine.messages = []
     session.engine.current_context_tokens.return_value = 0
-    session.engine._bg_agent_tracker.has_completions.return_value = False
+    session.engine._background_tracker.has_completions.return_value = False
     host._sessions[sid] = session
     return session
 
@@ -206,7 +207,7 @@ class TestSessionRegistry:
         host = _make_host()
         fake_engine = MagicMock()
         fake_engine._tool_metadata = {}
-        fake_engine._bg_agent_tracker = MagicMock()
+        fake_engine._background_tracker = MagicMock()
         fake_engine.current_context_tokens.return_value = 0
         fake_engine.messages = []
         monkeypatch.setattr(
@@ -241,7 +242,7 @@ class TestSessionRegistry:
         )
         fake_engine = MagicMock()
         fake_engine._tool_metadata = {}
-        fake_engine._bg_agent_tracker = MagicMock()
+        fake_engine._background_tracker = MagicMock()
         fake_engine.current_context_tokens.return_value = 0
         fake_engine.messages = []
         monkeypatch.setattr(
@@ -330,10 +331,13 @@ class TestEvictionAndRestoreSafety:
         host._set_active_session = MagicMock()
         host._refresh_session_display = MagicMock()
         host._maybe_evict_sessions = MagicMock()
+        host._schedule_followup = MagicMock()
+        host._push_resources = AsyncMock()
+        host._push_models = AsyncMock()
 
         fake_engine = MagicMock()
         fake_engine._tool_metadata = {}
-        fake_engine._bg_agent_tracker = MagicMock()
+        fake_engine._background_tracker = MagicMock()
         fake_engine.aclose = AsyncMock()  # type: ignore[attr-defined]
         # 多工作区：磁盘 meta 存在 → 定位到默认工作区后再走恢复流程
         monkeypatch.setattr(
@@ -554,10 +558,13 @@ class TestWebApiSessionScoping:
         host._set_active_session = MagicMock()
         host._refresh_session_display = MagicMock()
         host._maybe_evict_sessions = MagicMock()
+        host._schedule_followup = MagicMock()
+        host._push_resources = AsyncMock()
+        host._push_models = AsyncMock()
 
         fake_engine = MagicMock()
         fake_engine._tool_metadata = {}
-        fake_engine._bg_agent_tracker = MagicMock()
+        fake_engine._background_tracker = MagicMock()
         # 多工作区：磁盘 meta 存在 → 定位到默认工作区后再按需物化
         monkeypatch.setattr(
             "illusion.services.session_storage.read_meta",
@@ -582,6 +589,8 @@ class TestWebApiSessionScoping:
             "illusion.ui.web.ws_web_api._resume_handler", fake_resume_handler
         )
         dispatcher = WebApiDispatcher(host)
+        dispatcher._push_resources = AsyncMock()
+        dispatcher._push_models = AsyncMock()
 
         req = FrontendRequest(type="web_restore_session", session_id="s1")
         await dispatcher.handle(req)
@@ -589,6 +598,8 @@ class TestWebApiSessionScoping:
         assert "s1" in host._sessions
         assert host._sessions["s1"].engine is fake_engine
         host._set_active_session.assert_called_once_with("s1")
+        # 恢复出的 active goal 应交给空闲驱动器继续续跑
+        host._schedule_followup.assert_called_once_with(host._sessions["s1"])
 
 
 class TestMediaPathResolution:
@@ -616,3 +627,84 @@ class TestMediaPathResolution:
 
         target, roots = WebApiDispatcher._resolve_media_target(tmp_path, "/etc/passwd", "docs")
         assert not any(target == root or root in target.parents for root in roots)
+
+@pytest.mark.asyncio
+async def test_submit_while_auto_busy_is_queued_and_runs_before_auto_work(monkeypatch):
+    """自动回合（后台通知/goal 续跑）运行期间的提交入队，空闲后优先执行。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    host._active_session_id = "a"
+    emitted: list[BackendEvent] = []
+
+    async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+        del kwargs
+        emitted.append(event)
+
+    async def fake_process_line(sess: SessionRuntime, line: str, **kwargs: Any) -> bool:
+        del sess, kwargs
+        processed.append(line)
+        return True
+
+    async def fake_auto_work(sess: SessionRuntime) -> None:
+        del sess
+
+    processed: list[str] = []
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_process_line", fake_process_line)
+    monkeypatch.setattr(host, "_auto_work", fake_auto_work)
+    monkeypatch.setattr(host, "_finish_session_line", AsyncMock())
+    monkeypatch.setattr(host, "_update_phase", AsyncMock())
+    monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+    monkeypatch.setattr(host, "_status_snapshot", MagicMock(return_value=MagicMock()))
+
+    session.busy = True
+    session.auto_busy = True
+    await host._dispatch_request(
+        FrontendRequest(type="submit_line", line="queued message", session_id="a")
+    )
+    assert len(session.pending_inputs) == 1
+    assert not [event for event in emitted if event.type == "error"]
+
+    session.busy = False
+    session.auto_busy = False
+    host._schedule_followup(session)
+    task = session.active_line_task
+    assert task is not None
+    await task
+    assert processed == ["queued message"]
+    assert session.pending_inputs == []
+
+@pytest.mark.asyncio
+async def test_auto_work_does_not_clobber_user_turn(monkeypatch):
+    """自动回合收尾时若用户回合已接管会话，不得清 busy / active_line_task。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    session.busy = False
+    session.auto_busy = False
+    holders: list[asyncio.Task[None]] = []
+
+    class _Driver:
+        def __init__(self, engine: Any) -> None:
+            del engine
+
+        async def next_work(self) -> SessionWork:
+            return SessionWork(kind="background")
+
+    async def fake_process(sess: SessionRuntime) -> bool:
+        # 模拟 _finish_session_line 释放 busy 后用户回合接管
+        sess.busy = False
+        sentinel = asyncio.create_task(asyncio.sleep(30))
+        holders.append(sentinel)
+        sess.active_line_task = sentinel
+        sess.auto_busy = False
+        sess.busy = True
+        return True
+
+    monkeypatch.setattr("illusion.ui.web.ws_host.SessionDriver", _Driver)
+    monkeypatch.setattr(host, "_process_bg_completions", fake_process)
+    await host._auto_work(session)
+
+    assert session.active_line_task is holders[0]
+    assert session.busy is True
+    holders[0].cancel()
+    await asyncio.gather(holders[0], return_exceptions=True)

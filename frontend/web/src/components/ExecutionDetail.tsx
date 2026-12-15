@@ -285,7 +285,6 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     .join('');
   const prompt = String(input.prompt || '');
   const description = String(input.description || '');
-  const background = input.run_in_background === true;
   const lastResult = useMemo(
     () => [...events].reverse().find((event) => event.type === 'result' && !isLaunchReceipt(event)),
     [events],
@@ -449,7 +448,7 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-content-disabled">
               <span className="text-primary">{subagent}</span>
-              <span>{background ? t(lang, 'task_execution_background') : t(lang, 'task_execution_foreground')}</span>
+              <span>{t(lang, 'task_execution_background')}</span>
             </div>
           </div>
           <StatusBadge status={status} />

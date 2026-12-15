@@ -57,7 +57,9 @@ class SessionRuntime:
     bundle: RuntimeBundle
     workspace_cwd: str = ""
     busy: bool = False
+    auto_busy: bool = False
     stopping: bool = False
+    pending_inputs: list[Any] = field(default_factory=list)
     active_line_task: asyncio.Task[None] | None = None
     phase: str = "idle"
     awaiting_input: bool = False

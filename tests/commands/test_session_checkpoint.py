@@ -200,7 +200,7 @@ async def test_update_session_meta_title_not_polluted_by_stale_session_name(tmp_
     engine = MagicMock()
     engine.checkpoint_store = store
     engine.messages = [ConversationMessage.from_user_text("hello")]
-    engine.goal_manager = None
+    engine.goal_service = None
 
     bundle = MagicMock()
     bundle.engine = engine

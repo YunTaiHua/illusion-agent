@@ -157,23 +157,21 @@ class StatusEvent:
 
 @dataclass(frozen=True)
 class GoalStatusEvent:
-    """goal 轮次生命周期事件（round/wrapup/limit/disarmed）。
+    """Goal 生命周期事件（续跑/完成/暂停/预算耗尽）。
 
-    与 StatusEvent 不同：不进入转录（终端由 StatusBar/Shimmer 呈现轮次，
-    Web 端以 toast 呈现），前端按结构化字段本地化显示。
+    不进入转录：终端与 Web 端按结构化字段本地化显示状态提示。
 
     Attributes:
-        kind: 事件类别：round（轮次开始）| wrapup（终态收尾）| limit
-            （轮次耗尽自动受阻）| disarmed（单轮 max turns 解除武装）
-        round: 当前轮次编号（kind=round 时存在）
-        max_rounds: 轮次上限
-        phase: wrapup 的终态相位（complete/blocked）
+        kind: continued | completed | paused | budget_limited
+        iteration: 当前自动续跑次数（kind=continued 时存在）
+        reason: 变更原因（paused/completed 时可能存在）
+        message: 附加上下文（验证原因等）
     """
 
     kind: str
-    round: int | None = None
-    max_rounds: int | None = None
-    phase: str | None = None
+    iteration: int | None = None
+    reason: str | None = None
+    message: str | None = None
 
 
 @dataclass(frozen=True)

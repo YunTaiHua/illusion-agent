@@ -5,7 +5,7 @@
  *   第一行：spinner 帧 + 相位标签 + SESSION ID
  *   （沿用 Spinner 的自然追加位置）
  *   第二行：目标文本单行截断
- * 轮次进度（round N/M）由 StatusBar 的 GoalIndicator 呈现，本组件不重复显示。
+ * 续跑次数由 StatusBar 的 GoalIndicator 呈现，本组件不重复显示。
  * 动画节奏与 Spinner 一致（220ms 帧轮换 / 800ms 呼吸点）。
  *
  * @module GoalStatusLine
@@ -53,12 +53,12 @@ export function GoalStatusLine({goal, language, sessionId}: {goal: GoalStatus; l
 		return () => clearInterval(timer);
 	}, []);
 
-	// 相位标签
-	const phaseLabel = goal.phase === 'active'
+	// 状态标签
+	const phaseLabel = goal.status === 'active'
 		? (language ? t(language, 'goalPhaseActive') : 'Ongoing Goal')
-		: goal.phase === 'paused'
+		: goal.status === 'paused'
 			? (language ? t(language, 'goalPhasePaused') : 'Paused Goal')
-			: (language ? t(language, 'goalPhaseBlocked') : 'Blocked Goal');
+			: (language ? t(language, 'goalPhaseBudgetLimited') : 'Budget-limited Goal');
 
 	// 目标单行截断
 	const objective = goal.objective.length > OBJECTIVE_MAX_CHARS

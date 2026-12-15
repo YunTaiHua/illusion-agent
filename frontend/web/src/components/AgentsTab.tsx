@@ -199,22 +199,6 @@ function AgentRow({
               )}
               {t(lang, scopeBadgeKey(entry.scope))}
             </span>
-            {entry.goal_specific && (
-              <span
-                title={t(lang, 'agentsTabGoalSpecificTip')}
-                className="px-1.5 py-0.5 rounded text-[10px] font-medium text-danger bg-surface-hover border border-[var(--badge-border)] shrink-0 cursor-help"
-              >
-                {t(lang, 'agentsTabGoalSpecific')}
-              </span>
-            )}
-            {entry.background && (
-              <span
-                title={t(lang, 'agentsTabBackgroundTip')}
-                className="px-1.5 py-0.5 rounded text-[10px] font-medium text-content-secondary bg-surface-hover border border-[var(--badge-border)] shrink-0 cursor-help"
-              >
-                {t(lang, 'agentsTabBackground')}
-              </span>
-            )}
             {entry.supports_images === true && (
               <span className="px-1.5 py-0.5 rounded text-[10px] font-medium text-primary bg-surface-hover border border-[var(--badge-border)] shrink-0">
                 {t(lang, 'agentsTabVisionBadge')}

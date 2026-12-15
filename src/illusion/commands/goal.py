@@ -1,115 +1,126 @@
-"""
-Goal 斜杠命令
-=============
+"""Goal 斜杠命令。
 
-用法：`/goal [<objective>|clear|edit <objective>|pause|resume]`。
+用法：`/goal [<objective>|replace <objective>|edit <objective>|pause|resume|clear]`。
 
-人类命令路径：创建 / edit / pause / resume / clear 均为 human 权威操作；
-创建与 resume 返回 drive_goal=True，由 handle_line 立即驱动 goal 轮次。
+目标由用户命令控制；创建/resume 后由会话空闲驱动器自动发起续跑与完成验证。
 """
 
 from __future__ import annotations
 
 from illusion.commands.types import CommandContext, CommandResult
-from illusion.engine.query_engine import QueryEngine
-from illusion.goal.manager import GoalManager
-from illusion.goal.types import GoalError
+from illusion.goal.model import GoalError
+from illusion.permissions.modes import PermissionMode
 
-USAGE = "Usage: /goal [<objective>|clear|edit <objective>|pause|resume]"
+USAGE = "Usage: /goal [<objective>|replace <objective>|edit <objective>|pause|resume|clear]"
+_MUTATE_COMMANDS = frozenset({"replace", "edit", "pause", "resume", "clear"})
+_NON_CREATE_COMMANDS = frozenset({"edit", "pause", "resume", "clear"})
 
 
 def is_goal_create_args(args: str) -> bool:
-    """判断 /goal 参数是否为创建目标的调用。
-
-    创建目标 = 非空参数且首词不是 clear/edit/pause/resume 子命令。
-    （与 goal_handler 的分支解析保持一致，供 UI 层判定转录标记）
-
-    Args:
-        args: /goal 命令参数（已 strip 或未 strip 均可）
-
-    Returns:
-        bool: 是否为创建目标的调用
-    """
+    """判断 /goal 参数是否为创建/替换目标（需像普通用户输入一样回显）。"""
     args = (args or "").strip()
     if not args:
         return False
-    head = args.split(None, 1)[0]
-    return head not in ("clear", "edit", "pause", "resume")
+    parts = args.split(None, 1)
+    head = parts[0]
+    if head in {"create", "replace"}:
+        return len(parts) > 1
+    return head not in _NON_CREATE_COMMANDS
 
 
-def _manager(context: CommandContext) -> tuple[QueryEngine, GoalManager | None]:
-    engine = context.engine
-    manager = getattr(engine, "_goal_manager", None)
-    return engine, manager
-
-
-def _status_line(manager: GoalManager) -> str:
-    view = manager.get_view()
-    if view is None:
+def _status_line(service: object) -> str:
+    record = getattr(service, "record", None)
+    if record is None:
         return "No goal is currently set."
+    budget = "none" if record.token_budget is None else str(record.token_budget)
     lines = [
-        f"Objective: {view.snapshot.objective}",
-        f"Phase: {view.snapshot.phase} (activation: {view.activation})",
-        f"Rounds: {view.rounds_started}/{view.snapshot.max_goal_rounds} · revision {view.snapshot.revision}",
+        f"Objective: {record.objective}",
+        f"Status: {record.status}",
+        f"Continuations: {record.continuations} · tokens {record.tokens_used}/{budget}",
+        f"Time used: {record.time_used_seconds}s",
     ]
-    if view.snapshot.blocked_reason is not None:
-        lines.append(
-            f"Blocked: {view.snapshot.blocked_reason.message} (code: {view.snapshot.blocked_reason.code})"
-        )
+    if record.pause_reason:
+        lines.append(f"Pause reason: {record.pause_reason}")
+    if record.last_verification is not None:
+        verification = record.last_verification
+        verdict = "passed" if verification.passed else "failed"
+        lines.append(f"Last verification: {verdict} — {verification.reason}")
     return "\n".join(lines)
+
+
+def _is_plan_mode(context: CommandContext) -> bool:
+    checker = getattr(context.engine, "permission_checker", None)
+    return getattr(checker, "effective_mode", None) == PermissionMode.PLAN
 
 
 async def goal_handler(args: str, context: CommandContext) -> CommandResult:
     """处理 /goal 命令。"""
-    _engine, manager = _manager(context)
-    if manager is None:
+    engine = context.engine
+    service = getattr(engine, "_goal_service", None)
+    if service is None:
         return CommandResult(message="Goal feature is disabled (goal.enabled=false).")
-    # 命令是人类操作：确保权威来源为 human
-    manager.current_source = "human"
 
     args = (args or "").strip()
     if not args:
-        return CommandResult(message=_status_line(manager))
+        return CommandResult(message=_status_line(service))
 
     parts = args.split(maxsplit=1)
     head = parts[0]
     rest = parts[1].strip() if len(parts) > 1 else ""
 
+    if (
+        head in _MUTATE_COMMANDS or head == "create" or is_goal_create_args(args)
+    ) and _is_plan_mode(context):
+        return CommandResult(message="Goal commands are unavailable in Plan mode. Switch mode first.")
+
     try:
         if head == "clear":
-            manager.clear()
+            if not service.clear():
+                await engine.flush_goal_state()
+                return CommandResult(message="No goal is currently set.")
+            await engine.flush_goal_state()
             return CommandResult(message="Goal cleared.")
         if head == "pause":
-            view = manager.get_view()
-            if view is None:
+            record = service.record
+            if record is None:
                 return CommandResult(message="No goal is currently set.")
-            manager.pause(view.snapshot.id, view.snapshot.revision)
+            if record.status != "active":
+                return CommandResult(message=f"Goal is not active ({record.status}); nothing to pause.")
+            service.pause()
+            await engine.flush_goal_state()
             return CommandResult(message="Goal paused.")
         if head == "resume":
-            view = manager.get_view()
-            if view is None:
+            record = service.record
+            if record is None:
                 return CommandResult(message="No goal is currently set.")
-            manager.resume(view.snapshot.id, view.snapshot.revision)
-            return CommandResult(
-                message="Goal resumed. Continuing autonomous rounds…",
-                drive_goal=True,
-            )
+            if record.status != "paused":
+                return CommandResult(message=f"Goal is not paused ({record.status}); nothing to resume.")
+            service.resume()
+            await engine.flush_goal_state()
+            return CommandResult(message="Goal resumed.", suppress_toast=True)
         if head == "edit":
             if not rest:
                 return CommandResult(message=f"edit requires a new objective.\n\n{USAGE}")
-            view = manager.get_view()
-            if view is None:
-                return CommandResult(message="No goal is currently set.")
-            manager.edit(view.snapshot.id, view.snapshot.revision, objective=rest)
+            service.edit(rest)
+            await engine.flush_goal_state()
             return CommandResult(message="Goal objective updated.")
-        # 其余整体视作 objective（args 非空且非子命令，即创建目标）
-        manager.create(objective=args)
-        # 将 /goal 命令原文作为真实 user 消息持久化：前端可渲染（实时+重放）、
-        # 自动标题可捕获其作为标题素材（_user_messages 收集 user 消息）
-        await _engine.record_goal_command(f"/goal {args}")
+        if head == "replace":
+            if not rest:
+                return CommandResult(message=f"replace requires an objective.\n\n{USAGE}")
+            service.replace(rest)
+            await engine.record_goal_command(f"/goal replace {rest}")
+            return CommandResult(
+                message="Goal replaced. Starting autonomous continuation…",
+                suppress_toast=True,
+            )
+        objective = rest if head == "create" else args
+        if not objective:
+            return CommandResult(message=USAGE)
+        service.create(objective=objective)
+        await engine.record_goal_command(f"/goal {objective}")
         return CommandResult(
-            message="Goal set. Starting autonomous rounds…",
-            drive_goal=True,
+            message="Goal set. Starting autonomous continuation…",
+            suppress_toast=True,
         )
     except GoalError as exc:
-        return CommandResult(message=f"{exc.message} (code: {exc.code})")
+        return CommandResult(message=exc.message)

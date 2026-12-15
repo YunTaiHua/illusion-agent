@@ -13,8 +13,7 @@
         - /agent model <name> <env_N.model_M|inherit>：写入模型
           * 内置 agent → settings.json 的 agent_models（仅模型可改）
           * 用户/项目级 agent → 直接改写其 .md frontmatter
-    - <id>：双数据源查询
-        - 前台 agent：<id> 为 tool_use_id，从 engine.messages 提取对应 tool_result
+    - <id>：按 task_id 查询
         - 后台任务（agent / bash / powershell 等）：<id> 为 task_id，从 transcript 的
           task-notification 提取 <result>
 
@@ -30,7 +29,7 @@
 from __future__ import annotations
 
 from illusion.commands.types import CommandContext, CommandResult
-from illusion.engine.messages import TextBlock, ToolResultBlock
+from illusion.engine.messages import TextBlock
 from illusion.tasks.types import TASK_NOTIFICATION_RE
 
 _MODEL_USAGE = (
@@ -76,24 +75,9 @@ async def agent_handler(args: str, context: CommandContext) -> CommandResult:
         # 任务输出是数据：跳过命令层本地化与 Usage 追加（CommandResult.raw_output）
         return CommandResult(message=f"{report['status_text']}\n\n{report['output']}", raw_output=True)
 
-    # 1. 前台 agent：从 transcript 找 tool_use_id 匹配的 tool_result
-    #    跳过 "launched in background/as subprocess" 启动通知（非摘要，
-    #    与 select_command('agent') 的前台过滤逻辑保持一致）
-    for msg in context.engine.messages:
-        if msg.role != "user":
-            continue
-        for block in msg.content:
-            if isinstance(block, ToolResultBlock) and block.tool_use_id == query_id:
-                text = block.text_content
-                if text and ("launched in background" in text or "launched as subprocess" in text):
-                    continue  # 启动通知非摘要，跳过继续查找 task-notification
-                if text:
-                    return CommandResult(message=text, raw_output=True)
-                return CommandResult(message=f"Agent tool result '{query_id}' is empty.")
-
-    # 2. 后台任务（agent / bash / powershell 等）：从 transcript 的 task-notification 提取 <result>
-    #    task-notification 是后端在后台任务完成时注入的 user 消息 TextBlock，
-    #    天然随会话同步，避免 manager._tasks 进程级单例跨会话不同步问题。
+    # 后台任务（agent / bash / powershell 等）：从 transcript 的 task-notification 提取 <result>
+    # task-notification 是后端在后台任务完成时注入的 user 消息 TextBlock，
+    # 天然随会话同步，避免 manager._tasks 进程级单例跨会话不同步问题。
     for msg in reversed(context.engine.messages):
         if msg.role != "user":
             continue
@@ -149,9 +133,9 @@ def _handle_agent_model(args: list[str], context: CommandContext) -> CommandResu
     调用时的 404 model_not_found。
     """
     from illusion.config.settings import load_settings, save_settings
-    from illusion.coordinator.agent_definitions import get_managed_agent_definitions
+    from illusion.coordinator.agent_definitions import get_all_agent_definitions
 
-    agents = get_managed_agent_definitions(context.cwd)
+    agents = get_all_agent_definitions(context.cwd)
     settings = load_settings()
 
     if not args:

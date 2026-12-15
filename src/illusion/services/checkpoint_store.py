@@ -229,7 +229,7 @@ class CheckpointStore:
         """追加 _goal 行（goal 域 last-wins 快照；None 为 clear 墓碑）。
 
         Args:
-            state: GoalManager.persisted_state() 的载荷，None 表示目标已清除
+            state: GoalRecord 载荷（GoalService.persisted_state()），None 表示目标已清除
         """
         record: dict[str, Any] = {"role": "_goal", "state": state}
         await self._append_line(record)

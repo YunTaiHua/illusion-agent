@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,7 @@ from illusion.api.client import SupportsStreamingMessages
 from illusion.api.effort import EffortLevel
 from illusion.api.usage import UsageSnapshot
 from illusion.config.capabilities import ModelCapabilities
+from illusion.engine.background import BackgroundWorkTracker
 from illusion.engine.cost_tracker import CostTracker
 from illusion.engine.messages import (
     ConversationMessage,
@@ -49,19 +51,22 @@ from illusion.engine.messages import (
 )
 from illusion.engine.query import (
     AskUserPrompt,
-    BackgroundAgentTracker,
-    MaxTurnsExceeded,
     PermissionPrompt,
     PlanApprovalPrompt,
     QueryContext,
     run_query,
 )
 from illusion.engine.stream_events import GoalStatusEvent, StreamEvent
-from illusion.goal.manager import GoalManager
-from illusion.goal.prompts import render_goal_round_prompt, render_wrapup_context
-from illusion.goal.types import BLOCK_CODE_ROUND_LIMIT
+from illusion.goal.model import PAUSE_REASON_ROUND_LIMIT, PAUSE_REASON_VERIFICATION_FAILED
+from illusion.goal.prompts import (
+    is_goal_system_message,
+    render_goal_continuation_prompt,
+)
+from illusion.goal.service import GoalService
+from illusion.goal.verifier import verify_goal_completion
 from illusion.hooks import HookEvent, HookExecutor
 from illusion.permissions.checker import PermissionChecker
+from illusion.permissions.modes import PermissionMode
 from illusion.services.compact import AutoCompactState, estimate_conversation_tokens
 from illusion.services.file_history import (
     FileHistoryState,
@@ -93,8 +98,21 @@ class _ExecutionEnvironment:
     prompt: str
 
 
+@dataclass
+class GoalDecision:
+    """一次 goal 空闲检查的结果。
+
+    Attributes:
+        prompt: 需要执行的续跑消息；None 表示本轮无续跑回合
+        event: 目标状态变化事件（完成/暂停/超预算/续跑开始）
+    """
+
+    prompt: str | None = None
+    event: GoalStatusEvent | None = None
+
+
 def _collect_task_context(
-    messages: list[ConversationMessage], goal_manager: Any
+    messages: list[ConversationMessage], goal_service: Any
 ) -> str | None:
     """提取权限自动审批的任务上下文。
 
@@ -105,13 +123,12 @@ def _collect_task_context(
     Returns:
         str | None: 任务上下文文本；无可提取内容时为 None
     """
-    if goal_manager is not None:
-        snap = getattr(goal_manager, "snapshot", None)
-        objective = getattr(snap, "objective", "") if snap is not None else ""
+    if goal_service is not None:
+        record = getattr(goal_service, "record", None)
+        objective = getattr(record, "objective", "") if record is not None else ""
         if objective:
             return f"Current goal objective: {objective}"
     from illusion.engine.messages import ToolResultBlock
-    from illusion.goal.prompts import is_goal_system_message
     from illusion.memory.log import truncate
     from illusion.services.session_reference import is_session_reference_snapshot
     from illusion.tasks.types import is_task_notification
@@ -192,7 +209,7 @@ class QueryEngine:
         session_id: str = "",
         print_mode: bool = False,
         sandbox_permission_prompt: PermissionPrompt | None = None,
-        goal_manager: GoalManager | None = None,
+        goal_service: GoalService | None = None,
         capabilities_resolver: Callable[[], ModelCapabilities] | None = None,
     ) -> None:
         self._api_client = api_client  # API客户端
@@ -219,7 +236,7 @@ class QueryEngine:
         self._last_api_usage: UsageSnapshot | None = None
         # last_api_usage 记录时的消息数快照，用于计算"自上次 API 调用以来新增消息"的增量
         self._last_api_usage_message_count: int = 0
-        self._bg_agent_tracker = BackgroundAgentTracker()  # 后台代理追踪器
+        self._background_tracker = BackgroundWorkTracker()  # 后台工作通知队列
         self._agent_sessions: AgentSessionManager | None = None
         self._compact_state = AutoCompactState()  # 自动压缩状态（跨会话持久）
         self._file_history: FileHistoryState | None = None  # 文件历史状态
@@ -228,7 +245,7 @@ class QueryEngine:
         self._sandbox_permission_prompt = sandbox_permission_prompt  # print 模式沙箱两选项回调
         self._file_state_cache = FileStateCache()  # 文件状态缓存（用于读写去重）
         self._checkpoint_store: CheckpointStore | None = None  # 持久化存储
-        self._goal_manager = goal_manager  # goal 域管理器（None = 未启用）
+        self._goal_service = goal_service  # goal 域服务（None = 未启用）
         # 媒体能力解析器：每次查询开始（_build_query_context）时调用一次，
         # 从 settings 现查当前激活模型的能力——/model set 后无需任何同步
         # 即可让后续请求生效（同 env 内切换模型亦是如此）
@@ -419,15 +436,15 @@ class QueryEngine:
         return self._agent_sessions
 
     @property
-    def goal_manager(self) -> GoalManager | None:
-        """返回 goal 域管理器（未启用时 None）。"""
-        return self._goal_manager
+    def goal_service(self) -> GoalService | None:
+        """返回 goal 域服务（未启用时 None）。"""
+        return self._goal_service
 
     def goal_status_payload(self) -> dict[str, Any] | None:
         """返回前端状态栏的 goal 视图载荷（无目标时 None）。"""
-        if self._goal_manager is None:
+        if self._goal_service is None:
             return None
-        return self._goal_manager.status_payload()
+        return self._goal_service.to_payload()
 
     def clear(self) -> None:
         """清除内存中的对话历史。
@@ -473,9 +490,8 @@ class QueryEngine:
         self._session_id = store.session_id
         self._file_history = None
         # 新会话无 goal；持久化 goal 由后续 restore → apply_restore 恢复
-        # （恢复后 activation 恒为 disarmed，需人类授权 resume 重新武装）
-        if self._goal_manager is not None:
-            self._goal_manager.reset()
+        if self._goal_service is not None:
+            self._goal_service.reset()
         # 同步 tool_metadata 中的 session_id，供工具上下文
         # （skill_tool 等经 query.py 展开）读取
         self._tool_metadata["session_id"] = store.session_id
@@ -543,8 +559,8 @@ class QueryEngine:
         self._checkpoint_store = None
         self._dream_checked = False
         self._memory_extract_state = None
-        if self._goal_manager is not None:
-            self._goal_manager.reset()
+        if self._goal_service is not None:
+            self._goal_service.reset()
 
     def apply_restore(self, result: RestoreResult) -> None:
         """从 CheckpointStore.restore() 结果恢复所有状态。
@@ -564,10 +580,10 @@ class QueryEngine:
         # （checkpoint 中无该数据时回退到 None → 纯估算）
         self._last_api_usage = result.last_usage
         self._last_api_usage_message_count = result.last_usage_message_count
-        # 恢复持久化 goal（恢复后 activation 恒为 disarmed，
-        # 人类以任何措辞要求继续时模型应调用 update_goal resume 重新武装）
-        if self._goal_manager is not None:
-            self._goal_manager.restore_from(result.goal_state)
+        # 恢复持久化 goal
+        goal_service = getattr(self, "_goal_service", None)
+        if goal_service is not None:
+            goal_service.restore_from(result.goal_state)
         # 清空文件状态缓存：rewind/resume 回退后模型上下文不再持有此前
         # read 注入的内容，缓存若保留会导致 read_file 去重命中而正文不
         # 重新注入（"File unchanged since last read" 失配，terminal/web 同病）
@@ -606,7 +622,7 @@ class QueryEngine:
     async def aclose(self) -> None:
         """关闭查询引擎，cancel 所有未完成后台 task。
 
-        调用 BackgroundAgentTracker.shutdown() 取消 pending task，
+        调用 BackgroundWorkTracker.shutdown() 取消 pending task，
         并等待最多 5 秒让 task 完成清理，避免 engine 退出后
         wait_for_completion 永久阻塞。
         """
@@ -615,9 +631,9 @@ class QueryEngine:
         # 落盘剩余执行过程，避免退出时丢失末尾事件
         from illusion.ui.execution_progress import close_execution_progress
         await close_execution_progress(self)
-        self._bg_agent_tracker.shutdown()
+        self._background_tracker.shutdown()
         try:
-            await self._bg_agent_tracker.wait_for_completion(timeout=5.0)
+            await self._background_tracker.wait_for_completion(timeout=5.0)
         finally:
             self._release_execution_worktree()
 
@@ -683,7 +699,7 @@ class QueryEngine:
 
         会话目录以 checkpoint_store 为唯一权威（session_id/session_dir
         均由 store 派生），file_history.json 与 context.jsonl 必然同目录。
-        submit_message 与 drive_goal_rounds（命令优先会话）共用。
+        submit_message 与 goal 续跑回合共用。
 
         session_id 为空时不初始化，避免写入随机 id 的孤立目录。
         """
@@ -825,10 +841,6 @@ class QueryEngine:
             if self._checkpoint_store is not None:
                 await self._checkpoint_store.append_message(self._messages[-1])
 
-        # 人类直接输入：goal 权威来源切换为 human
-        if self._goal_manager is not None:
-            self._goal_manager.current_source = "human"
-
         # 执行 UserPromptSubmit 钩子
         if self._hook_executor is not None:
             ups_result = await self._hook_executor.execute(
@@ -865,20 +877,25 @@ class QueryEngine:
         # run_query 内部会直接 append assistant/tool 消息到 self._messages，
         # 这些消息必须持久化，否则 resume 后只看到用户消息，丢失 LLM 回复
         messages_before = len(self._messages)
+        turn_started = time.monotonic()
+        turn_tokens = 0
+        budget_limited = False
         try:
             async for event, usage in run_query(context, self._messages):
                 if usage is not None:
+                    turn_tokens += usage.total_tokens
                     await self._track_usage(usage)
                 yield event
         finally:
             await self._persist_checkpoint_after_run(context, messages_before)
+            budget_limited = await self._record_goal_turn_usage(
+                turn_tokens, time.monotonic() - turn_started
+            )
         # 同步工具导致的 CWD 变更（如 enter/exit_worktree）
         if context.cwd != self._cwd:
             self._cwd = context.cwd
-
-        # Goal 轮次驱动（空闲边界自动续跑）
-        async for event in self.drive_goal_rounds():
-            yield event
+        if budget_limited:
+            yield GoalStatusEvent(kind="budget_limited")
 
         # 记忆强化
         # 1. 首次回合触发 Auto Dream 会话计数/整合检查
@@ -1082,7 +1099,7 @@ class QueryEngine:
             effort=self._effort,
             # 提示缓存路由键（仅 Kimi 消费）：会话 ID 稳定前缀缓存命中
             prompt_cache_key=self._session_id or None,
-            bg_agent_tracker=self._bg_agent_tracker,
+            background_tracker=self._background_tracker,
             # idle 超时阈值：后台 agent 持续有活动（工具调用、文本生成）时
             # 主循环保持 busy；仅当 300s 无任何活动才退出 busy（agent 仍存活，
             # 下轮 handle_line 续接）。与前台 IDLE_TIMEOUT 一致。
@@ -1099,7 +1116,7 @@ class QueryEngine:
             # 权限自动审批任务上下文：goal objective 优先，否则最近三条真实
             # user 消息（过滤口径与 turn_count 一致）
             task_context_provider=lambda: _collect_task_context(
-                self._messages, self._goal_manager
+                self._messages, self._goal_service
             ),
             progress_sink=getattr(self, "progress_sink", None),
         )
@@ -1124,7 +1141,7 @@ class QueryEngine:
             )
 
     async def _append_injected_user_message(self, text: str, *, slash_references: SlashReferences | None = None) -> None:
-        """追加一条 harness 注入的 user 消息并持久化（goal round / wrap-up）。"""
+        """追加一条 harness 注入的 user 消息并持久化（goal 续跑）。"""
         message = ConversationMessage.from_user_text(text, slash_references=slash_references)
         self._messages.append(message)
         if self._checkpoint_store is not None:
@@ -1150,6 +1167,7 @@ class QueryEngine:
         if self._checkpoint_store is not None:
             await self._checkpoint_store.append_checkpoint()
         await self._append_injected_user_message(text, slash_references={})
+        await self._flush_goal_state(force=True)
 
     async def _flush_goal_state(self, *, force: bool = False) -> None:
         """将 goal 状态以 last-wins 行写入 checkpoint。
@@ -1157,34 +1175,111 @@ class QueryEngine:
         压缩会重建 context.jsonl（rebuild_after_compact 丢弃非消息行），
         因此压缩后即使无变更也强制补写一次。
         """
-        manager = self._goal_manager
-        if manager is None or self._checkpoint_store is None:
+        service = self._goal_service
+        if service is None or self._checkpoint_store is None:
             return
-        if manager.dirty or (force and manager.snapshot is not None):
-            await self._checkpoint_store.append_goal(manager.persisted_state())
+        if service.dirty or force:
+            await self._checkpoint_store.append_goal(service.persisted_state())
 
-    async def drive_goal_rounds(self) -> AsyncIterator[StreamEvent]:
-        """Goal 轮次驱动器。
+    async def flush_goal_state(self) -> None:
+        """公开的目标状态落盘入口（命令/UI 操作后调用）。"""
+        await self._flush_goal_state(force=True)
 
-        在空闲边界（每轮 run_query 结束后）检查 goal 状态：
-            1. 有待注入的终态 wrap-up → 注入 <goal_complete>/<goal_blocked>
-               消息跑一轮收尾，随后停止（终态）。
-            2. goal 为 active + armed 且未达轮次上限 → 准入下一轮，注入
-               <goal_round> 消息继续执行，回到 1。
-            3. 轮次耗尽 → block('round-limit') 并停止。
-            4. MaxTurnsExceeded / 异常 → disarm 并停止（max-tokens/错误
-               时驱动器停摆，等待人类 resume 重新武装）。
+    async def _record_goal_turn_usage(self, tokens: int, duration_seconds: float) -> bool:
+        """将本轮用量计入 active goal；返回本轮是否触发 budget_limited。"""
+        service = self._goal_service
+        if service is None or service.record is None:
+            return False
+        if service.record.status != "active":
+            return False
+        service.record_turn_usage(tokens=tokens, duration_seconds=duration_seconds)
+        limited = str(service.record.status) == "budget_limited"
+        await self._flush_goal_state(force=True)
+        return limited
+
+    def _is_plan_mode(self) -> bool:
+        checker = getattr(self, "_permission_checker", None)
+        return getattr(checker, "effective_mode", None) == PermissionMode.PLAN
+
+    async def prepare_goal_continuation(self) -> GoalDecision | None:
+        """检查 active goal 并准备下一轮自动续跑。
+
+        返回 GoalDecision：prompt 非空表示存在续跑回合；prompt 为空时
+        event 可能携带完成/暂停/超预算状态事件；无目标或需推迟时返回 None。
         """
-        manager = self._goal_manager
-        if manager is None:
-            return
-        # 命令优先会话（如首条消息为 /goal）从未经过 submit_message 创建
-        # 快照边界：补齐 file_history 初始化与初始快照，保证 goal 轮次内的
-        # 文件修改可被 /rewind 跟踪，且 file_history.json 与会话目录同步生成。
-        # 已有快照（普通消息会话）时不重复创建。
-        # 快照复用最近一次 checkpoint（record_goal_command 已为 /goal 轮
-        # append 过），不再额外追加——否则 checkpoint 数 > 用户可见轮数，
-        # rewind 的 turns 计数整体偏移，回退第一条消息需两次才能清空。
+        service = self._goal_service
+        if service is None or service.record is None:
+            return None
+        record = service.record
+        if record.status != "active":
+            return None
+        if self._is_plan_mode():
+            return None
+        tracker = self._background_tracker
+        if tracker is not None and (tracker.has_pending() or tracker.has_completions()):
+            return None
+        block_reason = service.continuation_block_reason()
+        if block_reason == "budget":
+            service.mark_budget_limited()
+            await self._flush_goal_state(force=True)
+            return GoalDecision(event=GoalStatusEvent(kind="budget_limited"))
+        if block_reason == "round_limit":
+            service.pause(PAUSE_REASON_ROUND_LIMIT)
+            await self._flush_goal_state(force=True)
+            return GoalDecision(event=GoalStatusEvent(kind="paused", reason=PAUSE_REASON_ROUND_LIMIT))
+        # 新建/刚恢复且尚未产生任何目标工作：先跑第一轮工作，结束后再验证。
+        # 避免目标刚创建就必然失败一次验证，也缩短启动等待。
+        if record.continuations == 0 and record.last_verification is None:
+            iteration = service.admit_continuation()
+            prompt = render_goal_continuation_prompt(service.record)
+            await self._flush_goal_state(force=True)
+            return GoalDecision(
+                prompt=prompt,
+                event=GoalStatusEvent(kind="continued", iteration=iteration),
+            )
+        objective_before = record.objective
+        verification, usage = await verify_goal_completion(self, record)
+        if usage is not None:
+            await self._track_usage(usage)
+        # 验证期间用户可能 pause/clear/replace/edit，或切换了 goal 服务：
+        # 旧验证结果只对发起时的目标有效，否则会完成/续跑错误目标。
+        if (
+            self._goal_service is not service
+            or service.record is not record
+            or record.status != "active"
+            or record.objective != objective_before
+            or self._is_plan_mode()
+            or (
+                tracker is not None
+                and (tracker.has_pending() or tracker.has_completions())
+            )
+        ):
+            return None
+        service.set_verification(verification)
+        if verification.passed:
+            service.complete()
+            await self._flush_goal_state(force=True)
+            return GoalDecision(event=GoalStatusEvent(kind="completed", reason=verification.reason))
+        if not verification.next_action:
+            service.pause(PAUSE_REASON_VERIFICATION_FAILED)
+            await self._flush_goal_state(force=True)
+            return GoalDecision(
+                event=GoalStatusEvent(
+                    kind="paused",
+                    reason=PAUSE_REASON_VERIFICATION_FAILED,
+                    message=verification.reason,
+                )
+            )
+        iteration = service.admit_continuation()
+        prompt = render_goal_continuation_prompt(service.record, verification)
+        await self._flush_goal_state(force=True)
+        return GoalDecision(
+            prompt=prompt,
+            event=GoalStatusEvent(kind="continued", iteration=iteration),
+        )
+
+    async def continue_goal_turn(self, prompt: str) -> AsyncIterator[StreamEvent]:
+        """执行一轮 goal 自动续跑：注入 model-only 消息并运行查询循环。"""
         self._ensure_file_history()
         if self._file_history is not None and not self._file_history.snapshots:
             checkpoint_id = (
@@ -1193,87 +1288,27 @@ class QueryEngine:
                 else 0
             )
             make_snapshot(self._file_history, str(len(self._messages)), checkpoint_id)
-        while True:
-            # 1) 终态 wrap-up 优先注入
-            wrapup = manager.take_pending_wrapup()
-            if wrapup is not None:
-                text = render_wrapup_context(wrapup.objective, wrapup.blocked_reason)
-                yield GoalStatusEvent(kind="wrapup", phase=wrapup.kind)
-                await self._append_injected_user_message(text)
-                context = self._build_query_context()
-                messages_before = len(self._messages)
-                try:
-                    async for event, usage in run_query(context, self._messages):
-                        if usage is not None:
-                            await self._track_usage(usage)
-                        yield event
-                finally:
-                    await self._persist_checkpoint_after_run(context, messages_before)
-                if context.cwd != self._cwd:
-                    self._cwd = context.cwd
-                return
-
-            # 2) 轮次耗尽：block('round-limit') 并停止
-            snap = manager.snapshot
-            if (
-                snap is not None
-                and snap.phase == "active"
-                and manager.activation == "armed"
-                and manager.rounds_started >= snap.max_goal_rounds
-            ):
-                manager.block(
-                    None,
-                    None,
-                    code=BLOCK_CODE_ROUND_LIMIT,
-                    message=(
-                        f"Goal round limit reached (max {snap.max_goal_rounds} rounds); "
-                        "goal auto-paused"
-                    ),
-                )
-                await self._flush_goal_state()
-                yield GoalStatusEvent(kind="limit", max_rounds=snap.max_goal_rounds)
-                return
-
-            # 3) 轮次准入检查
-            if not manager.should_continue():
-                return
-            round_no = manager.admit_round()
-            if round_no is None:
-                # 并发路径下已被 block（admit_round 内部 round-limit）
-                await self._flush_goal_state()
-                yield GoalStatusEvent(
-                    kind="limit",
-                    max_rounds=snap.max_goal_rounds if snap else None,
-                )
-                return
-            snap = manager.snapshot
-            assert snap is not None  # admit_round 成功 implies 快照存在
-            prompt = render_goal_round_prompt(
-                snap.objective,
-                round_no,
-                snap.max_goal_rounds,
-                goal_id=snap.id,
-                revision=snap.revision,
+        await self._append_injected_user_message(prompt)
+        context = self._build_query_context()
+        messages_before = len(self._messages)
+        turn_started = time.monotonic()
+        turn_tokens = 0
+        budget_limited = False
+        try:
+            async for event, usage in run_query(context, self._messages):
+                if usage is not None:
+                    turn_tokens += usage.total_tokens
+                    await self._track_usage(usage)
+                yield event
+        finally:
+            await self._persist_checkpoint_after_run(context, messages_before)
+            budget_limited = await self._record_goal_turn_usage(
+                turn_tokens, time.monotonic() - turn_started
             )
-            manager.current_source = "goal"
-            await self._append_injected_user_message(prompt)
-            yield GoalStatusEvent(kind="round", round=round_no, max_rounds=snap.max_goal_rounds)
-            context = self._build_query_context()
-            messages_before = len(self._messages)
-            try:
-                async for event, usage in run_query(context, self._messages):
-                    if usage is not None:
-                        await self._track_usage(usage)
-                    yield event
-            except MaxTurnsExceeded:
-                manager.disarm()
-                yield GoalStatusEvent(kind="disarmed")
-                return
-            finally:
-                await self._persist_checkpoint_after_run(context, messages_before)
-            if context.cwd != self._cwd:
-                self._cwd = context.cwd
-            # 回到 1：检查 wrap-up / 下一轮
+        if context.cwd != self._cwd:
+            self._cwd = context.cwd
+        if budget_limited:
+            yield GoalStatusEvent(kind="budget_limited")
 
     async def _persist_checkpoint_after_run(
         self, context: QueryContext, messages_before: int
@@ -1343,25 +1378,31 @@ class QueryEngine:
         # continue_pending 不 append checkpoint，但 run_query 内部仍会
         # append assistant/tool 消息，需要持久化以支持 resume
         messages_before = len(self._messages)
+        turn_started = time.monotonic()
+        turn_tokens = 0
+        budget_limited = False
         try:
             async for event, usage in run_query(context, self._messages):
                 if usage is not None:
+                    turn_tokens += usage.total_tokens
                     await self._track_usage(usage)
                 yield event
         finally:
             await self._persist_checkpoint_after_run(context, messages_before)
+            budget_limited = await self._record_goal_turn_usage(
+                turn_tokens, time.monotonic() - turn_started
+            )
         # 同步工具导致的 CWD 变更（如 enter/exit_worktree）
         if context.cwd != self._cwd:
             self._cwd = context.cwd
-        # Goal 轮次驱动（被打断的 goal 轮恢复后继续）
-        async for event in self.drive_goal_rounds():
-            yield event
+        if budget_limited:
+            yield GoalStatusEvent(kind="budget_limited")
 
     async def process_background_completions(self) -> AsyncIterator[StreamEvent]:
         """处理积压的后台完成通知（自动进入 busy），不新增用户输入。
 
         主循环空闲期间（如后台任务等待的 idle 超时或用户主动退出）后台任务
-        完成时，通知堆积在 BackgroundAgentTracker。本方法先 drain 这些通知
+        完成时，通知堆积在 BackgroundWorkTracker。本方法先 drain 这些通知
         注入为 user 消息，再让模型继续处理；期间若又派发新后台任务，
         run_query 的 wait_for_completion 保持原有续接语义。
 
@@ -1373,16 +1414,22 @@ class QueryEngine:
         # process_background_completions 不 append checkpoint，run_query 内部
         # 注入的通知与 assistant/tool 消息由 _persist_checkpoint_after_run 兜底持久化
         messages_before = len(self._messages)
+        turn_started = time.monotonic()
+        turn_tokens = 0
+        budget_limited = False
         try:
             async for event, usage in run_query(context, self._messages, bg_auto_drain=True):
                 if usage is not None:
+                    turn_tokens += usage.total_tokens
                     await self._track_usage(usage)
                 yield event
         finally:
             await self._persist_checkpoint_after_run(context, messages_before)
+            budget_limited = await self._record_goal_turn_usage(
+                turn_tokens, time.monotonic() - turn_started
+            )
         # 同步工具导致的 CWD 变更（如 enter/exit_worktree）
         if context.cwd != self._cwd:
             self._cwd = context.cwd
-        # Goal 轮次驱动（后台通知处理完毕后，激活的 goal 继续续跑）
-        async for event in self.drive_goal_rounds():
-            yield event
+        if budget_limited:
+            yield GoalStatusEvent(kind="budget_limited")

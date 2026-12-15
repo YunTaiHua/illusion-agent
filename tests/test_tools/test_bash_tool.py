@@ -1,4 +1,4 @@
-"""bash_tool / powershell_tool 后台任务注册 bg_agent_tracker 的单元测试。"""
+"""bash_tool / powershell_tool 后台任务注册 background_tracker 的单元测试。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from illusion.engine.query import BackgroundAgentTracker
+from illusion.engine.background import BackgroundWorkTracker
 from illusion.tools.base import ToolExecutionContext
 from illusion.tools.bash_tool import BashTool, BashToolInput
 from illusion.tools.powershell_tool import PowerShellTool, PowerShellToolInput
@@ -33,14 +33,14 @@ def _powershell_available() -> bool:
 
 @pytest.mark.asyncio
 async def test_background_bash_registers_tracker(tmp_path: Path):
-    """后台 bash 任务启动时应注册到 bg_agent_tracker。"""
+    """后台 bash 任务启动时应注册到 background_tracker。"""
     if not _bash_available():
         pytest.skip("bash is not available on this machine")
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     context = ToolExecutionContext(
         cwd=tmp_path,
-        metadata={"bg_agent_tracker": tracker},
+        metadata={"background_tracker": tracker},
     )
     tool = BashTool()
     # 使用一个快速完成的命令避免阻塞
@@ -54,14 +54,14 @@ async def test_background_bash_registers_tracker(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_background_powershell_registers_tracker(tmp_path: Path):
-    """后台 powershell 任务启动时应注册到 bg_agent_tracker。"""
+    """后台 powershell 任务启动时应注册到 background_tracker。"""
     if not _powershell_available():
         pytest.skip("powershell is not available on this machine")
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     context = ToolExecutionContext(
         cwd=tmp_path,
-        metadata={"bg_agent_tracker": tracker},
+        metadata={"background_tracker": tracker},
     )
     tool = PowerShellTool()
     result = await tool.execute(

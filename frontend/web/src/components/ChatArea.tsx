@@ -263,8 +263,6 @@ interface TurnViewProps extends LiveProcessProps {
   busy: boolean;
   /** 当前轮是否仍在流式输出 */
   turnStreaming: boolean;
-  /** 该轮正在等待模型响应（显示轮内思考指示器） */
-  showThinking?: boolean;
   /** 该轮非正常完成（用户停止/流中断/错误）：过程块保持展开不自动折叠 */
   terminated?: boolean;
   /** 当前 UI 语言 */
@@ -298,7 +296,6 @@ const TurnView = memo(function TurnView({
   turnsToRewind,
   busy,
   turnStreaming,
-  showThinking,
   terminated,
   lang,
   toolInputMap,
@@ -380,11 +377,6 @@ const TurnView = memo(function TurnView({
           footer={turnFilesFooter}
         />
       )}
-      {showThinking && (
-        <div className="mt-4">
-          <ThinkingIndicator lang={lang} retry={retryStatus ?? undefined} />
-        </div>
-      )}
       {!finalAssistant && turnFilesFooter}
     </div>
   );
@@ -410,6 +402,10 @@ interface ChatAreaProps {
   reasoningStreaming: boolean;
   /** 是否忙碌 */
   busy: boolean;
+  /** Goal 完成验证中 */
+  goalVerifying?: boolean;
+  /** Goal 首轮工作开始中 */
+  goalStarting?: boolean;
   /** 模型请求重试进度（非空时思考指示器显示"重连中...N/M"） */
   retryStatus?: { attempt: number; max: number } | null;
   /** 非正常完成的轮次（绝对轮号）：思考块与工具流保持展开不自动折叠 */
@@ -470,6 +466,8 @@ export default function ChatArea({
   pendingToolCalls,
   reasoningStreaming,
   busy,
+  goalVerifying,
+  goalStarting,
   retryStatus,
   terminatedTurns,
   connected,
@@ -581,6 +579,12 @@ export default function ChatArea({
     && pendingToolCalls.length === 0 && !lastReplyDone;
   // 模型请求重连中：指示器在等待与流式两种状态下都显示重连进度
   const retryActive = busy && !!retryStatus;
+  // 唯一的思考指示器判定：Goal 启动/验证优先，其次普通等待模型/重连
+  const showThinkingIndicator =
+    goalStarting
+    || goalVerifying
+    || waitingForModel
+    || retryActive;
   // 非正常完成的轮次集合：过程块保持展开不自动折叠
   const terminatedTurnSet = useMemo(
     () => new Set(terminatedTurns ?? []),
@@ -1213,7 +1217,6 @@ export default function ChatArea({
                     }
                     busy={busy}
                     turnStreaming={turnStreaming}
-                    showThinking={isLastTurn && (waitingForModel || retryActive)}
                     terminated={terminatedTurnSet.has(firstLoadedTurn + turnIdx)}
                     lang={lang}
                     toolInputMap={toolInputMap}
@@ -1234,8 +1237,20 @@ export default function ChatArea({
                   />
                 );
               })}
-              {(waitingForModel || retryActive) && turns.length === 0 && (
-                <ThinkingIndicator lang={lang} retry={retryActive ? (retryStatus ?? undefined) : undefined} />
+              {showThinkingIndicator && (
+                <div className="mt-4">
+                  <ThinkingIndicator
+                    lang={lang}
+                    retry={retryActive ? (retryStatus ?? undefined) : undefined}
+                    label={
+                      goalVerifying
+                        ? t(lang, "goal_verifying")
+                        : goalStarting
+                          ? t(lang, "goal_starting")
+                          : undefined
+                    }
+                  />
+                </div>
               )}
               {modal?.kind === "permission" && (
                 <PermissionCard
@@ -1291,10 +1306,13 @@ export default function ChatArea({
 export function ThinkingIndicator({
   lang,
   retry,
+  label,
 }: {
   lang: UiLanguage;
   /** 模型请求重试进度：非空时文案切换为"重连中...N/M" */
   retry?: { attempt: number; max: number };
+  /** 自定义等待文案（如"正在验证目标..."） */
+  label?: string;
 }) {
   return (
     <div className="flex items-center gap-2.5 py-1">
@@ -1317,7 +1335,7 @@ export function ThinkingIndicator({
           ? t(lang, "reconnecting_attempt")
               .replace("{n}", String(retry.attempt))
               .replace("{total}", String(retry.max))
-          : t(lang, "thinking")}
+          : label ?? t(lang, "thinking")}
       </span>
     </div>
   );

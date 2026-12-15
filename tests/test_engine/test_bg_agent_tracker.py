@@ -1,17 +1,17 @@
-"""BackgroundAgentTracker shutdown + 超时保护测试。"""
+"""BackgroundWorkTracker shutdown + 超时保护测试。"""
 
 from __future__ import annotations
 
 import asyncio
 
-from illusion.engine.query import BackgroundAgentTracker
+from illusion.engine.background import BackgroundWorkTracker
 
 
 def test_shutdown_wakes_waiters():
     """shutdown 唤醒所有 wait_for_completion 等待者。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
         # 启动一个 wait_for_completion task
         wait_task = asyncio.create_task(tracker.wait_for_completion())
@@ -29,7 +29,7 @@ def test_wait_for_completion_timeout():
     """wait_for_completion 超时后返回当前 completions。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
         # 超时后应返回空列表（无 completion）
         result = await tracker.wait_for_completion(timeout=0.1)
@@ -43,7 +43,7 @@ def test_wait_for_completion_timeout():
 def test_notify_completed_guard_against_negative():
     """重复 notify 幂等：计数不为负且不重复通知。"""
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("agent_1")
     # 第一次 notify 正常
     tracker.notify_completed("agent_1", "<notification>1</notification>")
@@ -55,7 +55,7 @@ def test_notify_completed_guard_against_negative():
 
 
 def test_user_stop_is_deferred_without_waking_or_triggering_resume():
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("a1")
     tracker.register("a2")
     tracker.defer_notification("a1", "user stopped a1")
@@ -65,7 +65,7 @@ def test_user_stop_is_deferred_without_waking_or_triggering_resume():
     tracker.notify_completed("a1", "late duplicate")
     assert tracker.drain_now() == []
     deferred = tracker.drain_deferred()
-    assert [(item.agent_id, item.notification_xml) for item in deferred] == [("a1", "user stopped a1")]
+    assert [(item.task_id, item.notification_xml) for item in deferred] == [("a1", "user stopped a1")]
     assert tracker.drain_deferred() == []
     tracker.notify_completed("a2", "done")
     assert tracker.has_completions()
@@ -74,7 +74,7 @@ def test_user_stop_is_deferred_without_waking_or_triggering_resume():
 def test_shutdown_is_idempotent():
     """shutdown 多次调用安全。"""
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("agent_1")
     tracker.shutdown()
     tracker.shutdown()  # 不应抛异常
@@ -84,7 +84,7 @@ def test_shutdown_is_idempotent():
 def test_notify_after_shutdown_is_noop():
     """shutdown 后 notify_completed 是 no-op。"""
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.shutdown()
     tracker.notify_completed("agent_1", "<notification>1</notification>")
     # shutdown 后不应累积 completion
@@ -95,7 +95,7 @@ def test_wait_for_completion_after_shutdown_returns_immediately():
     """shutdown 后 wait_for_completion 立即返回。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.shutdown()
         result = await tracker.wait_for_completion(timeout=1.0)
         assert result == []
@@ -110,7 +110,7 @@ def test_first_completion_wakes_waiter_with_multiple_pending():
     仅在 _pending_count 归 0 时 set，导致多后台任务场景下第一个完成
     无法唤醒主 agent，主 agent 只能等 30s 超时或所有任务完成。
     """
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("agent_1")
     tracker.register("agent_2")
     assert tracker._pending_count == 2
@@ -136,7 +136,7 @@ def test_notify_activity_refreshes_last_activity_without_setting_event():
     生成期间可能有数千个 delta）。wait_for_completion 通过 wait_for
     超时自动重算 remaining，无需 activity 主动唤醒。
     """
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("agent_1")
     tracker._wake_event.clear()
     old_activity = tracker._last_activity
@@ -155,7 +155,7 @@ def test_idle_timeout_returns_empty_when_no_activity():
     """idle_timeout 模式：无活动超过阈值时返回空列表（agent 仍存活）。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
         # 把 _last_activity 设为很久以前，模拟无活动
         tracker._last_activity = float("-inf")
@@ -172,7 +172,7 @@ def test_idle_timeout_keeps_waiting_with_activity():
     """idle_timeout 模式：持续活动时不返回，直到 completion 到达。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
 
         async def _keep_active():
@@ -210,7 +210,7 @@ def test_idle_timeout_completion_arrives_during_wait():
     """idle_timeout 模式：wait_for 期间 completion 到达时立即返回。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
 
         async def _complete_after():
@@ -236,7 +236,7 @@ def test_idle_timeout_shutdown_interrupts_wait():
     """idle_timeout 模式：shutdown 中断等待并返回当前 completions。"""
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
 
         async def _shutdown_after():
@@ -263,7 +263,7 @@ def test_idle_timeout_race_condition_completion_at_timeout_boundary():
     """
 
     async def run():
-        tracker = BackgroundAgentTracker()
+        tracker = BackgroundWorkTracker()
         tracker.register("agent_1")
 
         # 用非常短的 idle_timeout，并在超时瞬间注入 completion
@@ -293,7 +293,7 @@ def test_idle_timeout_race_condition_completion_at_timeout_boundary():
 
 def test_register_after_settle_allows_new_completion():
     """agent 续聊重启后重新 register，新的完成通知不能被 _settled 吞掉。"""
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("a1")
     tracker.notify_completed("a1", "first")
     assert [item.notification_xml for item in tracker.drain_now()] == ["first"]

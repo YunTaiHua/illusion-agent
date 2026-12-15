@@ -54,9 +54,10 @@ def setup(tmp_path, client=None, owner="session-one"):
     return engine, context, client
 
 
-async def spawn(context, background=False, **kwargs):
-    result = await AgentTool().execute(AgentToolInput(description="remember", prompt="Remember 42", name="tester",
-                                                    run_in_background=background, **kwargs), context)
+async def spawn(context, description="remember", prompt="Remember 42", name="tester", **kwargs):
+    result = await AgentTool().execute(
+        AgentToolInput(description=description, prompt=prompt, name=name, **kwargs), context
+    )
     assert not result.is_error, result.output
     session = context.metadata["query_engine"].agent_sessions.matching(context.metadata["session_id"], result.metadata["agent_id"])[0]
     return result, session
@@ -77,23 +78,19 @@ async def settled(session):
             await session.settlement
 
 
-@pytest.mark.parametrize("background", [False, True])
-async def test_completed_agent_resumes_by_name_and_id(tmp_path, background):
+async def test_completed_agent_resumes_by_name_and_id(tmp_path):
     engine, context, client = setup(tmp_path)
-    result, session = await spawn(context, background)
+    result, session = await spawn(context)
+    assert "launched in background" in result.output
     await settled(session)
     assert session.record.status == "completed"
     assert not list_active_agents()
-    if background:
-        assert len(engine._bg_agent_tracker.drain_now()) == 1
-    else:
-        assert "42" in result.output
-        assert not engine._bg_agent_tracker.has_completions()
+    assert len(engine._background_tracker.drain_now()) == 1
     for target in ("tester", session.record.id):
         response = await send(context, target)
         assert not response.is_error, response.output
         await settled(session)
-        notifications = engine._bg_agent_tracker.drain_now()
+        notifications = engine._background_tracker.drain_now()
         assert len(notifications) == 1
         notification = parse_task_notification(notifications[0].notification_xml)
         assert notification.task_id == session.record.id
@@ -102,7 +99,7 @@ async def test_completed_agent_resumes_by_name_and_id(tmp_path, background):
     # 通知展示名（description）同样是有效追问目标。
     assert not (await send(context, target="remember")).is_error
     await settled(session)
-    assert len(engine._bg_agent_tracker.drain_now()) == 1
+    assert len(engine._background_tracker.drain_now()) == 1
     assert [m.role for m in session.messages] == ["user", "assistant"] * 4
     assert [m.text for m in client.requests[-1]][:2] == ["Remember 42", "42"]
     output = await TaskOutputTool().execute(TaskOutputToolInput(task_id=session.record.id), context)
@@ -115,7 +112,7 @@ async def test_queued_concurrent_followups_are_serial_and_not_lost_at_completion
     client = MemoryModel()
     client.release = asyncio.Event()
     engine, context, _ = setup(tmp_path, client)
-    _, session = await spawn(context, True)
+    _, session = await spawn(context)
     # 回执后执行体尚未开始时也能按名称寻址。
     first = await send(context, message="first follow-up")
     await client.started.wait()
@@ -133,7 +130,7 @@ async def test_queued_concurrent_followups_are_serial_and_not_lost_at_completion
         "Remember 42", "first follow-up", "second follow-up", "third follow-up", "completion boundary",
     ]
     assert all([m.role for m in request] == ["user", "assistant"] * (len(request) // 2) + ["user"] for request in client.requests)
-    assert len(engine._bg_agent_tracker.drain_now()) == 5
+    assert len(engine._background_tracker.drain_now()) == 5
     await engine.aclose()
 
 
@@ -141,7 +138,7 @@ async def test_stop_at_completion_boundary_cancels_queued_generation(tmp_path):
     client = MemoryModel()
     client.release = asyncio.Event()
     engine, context, _ = setup(tmp_path, client)
-    _, session = await spawn(context, True)
+    _, session = await spawn(context)
     await client.started.wait()
     assert not (await send(context, message="queued but must not execute")).is_error
     stopped = []
@@ -159,30 +156,23 @@ async def test_stop_at_completion_boundary_cancels_queued_generation(tmp_path):
     await engine.aclose()
 
 
-async def test_foreground_agent_stopped_by_task_stop_returns_error(tmp_path):
-    """前台 agent 被 task_stop 停止时返回 error 结果，取消不传播到父轮次。
-
-    回归：前台 agent 注册进任务管理器后可被停止按钮取消执行体，
-    CancelledError 原样穿透会把整个父轮次当作用户取消中止。
-    """
+async def test_background_agent_stopped_by_task_stop_defers_notification(tmp_path):
+    """后台 agent 被 task_stop 停止时产生延迟通知，不抛错到父轮次。"""
     client = MemoryModel()
     client.release = asyncio.Event()
     engine, context, _ = setup(tmp_path, client)
-    dispatch = asyncio.create_task(AgentTool().execute(
-        AgentToolInput(description="remember", prompt="Remember 42", name="tester"), context))
-    session = None
-    while session is None:
-        matches = engine.agent_sessions.matching("session-one", "tester")
-        session = matches[0] if matches else None
-        await asyncio.sleep(0)
+    result, session = await spawn(context)
+    assert "launched in background" in result.output
     await client.started.wait()
     stopped = await session.manager.stop_task(session.record.id)
     assert stopped.status == "killed"
-    result = await dispatch
-    assert result.is_error
-    assert "killed" in result.output
-    assert result.metadata["termination_reason"] == "user_stop"
-    # 能执行到这里本身就证明取消没有传播到父轮次。
+    assert stopped.termination_reason == "user_stop"
+    assert not engine._background_tracker.has_completions()
+    notifications = engine._background_tracker.drain_deferred()
+    assert len(notifications) == 1
+    notification = parse_task_notification(notifications[0].notification_xml)
+    assert notification.status == "killed"
+    assert notification.termination_reason == "user_stop"
     await engine.aclose()
 
 
@@ -203,12 +193,12 @@ async def test_binding_failure_cleans_session_even_without_task_record(tmp_path,
 
     monkeypatch.setattr(session.manager, "bind_agent_task", boom)
     with pytest.raises(RuntimeError, match="binding failed"):
-        sessions.start(session, "p", background=True)
+        sessions.start(session, "p")
     for _ in range(3):
         await asyncio.sleep(0)
     assert sessions.matching("session-one", "tester") == []
     assert all(agent.agent_id != session.record.id for agent in list_active_agents())
-    assert engine._bg_agent_tracker._pending == set()
+    assert engine._background_tracker._pending == set()
     await engine.aclose()
 
 
@@ -217,7 +207,7 @@ async def test_engine_close_survives_stop_failures(tmp_path, monkeypatch):
     client = MemoryModel()
     client.release = asyncio.Event()
     engine, context, _ = setup(tmp_path, client)
-    _, session = await spawn(context, True)
+    _, session = await spawn(context)
     await client.started.wait()
 
     async def broken(task_id, **kwargs):
@@ -233,6 +223,7 @@ async def test_followup_rebuilds_when_directory_vanishes_but_record_remains(tmp_
     repo = repo_at(tmp_path)
     engine, context, client = setup(repo)
     _, session = await spawn(context, isolation="worktree")
+    await settled(session)
     info = session.worktree
     assert not info.path.exists()  # 干净目录已被回收
     # 模拟清理中途失败：手动残留所有权记录
@@ -274,7 +265,7 @@ async def test_stop_and_close_do_not_resume_or_leak(tmp_path, prestart):
     client = MemoryModel()
     client.release = asyncio.Event()
     engine, context, _ = setup(tmp_path, client)
-    _, session = await spawn(context, True)
+    _, session = await spawn(context)
     if not prestart:
         await client.started.wait()
     assert not (await send(context, message="must never run")).is_error
@@ -295,7 +286,7 @@ async def test_shared_runtime_shutdown_stops_agents_before_tool_services(tmp_pat
     client = MemoryModel()
     client.release = asyncio.Event()
     engine, context, _ = setup(tmp_path, client)
-    _, session = await spawn(context, True)
+    _, session = await spawn(context)
     await client.started.wait()
     async def close_services():
         assert session.record.status == "killed"
@@ -316,8 +307,14 @@ async def test_failed_agent_cannot_be_silently_restarted(tmp_path):
             raise RequestFailure("deliberate API failure")
             yield
     engine, context, _ = setup(tmp_path, BrokenModel())
-    result = await AgentTool().execute(AgentToolInput(description="broken", prompt="test", name="tester"), context)
-    assert result.is_error and "deliberate API failure" in result.output
+    result, session = await spawn(context, description="broken", prompt="test")
+    await settled(session)
+    assert session.record.status == "failed"
+    assert "deliberate API failure" in (session.record.termination_detail or "")
+    notifications = engine._background_tracker.drain_now()
+    assert len(notifications) == 1
+    notification = parse_task_notification(notifications[0].notification_xml)
+    assert notification.status == "failed"
     assert (await send(context)).is_error
     await engine.aclose()
 
@@ -336,6 +333,7 @@ async def test_history_preserves_tool_messages_and_refreshes_current_permissions
     engine, context, client = setup(tmp_path, WriterModel())
     engine._tool_registry.register(FileWriteTool())
     _, session = await spawn(context)
+    await settled(session)
     assert (tmp_path / "output.txt").read_text() == "1"
     assert any(isinstance(block, ToolResultBlock) for message in session.messages for block in message.content)
     engine._permission_checker = PermissionChecker(PermissionSettings(mode=PermissionMode.PLAN))
@@ -362,6 +360,7 @@ async def test_compacted_final_history_is_used_for_followup(tmp_path, monkeypatc
         return await auto_compact_if_needed(messages, **kwargs)
     monkeypatch.setattr("illusion.services.compact.auto_compact_if_needed", compact)
     _, session = await spawn(context)
+    await settled(session)
     assert session.messages[0].text == "Compacted memory: 42"
     assert session.record.result == "42"
     assert not (await send(context)).is_error
@@ -385,7 +384,7 @@ async def test_worktree_cancel_waits_for_cleanup_and_never_runs_queued_followup(
         monkeypatch.setattr(WorktreeManager, "finish_worktree", slow_cleanup)
     elif when == "running":
         client.release = asyncio.Event()
-    _, session = await spawn(context, True, isolation="worktree")
+    _, session = await spawn(context, isolation="worktree")
     if when == "running":
         await client.started.wait()
     if when == "cleanup":
@@ -403,7 +402,7 @@ async def test_worktree_cancel_waits_for_cleanup_and_never_runs_queued_followup(
     assert not session.worktree.path.exists()
     assert worktree_holder(session.worktree.path) is None
     assert len(client.requests) <= 1
-    assert len(engine._bg_agent_tracker.drain_deferred()) == 1
+    assert len(engine._background_tracker.drain_deferred()) == 1
     await engine.aclose()
 
 
@@ -446,6 +445,7 @@ async def test_worktree_followup_restores_original_base_or_preserved_work(tmp_pa
             (cwd / "result.txt").write_text("keep")
     client.on_request = inspect
     result, session = await spawn(context, isolation="worktree")
+    await settled(session)
     info = session.worktree
     assert info.path.exists() == dirty
     assert worktree_holder(info.path) is None
@@ -456,7 +456,9 @@ async def test_worktree_followup_restores_original_base_or_preserved_work(tmp_pa
     assert info.path.exists() == dirty
     assert worktree_holder(info.path) is None
     if dirty:
-        assert "Worktree preserved" in result.output
+        notes = engine._background_tracker.drain_now()
+        results = [parse_task_notification(note.notification_xml).result for note in notes]
+        assert any("Worktree preserved" in result for result in results)
         assert (info.path / "result.txt").read_text() == "keep"
         manager = WorktreeManager(info.path.parent)
         latest = await manager.attach_worktree(info.slug, "someone-else")
@@ -483,7 +485,7 @@ async def test_followup_round_reports_user_message_and_final_to_sink(tmp_path):
         seen.append((tool_id, message, progress_type))
 
     engine.progress_sink = sink
-    _, session = await spawn(context, background=True)
+    _, session = await spawn(context)
     await settled(session)
     # 首轮不是续轮：不得上报 user_message
     assert seen and all(tool_id == "tool-follow" for tool_id, _, _ in seen)

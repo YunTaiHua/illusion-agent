@@ -194,8 +194,6 @@ class FrontendRequest(BaseModel):
     scope: str | None = None  # agent_wizard_submit 的作用域（user/project）
     # === goal_action 专属字段（web GoalBar 的 pause/resume/edit/clear）===
     goal_action: str | None = None  # pause | resume | edit | clear
-    goal_id: str | None = None  # CAS：当前 goal 的精确 id
-    revision: int | None = None  # CAS：当前 goal 的精确 revision
     objective: str | None = None  # edit 的替换目标文本
     # === 内置浏览器专属字段 ===
     browser_action: str | None = None  # web_browser_tabs: list/new/close/select
@@ -501,7 +499,7 @@ class BackendEvent(BaseModel):
     goal_action: str | None = None          # 回执的操作名（pause/resume/edit/clear）
     goal_error: dict[str, Any] | None = None  # 失败时的 {code, message}
     # === goal_status 专属字段（结构化轮次生命周期，前端本地化）===
-    goal_status: dict[str, Any] | None = None  # {kind: round|wrapup|limit|disarmed, round?, max_rounds?, phase?}
+    goal_status: dict[str, Any] | None = None  # {kind: continued|completed|paused|budget_limited, iteration?, reason?, message?}
     # === toast 事件载荷（标题/正文由后端按 ui_language 本地化）===
     # {kind: task_complete|task_stopped|ask|permission,
     #  level: success|error|info, title: str, body: str,

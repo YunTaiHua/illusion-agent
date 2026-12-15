@@ -62,6 +62,7 @@ from illusion.engine.stream_events import (
     ToolProgressEvent,
 )
 from illusion.goal.prompts import is_goal_system_message
+from illusion.runtime.session_driver import SessionDriver, SessionWork
 from illusion.services.agent_creator import (
     generate_agent_from_description,
     list_available_models,
@@ -92,12 +93,15 @@ from illusion.ui.runtime import (
     RuntimeBundle,
     _on_task_complete,
     _on_task_restart,
+    apply_goal_ui_action,
     build_runtime,
     build_session_bundle,
     build_session_engine,
     close_runtime,
     handle_background_completions,
+    handle_goal_work,
     handle_line,
+    schedule_task_snapshot,
     start_runtime,
     sync_app_state,
 )
@@ -132,30 +136,21 @@ def _cwd_key(cwd: str | Path) -> str:
 
 
 def _goal_status_message(event: GoalStatusEvent) -> str:
-    """按后端 i18n（当前 ui_language）本地化 goal 轮次生命周期提示。
-
-    Web 端 toast 文案完全由后端生成，前端不再自行本地化，
-    避免浏览器语言/前端字符串副本影响显示。
-
-    Args:
-        event: goal 轮次生命周期事件
-
-    Returns:
-        str: 本地化后的提示文本
-    """
+    """按后端 i18n（当前 ui_language）本地化 goal 生命周期提示。"""
+    from illusion.config.i18n import goal_pause_reason_label
     from illusion.config.i18n import t as _t
 
-    if event.kind == "round":
-        return _t("goal_status_round", round=event.round, max=event.max_rounds)
-    if event.kind == "wrapup":
-        return (
-            _t("goal_status_wrapup_complete")
-            if event.phase == "complete"
-            else _t("goal_status_wrapup_blocked")
-        )
-    if event.kind == "limit":
-        return _t("goal_status_limit", max=event.max_rounds)
-    return _t("goal_status_disarmed")
+    if event.kind == "starting":
+        return _t("goal_status_starting")
+    if event.kind == "verifying":
+        return _t("goal_status_verifying")
+    if event.kind == "continued":
+        return _t("goal_status_continued", iteration=event.iteration or 0)
+    if event.kind == "completed":
+        return _t("goal_status_completed")
+    if event.kind == "budget_limited":
+        return _t("goal_status_budget_limited")
+    return _t("goal_status_paused", reason=goal_pause_reason_label(event.reason or ""))
 
 
 # toast 正文字段最大长度：透传到系统级通知时正文过长会被截断/撑爆气泡，
@@ -479,7 +474,7 @@ class WebBackendHost:
         self._active_session_id = initial_session.session_id
 
         # 包装 on_task_complete：按任务归属路由到对应会话引擎的
-        # bg_agent_tracker（多会话并发下避免完成通知投递到错误会话），
+        # background_tracker（多会话并发下避免完成通知投递到错误会话），
         # 并发送 tasks_snapshot、驱动该会话自动恢复处理积压通知。
         # （runtime.build_runtime 内部注册的原回调仅通知单一 tracker，
         #   多会话模式下不再适用，由本路由器完全接管。）
@@ -488,28 +483,24 @@ class WebBackendHost:
         def _wrapped_on_task_complete(task_id: str, task: Any) -> None:
             target = self._route_task_completion(task)
             if target is not None:
-                _on_task_complete(task_id, task, target.engine._bg_agent_tracker)
+                _on_task_complete(task_id, task, target.engine._background_tracker)
             else:
                 # 无归属任务（可能属于其他 WebSocket 连接的 host——task manager
                 # 全局共享）：不投递到本 host 的任何 tracker，避免完成通知
                 # 注入无关会话导致 LLM 被无意义调用
                 log.debug("任务 %s 无归属会话，丢弃完成通知（type=%s）", task_id, task.type)
             # 异步发送 tasks_snapshot，让前端 statusBar 立即更新
-            self._create_background_task(
-                self._emit(BackendEvent.tasks_snapshot(_task_manager.list_tasks()))
-            )
-            # 后台任务完成且归属会话空闲 → 自动恢复处理积压通知
+            schedule_task_snapshot(self)
+            # 后台任务完成且归属会话空闲 → 调度下一项自动工作
             if target is not None and not target.busy:
-                tracker = target.engine._bg_agent_tracker
-                if tracker is not None and tracker.has_completions():
-                    self._create_background_task(self._auto_resume_bg(target))
+                self._schedule_followup(target)
 
         _task_manager.on_task_complete = _wrapped_on_task_complete
 
         def _wrapped_on_task_restart(task_id: str, task: Any) -> None:
             target = self._route_task_completion(task)
             if target is not None:
-                _on_task_restart(task_id, task, target.engine._bg_agent_tracker)
+                _on_task_restart(task_id, task, target.engine._background_tracker)
 
         _task_manager.on_task_restart = _wrapped_on_task_restart
 
@@ -783,15 +774,19 @@ class WebBackendHost:
         session = self._resolve_session(request.session_id)
         if session is None:
             return True
+        if not line and not request.images:
+            return True
         if session.busy:
+            if session.auto_busy:
+                session.pending_inputs.append(request)
+                return True
             await self._emit(
                 BackendEvent(type="error", message="Session is busy"),
                 session_id=session.session_id,
             )
             return True
-        if not line and not request.images:
-            return True
         session.busy = True
+        session.auto_busy = False
         # 文本通道仅跳过内置命令分派；资源、引用、转录与队列提交使用相同入口。
         session.current_request_id = request.request_id or None
         self._spawn_session_line(
@@ -1019,7 +1014,7 @@ class WebBackendHost:
                 return
             # 工具进度消息（对称于 backend_host，转发为 tool_progress 事件）
             if isinstance(event, ToolProgressEvent):
-                # 前台轮次内的进度走队列，由宿主写入侧车；
+                # 交互轮次内的进度走队列，由宿主写入侧车；
                 # 后台轮次结束后的进度走引擎级 sink，两者不重复。
                 if (event.tool_use_id and event.tool_use_id in session.execution_tool_ids
                     and event.progress_type not in {"file_content", "file_diff"}):
@@ -1218,10 +1213,9 @@ class WebBackendHost:
                         type="goal_status",
                         goal_status={
                             "kind": event.kind,
-                            "round": event.round,
-                            "max_rounds": event.max_rounds,
-                            "phase": event.phase,
-                            "message": _goal_status_message(event),
+                            "iteration": event.iteration,
+                            "reason": event.reason,
+                            "message": event.message or _goal_status_message(event),
                         },
                     ),
                     session_id=session_id,
@@ -1230,39 +1224,120 @@ class WebBackendHost:
 
         return _render_event
 
-    async def _auto_resume_bg(self, session: SessionRuntime) -> None:
-        """后台完成通知到达且会话空闲时，自动进入 busy 处理通知。
-
-        修复：idle 超时/用户退出 busy 后，通知只发前端 bg_agent_status 提示
-        但无人消费，只能等手动输入。此方法由 on_task_complete 包装回调调度，
-        自动恢复处理该会话积压的通知。
-
-        Args:
-            session: 目标会话运行时
-        """
+    def _schedule_followup(self, session: SessionRuntime) -> None:
+        """空闲时调度下一项工作：待处理用户输入优先，其次自动工作。"""
         if session.busy or session.stopping or self._bundle is None:
             return
-        tracker = session.engine._bg_agent_tracker
-        # 仅在有实际完成通知时才恢复处理，避免任务未完成时误触发 LLM 调用
-        if tracker is None or not tracker.has_completions():
+        if session.pending_inputs:
+            request = session.pending_inputs.pop(0)
+            session.busy = True
+            session.auto_busy = False
+            session.current_request_id = request.request_id or None
+            self._spawn_session_line(
+                session,
+                self._process_line(
+                    session,
+                    (request.line or "").strip(),
+                    treat_as_text=bool(request.treat_as_text) or bool(request.images),
+                    images=request.images,
+                ),
+            )
+            return
+        self._create_background_task(self._auto_work(session))
+
+    async def _auto_work(self, session: SessionRuntime) -> None:
+        """执行一项自动工作，结束后继续调度直到没有待处理项。"""
+        if session.busy or session.stopping:
             return
         session.busy = True
-        self._spawn_session_line(session, self._process_bg_completions(session))
+        session.auto_busy = True
+        session.active_line_task = asyncio.current_task()
+        cancelled = False
+        did_work = False
+        try:
+            announced_pending = await self._emit_goal_pending(session)
+            driver = SessionDriver(session.engine)
+            work = await driver.next_work()
+            if work is None and announced_pending:
+                # 无续跑工作（目标被暂停/清除/推迟）：清除等待指示器
+                await self._emit(
+                    BackendEvent(type="goal_status", goal_status={"kind": "idle"}),
+                    session_id=session.session_id,
+                )
+            did_work = work is not None
+            if work is not None:
+                if work.kind == "background":
+                    await self._process_bg_completions(session)
+                else:
+                    await self._process_goal_work(session, work)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:
+            log.exception("会话 %s 自动回合执行出错", session.session_id)
+            await self._update_phase(session, "idle")
+            await self._emit(
+                BackendEvent(type="error", message="Internal error, please retry"),
+                session_id=session.session_id,
+            )
+            await self._emit(BackendEvent(type="line_complete"), session_id=session.session_id)
+            await self._push_sessions()
+        finally:
+            # 自动回合可能在 _finish_session_line 释放 busy 后被用户回合接管；
+            # 仅当当前任务仍持有会话时清理状态并继续调度，避免并发回合
+            owns_session = session.active_line_task is asyncio.current_task()
+            if owns_session:
+                session.auto_busy = False
+                session.active_line_task = None
+                session.busy = False
+            if (
+                owns_session
+                and (did_work or session.pending_inputs)
+                and not cancelled
+                and not session.stopping
+            ):
+                self._schedule_followup(session)
+
+    async def _emit_goal_pending(self, session: SessionRuntime) -> bool:
+        """Goal 自动工作开始前先标记 thinking，填补无流式输出的空白窗口。"""
+        service = session.engine.goal_service
+        record = service.record if service is not None else None
+        tracker = session.engine._background_tracker
+        if record is None or record.status != "active":
+            return False
+        if session.engine._is_plan_mode():
+            return False
+        if tracker is not None and (tracker.has_pending() or tracker.has_completions()):
+            return False
+        kind = (
+            "starting"
+            if record.continuations == 0 and record.last_verification is None
+            else "verifying"
+        )
+        await self._update_phase(session, "thinking")
+        await self._emit(
+            BackendEvent(
+                type="goal_status",
+                goal_status={
+                    "kind": kind,
+                    "message": _goal_status_message(GoalStatusEvent(kind=kind)),
+                },
+            ),
+            session_id=session.session_id,
+        )
+        return True
 
     async def _process_bg_completions(self, session: SessionRuntime) -> bool:
-        # 后台完成处理属对话流，清除上一行的命令标志
-        # （置于函数体首行；本函数无 docstring，直接以注释说明）
-        session.current_line_is_command = False
         """处理积压的后台完成通知（自动进入 busy），不新增用户输入。
 
         Args:
             session: 目标会话运行时
         """
+        # 后台完成处理属对话流，清除上一行的命令标志
+        session.current_line_is_command = False
         assert self._bundle is not None
-        # 清除上一轮的工具调用去重记录
         session.emitted_tool_started_ids.clear()
         session.execution_tool_ids.clear()
-        # 更新会话阶段为思考中
         await self._update_phase(session, "thinking")
 
         async def _print_system(message: str) -> None:
@@ -1272,31 +1347,37 @@ class WebBackendHost:
                 session_id=session.session_id,
             )
 
-        # 复用会话级的事件渲染器（含 TodoWrite/plan_mode_change 处理）
         _render_event = await self._make_render_event(session)
-
         await handle_background_completions(
             session.bundle,
             print_system=_print_system,
             render_event=_render_event,
         )
-
         await self._finish_session_line(session)
         return True
 
-    async def _check_post_idle_bg(self, session: SessionRuntime) -> None:
-        """会话行任务结束后检查是否有后台完成通知需要自动恢复。
+    async def _process_goal_work(self, session: SessionRuntime, work: SessionWork) -> None:
+        """执行一次 goal 续跑工作并完成会话收尾。"""
+        assert self._bundle is not None
+        session.current_line_is_command = False
+        session.emitted_tool_started_ids.clear()
+        session.execution_tool_ids.clear()
+        await self._update_phase(session, "thinking")
 
-        弥补斜杠命令执行期间后台完成通知被跳过的缺口：命令执行完后
-        会话不再 busy，但后台在命令期间完成的通知未被消费，用此方法
-        触发 _auto_resume_bg 恢复处理。
+        async def _print_system(message: str) -> None:
+            await self._emit(
+                BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=message)),
+                session_id=session.session_id,
+            )
 
-        Args:
-            session: 目标会话运行时
-        """
-        tracker = session.engine._bg_agent_tracker
-        if not session.stopping and tracker is not None and tracker.has_completions():
-            self._create_background_task(self._auto_resume_bg(session))
+        _render_event = await self._make_render_event(session)
+        await handle_goal_work(
+            session.bundle,
+            work,
+            print_system=_print_system,
+            render_event=_render_event,
+        )
+        await self._finish_session_line(session)
 
     async def _finish_session_line(self, session: SessionRuntime) -> None:
         """收尾一轮会话行处理（状态快照 + 列表刷新 + line_complete）。
@@ -1380,8 +1461,7 @@ class WebBackendHost:
         # 文本通道（含重新生成）不执行内置命令；已注册动态资源也属于真实用户消息。
         parsed_cmd = None if treat_as_text else session.bundle.commands.lookup(line)
         # 标记本行是否斜杠命令：行内 ErrorEvent 据此改走 toast 通道。
-        # goal 驱动行（创建/resume，drive_goal=True）除外——其行内错误属于
-        # 对话流故障，必须持久化到转录，而非 5 秒即逝的 toast
+        # /goal 命令行属于对话流操作，其行内错误持久化到转录而非 toast
         is_command_line = parsed_cmd is not None
         if parsed_cmd is not None and parsed_cmd[0].name == "goal":
             is_command_line = False
@@ -1449,11 +1529,14 @@ class WebBackendHost:
             """清空输出。"""
             await self._emit(BackendEvent(type="clear_transcript"), session_id=session.session_id)
 
-        async def _command_result_emitter(message: str, result_type: str) -> None:
+        async def _command_result_emitter(
+            message: str, result_type: str, suppress_toast: bool = False
+        ) -> None:
             """发射指令结果事件。"""
             data: dict[str, Any] = {
                 "message": message,
                 "type": result_type,
+                "suppress_toast": suppress_toast,
             }
             # 回传当前请求的 ID（用于前端精确匹配响应）
             req_id = session.current_request_id
@@ -1717,7 +1800,10 @@ class WebBackendHost:
                     transcript_line=display,
                     collect_output=collected,
                 ),
+                schedule_followup=False,
             )
+            session.busy = True
+            await self._drive_session_until_idle_collect(session, collected)
             result: dict[str, Any] = {
                 "status": "success",
                 "returncode": 0,
@@ -1740,6 +1826,31 @@ class WebBackendHost:
         result["started_at"] = started_at.isoformat()
         result["ended_at"] = _now_local().isoformat()
         await report_delegated_result(job_id, result)
+
+    async def _drive_session_until_idle_collect(
+        self, session: SessionRuntime, collected: list[str]
+    ) -> None:
+        """cron 委托：循环处理后台通知与 goal 续跑并收集最终文本。"""
+        from illusion.ui.runtime import drive_session_until_idle
+
+        base_render = await self._make_render_event(session)
+
+        async def _render_collect(ev: Any) -> None:
+            if isinstance(ev, AssistantTextDelta):
+                collected.append(ev.text or "")
+            await base_render(ev)
+
+        async def _print_system(message: str) -> None:
+            await self._emit(
+                BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=message)),
+                session_id=session.session_id,
+            )
+
+        await drive_session_until_idle(
+            session.bundle,
+            print_system=_print_system,
+            render_event=_render_collect,
+        )
 
     async def _handle_rewind_message_selected(self, session: SessionRuntime, value: str) -> bool:
         """rewind 第一步：用户选择了要回退的消息，弹出模式选择。"""
@@ -2010,12 +2121,12 @@ class WebBackendHost:
         # 回退：首条真实用户消息不存在（如 goal 注入消息开局）时摘要为空，
         # 用当前 goal 的 objective 兜底，避免会话标题显示"新会话"
         if not summary:
-            goal_manager = engine.goal_manager
-            if goal_manager is not None and goal_manager.snapshot is not None:
-                summary = goal_manager.snapshot.objective.strip()[:80]
+            goal_service = engine.goal_service
+            if goal_service is not None and goal_service.record is not None:
+                summary = goal_service.record.objective.strip()[:80]
         # 轮数：真正由用户输入的消息数（与 _update_session_meta 口径一致）。
         # /goal 命令原文已作为真实 user 消息入库（record_goal_command），计入轮次；
-        # goal 自动续跑的 <goal_round> 注入消息非用户输入，不再单独加成
+        # goal 自动续跑的 <goal_continuation> 注入消息非用户输入，不再单独加成
         turn_count = sum(
             1
             for m in messages
@@ -2239,7 +2350,7 @@ class WebBackendHost:
 
         与浏览器插件热切换（ws_web_api.handle_web_plugin_toggle）同一套约束：
         session bundle 是工作区 bundle 的浅拷贝（build_session_engine 对
-        goal_manager / tool_metadata 做了创建时快照拷贝），只更新工作区
+        goal_service / tool_metadata 做了创建时快照拷贝），只更新工作区
         原引擎会漏掉用户正在对话的会话——必须按 engine 身份去重后同时
         覆盖工作区原引擎与全部已物化会话引擎。新建/恢复的会话在
         build_session_engine 时按最新 settings 自然生效。系统提示词无需
@@ -2254,18 +2365,17 @@ class WebBackendHost:
             log.exception("读取 goal 设置失败，跳过热切换")
             return
         from illusion.tools.goal_tools import apply_goal_toggle
-        from illusion.ui.runtime import _build_goal_manager
+        from illusion.ui.runtime import _resolve_goal_service
 
         enabled = bool(getattr(getattr(settings, "goal", None), "enabled", False))
         handled_engines: set[int] = set()
         # 1. 工作区 bundle 原引擎（管理器生命周期归属 + 尚未物化会话的工作区）。
-        # GoalManager 是可变的有状态机（revision CAS / 轮次计数 / checkpoint
-        # 回写），与 build_session_engine 一样每个引擎必须持有独立实例——
-        # 共享实例会让并发会话的 goal 状态互相污染。
+        # GoalService 持有会话级可变状态与 checkpoint 回写，与
+        # build_session_engine 一样每个引擎必须持有独立实例。
         for bundle in self._workspace_bundles():
             try:
-                manager = _build_goal_manager(settings) if enabled else None
-                apply_goal_toggle(bundle.engine, bundle.tool_registry, manager, enabled)
+                service = _resolve_goal_service(bundle.engine.goal_service, settings)
+                apply_goal_toggle(bundle.engine, bundle.tool_registry, service, enabled)
                 handled_engines.add(id(bundle.engine))
             except Exception:
                 log.exception("热切换 goal 失败: cwd=%s", bundle.cwd)
@@ -2276,8 +2386,8 @@ class WebBackendHost:
             if engine is None or s_bundle is None or id(engine) in handled_engines:
                 continue
             try:
-                manager = _build_goal_manager(settings) if enabled else None
-                apply_goal_toggle(engine, s_bundle.tool_registry, manager, enabled)
+                service = _resolve_goal_service(engine.goal_service, settings)
+                apply_goal_toggle(engine, s_bundle.tool_registry, service, enabled)
                 handled_engines.add(id(engine))
             except Exception:
                 log.exception("热切换 goal 到会话 %s 失败", sr.session_id)
@@ -2463,18 +2573,8 @@ class WebBackendHost:
         return None
 
     async def _handle_goal_action(self, request: FrontendRequest) -> None:
-        """处理 GoalBar 的 pause/resume/edit/clear 操作。
-
-        这些是人类操作（human 权威），带 CAS（goal_id + revision，前端从
-        当前会话 goal 状态调用时读取）。成功后立即推送会话级 state_snapshot
-        与 goal_action_result；失败行内回执。成功/失败均补发 command_result
-        toast（文案与 terminal 的 goal_action_* 一致，明确不打断当前轮语义）。
-
-        Args:
-            request: goal_action 请求
-        """
+        """处理 GoalBar 的 pause/resume/edit/clear 操作。"""
         from illusion.config.i18n import t as _t
-        from illusion.goal.types import GoalError
 
         _RESULT_KEYS = {
             "pause": "goal_action_paused",
@@ -2482,7 +2582,6 @@ class WebBackendHost:
             "edit": "goal_action_edited",
             "clear": "goal_action_cleared",
         }
-
         action = request.goal_action or ""
         session = self._resolve_session(request.session_id)
         if session is None:
@@ -2494,8 +2593,7 @@ class WebBackendHost:
             ))
             return
         engine = session.engine
-        manager = engine.goal_manager
-        if manager is None:
+        if engine.goal_service is None:
             await self._emit(BackendEvent(
                 type="goal_action_result",
                 success=False,
@@ -2503,61 +2601,22 @@ class WebBackendHost:
                 goal_error={"code": "goal-disabled", "message": "goal feature is disabled"},
             ), session_id=session.session_id)
             return
-        # GoalBar 按钮是人类操作：权威来源切换为 human
-        manager.current_source = "human"
-        try:
-            if action == "clear":
-                manager.clear(request.goal_id, request.revision)
-            else:
-                # pause/resume/edit 需要精确 CAS（goal_id + revision）；缺失时拒绝
-                if (
-                    not request.goal_id
-                    or not isinstance(request.revision, int)
-                    or isinstance(request.revision, bool)
-                    or request.revision < 1
-                ):
-                    raise GoalError(
-                        "goal_id/revision are required for this goal action",
-                        code="GOAL_TOOL_INVALID_UPDATE",
-                    )
-                gid: str = request.goal_id
-                rev: int = request.revision
-                if action == "pause":
-                    manager.pause(gid, rev)
-                elif action == "resume":
-                    manager.resume(gid, rev)
-                elif action == "edit":
-                    objective = (request.objective or "").strip()
-                    if not objective:
-                        raise GoalError(
-                            "objective must be a non-empty string",
-                            code="GOAL_TOOL_INVALID_UPDATE",
-                        )
-                    manager.edit(gid, rev, objective=objective)
-                else:
-                    raise GoalError(
-                        f"unknown goal action: {action}",
-                        code="GOAL_TOOL_INVALID_UPDATE",
-                    )
-        except GoalError as exc:
+        ok, error = await apply_goal_ui_action(engine, action, request.objective or "")
+        if not ok:
             await self._emit(BackendEvent(
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": exc.code, "message": exc.message},
+                goal_error={"code": "goal-error", "message": error},
             ), session_id=session.session_id)
             await self._emit(BackendEvent(
                 type="command_result",
                 command_result_data={
-                    "message": _t("goal_action_failed", message=exc.message),
+                    "message": _t("goal_action_failed", message=error),
                     "type": "error",
                 },
             ), session_id=session.session_id)
             return
-        # 成功：goal 状态落盘并立即推送（不等行任务边界）
-        store = engine.checkpoint_store
-        if store is not None and manager.dirty:
-            await store.append_goal(manager.persisted_state())
         await self._emit(BackendEvent(
             type="goal_action_result",
             success=True,
@@ -2574,51 +2633,8 @@ class WebBackendHost:
             type="state_snapshot",
             state=self._session_state_payload(session),
         ), session_id=session.session_id)
-        # resume 且会话空闲：立即驱动续跑（与 /goal 命令的 drive_goal 路径
-        # 一致；busy 时当前轮结束的空闲边界自然续跑，不重复驱动）
-        # 已有活跃行任务时跳过：防止快速连按两次 resume 覆盖 active_line_task
-        # 造成孤儿任务与 busy 状态不一致
-        if (
-            action == "resume"
-            and not session.busy
-            and (session.active_line_task is None or session.active_line_task.done())
-        ):
-            session.busy = True
-            self._spawn_session_line(session, self._drive_goal_after_resume(session))
-
-    async def _drive_goal_after_resume(self, session: SessionRuntime) -> bool:
-        # 恢复驱动的 goal 轮次属对话流：清命令标志（本函数体首注释）
-        session.current_line_is_command = False
-        """GoalBar resume 后驱动 goal 轮次（fire-and-forget 行任务）。
-
-        与 /goal resume 的 drive_goal 路径（runtime.handle_line）等价：
-        消费引擎 drive_goal_rounds 事件流并渲染，结束后常规收尾。
-
-        Args:
-            session: 目标会话运行时
-
-        Returns:
-            bool: 是否继续会话（始终 True）
-        """
-        from illusion.engine.query import MaxTurnsExceeded
-
-        render_event = await self._make_render_event(session)
-        try:
-            async for event in session.engine.drive_goal_rounds():
-                await render_event(event)
-        except MaxTurnsExceeded as exc:
-            await self._emit(
-                BackendEvent(
-                    type="transcript_item",
-                    item=TranscriptItem(
-                        role="system",
-                        text=f"Stopped after {exc.max_turns} turns (max_turns).",
-                    ),
-                ),
-                session_id=session.session_id,
-            )
-        await self._finish_session_line(session)
-        return True
+        if action == "resume":
+            self._schedule_followup(session)
 
     def _route_task_completion(self, task: Any) -> SessionRuntime | None:
         """按任务归属路由后台任务完成通知到对应会话。
@@ -2756,12 +2772,19 @@ class WebBackendHost:
         self._dispatch_tasks.add(task)
         task.add_done_callback(self._dispatch_tasks.discard)
 
-    async def _run_session_line(self, session: SessionRuntime, coro: Coroutine[Any, Any, bool]) -> None:
+    async def _run_session_line(
+        self,
+        session: SessionRuntime,
+        coro: Coroutine[Any, Any, bool],
+        *,
+        schedule_followup: bool = True,
+    ) -> None:
         """运行会话行任务：设置任务归属上下文、执行、清理 busy 状态。
 
         Args:
             session: 目标会话运行时
             coro: 行处理协程
+            schedule_followup: 结束后是否调度自动工作（cron 自行驱动时传 False）
         """
         from illusion.tasks.manager import session_owner_ctx
 
@@ -2792,8 +2815,8 @@ class WebBackendHost:
             if session.active_line_task is asyncio.current_task():
                 session.active_line_task = None
                 session.busy = False
-                if not session.stopping:
-                    self._create_background_task(self._check_post_idle_bg(session))
+                if schedule_followup and not session.stopping:
+                    self._schedule_followup(session)
 
     # === 会话绑定的 modal 回调 ===
 
@@ -3081,47 +3104,15 @@ class WebBackendHost:
             return
 
         if command == "agent":
-            # 列出已完成 agent 任务摘要（前台 tool_result + 后台 task-notification）
+            # 从 transcript 的 task-notification 提取已完成任务摘要。
             from illusion.config.paths import get_tasks_dir
-            from illusion.engine.messages import TextBlock, ToolResultBlock
+            from illusion.engine.messages import TextBlock
             from illusion.swarm.agent_executor import agent_type_display
             from illusion.tasks.types import TASK_NOTIFICATION_RE
 
             task_options: list[dict[str, Any]] = []
             order = 0
 
-            # 1. 前台 agent：从 transcript 提取 tool_result（跳过后台启动通知）
-            pending_labels: dict[str, str] = {}
-            for msg in session.engine.messages:
-                if msg.role == "assistant":
-                    for use_block in msg.tool_uses:
-                        if use_block.name == "agent":
-                            inp = use_block.input or {}
-                            task_name = str(inp.get("description") or inp.get("name") or "agent")[:30]
-                            # input 完全未到达时显示 "Agent"；到达后转 PascalCase
-                            # （与后台 task_name 类型段共用同一共享转换）
-                            if not inp:
-                                agent_type = "Agent"
-                            else:
-                                agent_type = agent_type_display(
-                                    str(sub) if (sub := inp.get("subagent_type")) is not None else None
-                                )
-                            pending_labels[use_block.id] = f"{task_name} · {agent_type}"
-                elif msg.role == "user":
-                    for result_block in msg.content:
-                        if isinstance(result_block, ToolResultBlock) and result_block.tool_use_id in pending_labels:
-                            text = result_block.text_content
-                            if text and ("launched in background" in text or "launched as subprocess" in text):
-                                continue
-                            order += 1
-                            first_line = text.split("\n", 1)[0][:60] if text else ("（无摘要）" if zh else "(no summary)")
-                            task_options.append({
-                                "value": result_block.tool_use_id,
-                                "label": f"#{order} {pending_labels[result_block.tool_use_id]}",
-                                "description": first_line,
-                            })
-
-            # 2. 后台任务：从 transcript 的 task-notification 提取
             tasks_dir = get_tasks_dir()
             for msg in session.engine.messages:
                 if msg.role != "user":
@@ -3147,9 +3138,6 @@ class WebBackendHost:
                         except OSError:
                             pass
                     order += 1
-                    # 旧通知的类型段可能是未转换的原始 subagent_type（如
-                    # "general-purpose"），展示时统一规范化为 PascalCase——
-                    # agent_type_display 对已是驼峰的输入幂等，新旧数据一致
                     if task_name:
                         if " · " in task_name:
                             name_part, _, type_part = task_name.rpartition(" · ")
@@ -3835,36 +3823,36 @@ class WebBackendHost:
                 )
 
     async def _stop_active_line(self, session_id: str | None = None) -> None:
-        """停止指定会话的主对话生成；后台任务由各自的终止入口处理。"""
+        """停止指定会话的回合；用户主动停止时暂停 active goal。"""
+        from illusion.config.i18n import t as _t
+        from illusion.ui.runtime import stop_session_work
+
         session = self._resolve_session(session_id)
         if session is None:
             return
-        task = session.active_line_task
-        if task is None or task.done():
-            from illusion.config.i18n import t as _t
-
-            await self._emit(
-                BackendEvent(
-                    type="command_result",
-                    command_result_data={"message": _t("no_active_task"), "type": "info"},
-                ),
-                session_id=session.session_id,
-            )
-            return
         session.stopping = True
         try:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                log.exception("停止行处理任务异常")
+            stopped = await stop_session_work(
+                session.engine,
+                session.bundle,
+                session.active_line_task,
+                session_ids=[session.session_id],
+            )
+            if not stopped:
+                await self._emit(
+                    BackendEvent(
+                        type="command_result",
+                        command_result_data={"message": _t("no_active_task"), "type": "info"},
+                    ),
+                    session_id=session.session_id,
+                )
+                return
             session.busy = False
             await self._update_phase(session, "idle")
-            await self._emit(BackendEvent(type="modal_request", modal=None), session_id=session.session_id)
-            from illusion.config.i18n import t as _t
-
+            await self._emit(
+                BackendEvent(type="modal_request", modal=None),
+                session_id=session.session_id,
+            )
             stopped_message = _t("task_stopped")
             await self._emit(
                 BackendEvent(
@@ -3873,8 +3861,6 @@ class WebBackendHost:
                 ),
                 session_id=session.session_id,
             )
-            # 任务终止 toast：终止也可能由终端/其他会话侧触发，用户未必盯着
-            # 当前界面；正文用会话摘要说明停掉的是哪件事
             await self._emit_toast(
                 "task_stopped",
                 "info",
@@ -3884,10 +3870,14 @@ class WebBackendHost:
             )
             await self._emit(self._status_snapshot())
             await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
-            await self._emit(BackendEvent(type="line_complete"), session_id=session.session_id)
+            await self._emit(
+                BackendEvent(type="line_complete"), session_id=session.session_id
+            )
             await self._push_sessions()
         finally:
             session.stopping = False
+        if session.pending_inputs and not session.busy:
+            self._schedule_followup(session)
 
     async def _update_phase(self, session: SessionRuntime, phase: str) -> None:
         """更新会话阶段。

@@ -385,6 +385,7 @@ async def run_print_mode(
     import time
     from pathlib import Path
 
+    from illusion.config.i18n import goal_pause_reason_label
     from illusion.config.i18n import t as _t
     from illusion.engine.stream_events import (
         AssistantTextDelta,
@@ -736,24 +737,19 @@ async def run_print_mode(
                     obj = {"type": "status", "message": event.message}
                     print(json.dumps(obj), flush=True)
                     events_list.append(obj)
-            # goal 轮次生命周期（print 模式本地化提示；stream-json 结构化透传）
+            # goal 生命周期（print 模式本地化提示；stream-json 结构化透传）
             elif isinstance(event, GoalStatusEvent):
-                if event.kind == "round" and event.round is not None:
-                    message = _t(
-                        "goal_status_round",
-                        round=event.round,
-                        max=event.max_rounds or 0,
-                    )
-                elif event.kind == "wrapup":
-                    message = _t(
-                        "goal_status_wrapup_complete"
-                        if event.phase == "complete"
-                        else "goal_status_wrapup_blocked"
-                    )
-                elif event.kind == "limit":
-                    message = _t("goal_status_limit", max=event.max_rounds or 0)
+                if event.kind == "continued" and event.iteration is not None:
+                    message = _t("goal_status_continued", iteration=event.iteration)
+                elif event.kind == "completed":
+                    message = _t("goal_status_completed")
+                elif event.kind == "budget_limited":
+                    message = _t("goal_status_budget_limited")
                 else:
-                    message = _t("goal_status_disarmed")
+                    message = _t(
+                        "goal_status_paused",
+                        reason=goal_pause_reason_label(event.reason or ""),
+                    )
                 if output_format == "text":
                     print(message, file=sys.stderr)
                 elif output_format == "stream-json":
@@ -761,9 +757,9 @@ async def run_print_mode(
                         "type": "goal_status",
                         "goal_status": {
                             "kind": event.kind,
-                            "round": event.round,
-                            "max_rounds": event.max_rounds,
-                            "phase": event.phase,
+                            "iteration": event.iteration,
+                            "reason": event.reason,
+                            "message": event.message,
                         },
                     }
                     print(json.dumps(obj), flush=True)
@@ -792,6 +788,22 @@ async def run_print_mode(
                 print_system=_print_system,
                 render_event=_render_event,
                 clear_output=_clear_output,
+            )
+
+        # 等待后台任务完成通知与 goal 续跑，直到会话空闲
+        pending_stop = (
+            print_state.get("pending_question_raised")
+            or print_state.get("pending_plan_approval_raised")
+            or print_state.get("pending_permission_raised")
+            or print_state.get("pending_sandbox_raised")
+        )
+        if not pending_stop:
+            from illusion.ui.runtime import drive_session_until_idle
+
+            await drive_session_until_idle(
+                bundle,
+                print_system=_print_system,
+                render_event=_render_event,
             )
 
         # JSON 格式输出最终结果

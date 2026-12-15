@@ -19,8 +19,8 @@ def test_agent_cancel_model_e2e():
     pytest.skip("实现后补全")
 
 
-def test_bg_agent_tracker_shutdown_e2e():
-    """BackgroundAgentTracker shutdown 端到端。"""
+def test_background_tracker_shutdown_e2e():
+    """BackgroundWorkTracker shutdown 端到端。"""
     pytest.skip("实现后补全")
 
 

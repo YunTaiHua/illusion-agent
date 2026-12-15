@@ -346,7 +346,7 @@ async def test_bash_background_writes_use_to_thread(tmp_path: Path, monkeypatch)
         if not _resolve_windows_bash():
             pytest.skip("bash is not available on this Windows machine")
 
-    from illusion.engine.query import BackgroundAgentTracker
+    from illusion.engine.background import BackgroundWorkTracker
 
     import threading
     from illusion.tasks.manager import BackgroundTaskManager
@@ -360,10 +360,10 @@ async def test_bash_background_writes_use_to_thread(tmp_path: Path, monkeypatch)
 
     monkeypatch.setattr(BackgroundTaskManager, "_append_output", staticmethod(record_append))
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     context = ToolExecutionContext(
         cwd=tmp_path,
-        metadata={"bg_agent_tracker": tracker},
+        metadata={"background_tracker": tracker},
     )
     tool = BashTool()
     result = await tool.execute(

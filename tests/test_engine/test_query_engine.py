@@ -137,7 +137,7 @@ async def test_deferred_user_stop_is_visible_on_next_query(tmp_path):
         permission_checker=PermissionChecker(PermissionSettings()), cwd=tmp_path,
         model="test-model", system_prompt="system",
     )
-    tracker = engine._bg_agent_tracker
+    tracker = engine._background_tracker
     tracker.register("stopped-task")
     tracker.defer_notification("stopped-task", (
         "<task-notification><task-id>stopped-task</task-id><status>killed</status>"

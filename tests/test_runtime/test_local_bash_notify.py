@@ -1,4 +1,4 @@
-"""验证 local_bash 后台任务完成后通过 bg_agent_tracker 通知 LLM。
+"""验证 local_bash 后台任务完成后通过 background_tracker 通知 LLM。
 
 相关变更：runtime.py 的 _on_task_complete 回调新增 local_bash 分支，
 bash/powershell 后台命令完成后注入 <task-notification> XML。
@@ -11,14 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from illusion.engine.query import BackgroundAgentTracker
+from illusion.engine.background import BackgroundWorkTracker
 from illusion.tasks.types import TaskRecord
 from illusion.ui.runtime import _on_task_complete
 
 
 @pytest.mark.asyncio
 async def test_local_bash_completion_notifies_tracker(tmp_path: Path) -> None:
-    """local_bash 后台任务完成时应通过 bg_agent_tracker 通知 LLM。"""
+    """local_bash 后台任务完成时应通过 background_tracker 通知 LLM。"""
     task_id = "b3k9x2qf"
     record = TaskRecord(
         id=task_id,
@@ -34,7 +34,7 @@ async def test_local_bash_completion_notifies_tracker(tmp_path: Path) -> None:
         return_code=0,
     )
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register(task_id)
 
     _on_task_complete(task_id, record, tracker)
@@ -42,7 +42,7 @@ async def test_local_bash_completion_notifies_tracker(tmp_path: Path) -> None:
     completions = await tracker.wait_for_completion()
     assert len(completions) == 1
     completion = completions[0]
-    assert completion.agent_id == task_id
+    assert completion.task_id == task_id
     xml = completion.notification_xml
     assert "<task-notification>" in xml
     assert f"<task-id>{task_id}</task-id>" in xml
@@ -69,7 +69,7 @@ async def test_local_bash_failed_includes_nonzero_exit_code(tmp_path: Path) -> N
         return_code=1,
     )
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register(task_id)
 
     _on_task_complete(task_id, record, tracker)
@@ -79,7 +79,7 @@ async def test_local_bash_failed_includes_nonzero_exit_code(tmp_path: Path) -> N
     xml = completions[0].notification_xml
     assert "<status>failed</status>" in xml
     assert "exit code 1" in xml
-    assert completions[0].agent_id == task_id
+    assert completions[0].task_id == task_id
 
 
 @pytest.mark.asyncio
@@ -100,7 +100,7 @@ async def test_local_bash_no_return_code_omits_exit_code(tmp_path: Path) -> None
         return_code=None,
     )
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register(task_id)
 
     _on_task_complete(task_id, record, tracker)
@@ -129,7 +129,7 @@ async def test_agent_task_still_notified(tmp_path: Path) -> None:
         ended_at=time.time(),
     )
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register("agent_xyz")
 
     _on_task_complete(task_id, record, tracker)
@@ -137,7 +137,7 @@ async def test_agent_task_still_notified(tmp_path: Path) -> None:
     completions = await tracker.wait_for_completion()
     assert len(completions) == 1
     # agent_id 来自 task.metadata["agent_id"]，与 task_id 不同
-    assert completions[0].agent_id == "agent_xyz"
+    assert completions[0].task_id == "agent_xyz"
     xml = completions[0].notification_xml
     assert "<task-id>agent_xyz</task-id>" in xml
     assert "agent work" in xml
@@ -157,7 +157,7 @@ async def test_in_process_agent_without_callback_falls_back_to_notification(tmp_
         created_at=time.time(),
     )
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register(task_id)
 
     _on_task_complete(task_id, record, tracker)
@@ -182,7 +182,7 @@ async def test_in_process_agent_handled_by_callback_is_not_duplicated(tmp_path: 
         completion_handled_by_callback=True,
     )
 
-    tracker = BackgroundAgentTracker()
+    tracker = BackgroundWorkTracker()
     tracker.register(task_id)
 
     _on_task_complete(task_id, record, tracker)

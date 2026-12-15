@@ -32,7 +32,7 @@ from illusion.tools.file_edit_tool import FileEditTool
 from illusion.tools.file_read_tool import FileReadTool
 from illusion.tools.file_write_tool import FileWriteTool
 from illusion.tools.glob_tool import GlobTool
-from illusion.tools.goal_tools import CreateGoalTool, GetGoalTool, UpdateGoalTool
+from illusion.tools.goal_tools import GetGoalTool
 from illusion.tools.grep_tool import GrepTool
 from illusion.tools.list_mcp_resources_tool import ListMcpResourcesTool
 from illusion.tools.list_sessions_tool import ListSessionsTool
@@ -64,7 +64,7 @@ def create_default_tool_registry(
         mcp_manager: MCP 管理器（可选）
         channel_tools: 渠道内置工具列表（可选，渠道启用时由调用方传入）
         goal_enabled: 是否注册 goal 工具（settings.goal.enabled；goal 属根
-            会话，工具经引擎的 tool_metadata 拿到 GoalManager）
+            会话，工具经引擎的 tool_metadata 拿到 GoalService）
         browser_enabled: 是否注册内置浏览器工具（browser-use 插件启用时；
             工具经引擎的 tool_metadata 拿到 BrowserManager）
         cwd: 工作区目录（AgentTool 描述按该目录解析项目级启用映射）
@@ -102,8 +102,7 @@ def create_default_tool_registry(
         SendMessageTool(),
     ]
     if goal_enabled:
-        # goal 工具（get_goal/create_goal/update_goal）
-        tools.extend([GetGoalTool(), CreateGoalTool(), UpdateGoalTool()])
+        tools.append(GetGoalTool())
     if browser_enabled:
         # 内置浏览器工具（browser-use 插件启用时；browser_* 前缀 12 个）
         # 惰性导入：browser 子包引入 httpx 等依赖，避免未启用时增加启动开销

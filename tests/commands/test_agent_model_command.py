@@ -116,27 +116,3 @@ async def test_agent_model_bare_name_rejected(isolated_settings, tmp_path):
     result = await agent_handler("model explore model-b", context)
     assert "Unknown model" in result.message
     assert "explore" not in isolated_settings.agent_models
-
-
-@pytest.mark.asyncio
-async def test_agent_model_goal_verifier_independent_key(isolated_settings, tmp_path):
-    """goal-verifier 视作内置条目：模型固化到 settings.agent_models 独立键。"""
-    from illusion.commands.agent import agent_handler
-
-    context = _make_context(tmp_path)
-    result = await agent_handler("model goal-verifier env_2.model_1", context)
-    assert "settings.json" in result.message
-    assert isolated_settings.agent_models.get("goal-verifier") == "env_2.model_1"
-    # verification 不受影响（未配置）
-    assert "verification" not in isolated_settings.agent_models
-
-
-@pytest.mark.asyncio
-async def test_agent_model_list_includes_goal_verifier(isolated_settings, tmp_path):
-    """/agent model 无参列表包含 goal-verifier 内置条目。"""
-    from illusion.commands.agent import agent_handler
-
-    context = _make_context(tmp_path)
-    result = await agent_handler("model", context)
-    assert "goal-verifier" in result.message
-    assert "verification" in result.message

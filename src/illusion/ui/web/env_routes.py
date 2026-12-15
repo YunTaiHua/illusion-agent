@@ -782,7 +782,7 @@ def register_env_routes(app: FastAPI, host_config: Any | None = None) -> None:
         """修改 Goal 长任务功能开关。
 
         保存后热应用到当前进程所有活跃 Web 主机：为已有会话引擎创建/
-        移除 GoalManager 并注册/注销 goal 工具（apply_goal_settings_sync），
+        移除 GoalService 并注册/注销 goal 工具（apply_goal_settings_sync），
         新建/恢复的会话在构建引擎时按最新设置自然生效。关闭后 /goal
         命令由 commands/goal.py 兜底返回禁用提示。
         """

@@ -482,26 +482,54 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh-CN": "已达到最大轮次 ({max_turns})，停止执行",
         "en-US": "Stopped after {max_turns} turns (max_turns)",
     },
-    # goal 轮次生命周期提示（print 模式 / web toast 共用文案）
-    "goal_status_round": {
-        "zh-CN": "目标轮次 {round}/{max}",
-        "en-US": "Goal round {round}/{max}",
+    # goal 生命周期提示（print 模式 / web toast 共用文案）
+    "goal_status_starting": {
+        "zh-CN": "正在开始目标…",
+        "en-US": "Starting goal…",
     },
-    "goal_status_wrapup_complete": {
-        "zh-CN": "目标完成 — 正在写收尾消息",
-        "en-US": "Goal complete — writing closing message",
+    "goal_status_verifying": {
+        "zh-CN": "正在验证目标…",
+        "en-US": "Verifying goal…",
     },
-    "goal_status_wrapup_blocked": {
-        "zh-CN": "目标受阻 — 正在写收尾消息",
-        "en-US": "Goal blocked — writing closing message",
+    "goal_status_continued": {
+        "zh-CN": "目标续跑 #{iteration}",
+        "en-US": "Goal continuation #{iteration}",
     },
-    "goal_status_limit": {
-        "zh-CN": "已达到轮次上限（{max}），目标自动暂停",
-        "en-US": "Goal round limit reached ({max}); goal auto-paused",
+    "goal_status_completed": {
+        "zh-CN": "目标已完成",
+        "en-US": "Goal complete",
     },
-    "goal_status_disarmed": {
-        "zh-CN": "单轮达到最大轮次，目标已解除武装；要求继续可恢复",
-        "en-US": "Goal round hit max turns; goal disarmed. Ask to resume to continue",
+    "goal_status_paused": {
+        "zh-CN": "目标已暂停（{reason}）",
+        "en-US": "Goal paused ({reason})",
+    },
+    "goal_status_budget_limited": {
+        "zh-CN": "目标已超出 token 预算，停止续跑",
+        "en-US": "Goal token budget reached; auto continuation stopped",
+    },
+    "goal_pause_reason_user": {
+        "zh-CN": "用户暂停",
+        "en-US": "paused by user",
+    },
+    "goal_pause_reason_stopped": {
+        "zh-CN": "用户停止",
+        "en-US": "stopped by user",
+    },
+    "goal_pause_reason_verification_failed": {
+        "zh-CN": "完成验证未通过",
+        "en-US": "verification failed",
+    },
+    "goal_pause_reason_round_limit": {
+        "zh-CN": "达到续跑上限",
+        "en-US": "continuation limit reached",
+    },
+    "goal_pause_reason_budget": {
+        "zh-CN": "token 预算耗尽",
+        "en-US": "token budget exhausted",
+    },
+    "goal_pause_reason_max_turns": {
+        "zh-CN": "单轮达到最大轮次",
+        "en-US": "max turns reached",
     },
     # goal 快捷键操作回执（terminal Ctrl+G 两段式；command_result 显示）
     # pause 不打断当前轮：跑完自然停在边界，故文案区分"已暂停"与"续跑已停止"
@@ -994,6 +1022,13 @@ def _get_lang() -> str:
     from illusion.config.settings import load_settings
     settings = load_settings()
     return settings.ui_language or "zh-CN"
+
+
+def goal_pause_reason_label(reason: str) -> str:
+    """将目标暂停原因代码转为当前语言文案。"""
+    key = f"goal_pause_reason_{reason}" if reason else ""
+    text = t(key) if key else reason
+    return reason if text == key else text
 
 
 def t(key: str, **kwargs: Any) -> str:

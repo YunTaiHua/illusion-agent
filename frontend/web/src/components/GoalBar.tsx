@@ -1,7 +1,7 @@
 /**
  * @fileoverview Goal 状态栏组件
  *
- * 停靠在输入框上方的一条卡片——goal 图标 + 相位标签 + 截断的目标文本
+ * 停靠在输入框上方的一条卡片——goal 图标 + 状态标签 + 截断的目标文本
  * + 行内错误 + 图标操作（active 显示暂停、paused 显示恢复、恒有编辑与清除；
  * 编辑切换为行内表单：预填目标、Enter 保存、Esc 取消、空白禁用保存）。
  * 加载中（undefined）/ 无目标（null）/ 已完成不渲染。创建走 /goal 命令。
@@ -14,11 +14,11 @@ import { useEffect, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import type { GoalStatus } from '../types/protocol';
 
-/** 相位 → 标签键（complete 不渲染整条，无需标签） */
-const PHASE_LABEL_KEYS: Record<'active' | 'paused' | 'blocked', string> = {
+/** 状态 → 标签键（complete 不渲染整条，无需标签） */
+const STATUS_LABEL_KEYS: Record<'active' | 'paused' | 'budget_limited', string> = {
   active: 'goal:phase.active',
   paused: 'goal:phase.paused',
-  blocked: 'goal:phase.blocked',
+  budget_limited: 'goal:phase.budget_limited',
 };
 
 /** 操作名（回执/成功后处理依据） */
@@ -34,7 +34,7 @@ interface GoalBarProps {
   lang: UiLanguage;
   /** goal_action 最近一次失败（行内显示；由事件通知触发） */
   actionError: { code: string; message: string } | null;
-  /** 编辑目标（CAS ref 由调用方调用时读取） */
+  /** 编辑目标 */
   onEdit: (objective: string) => void;
   /** 暂停目标 */
   onPause: () => void;
@@ -44,8 +44,6 @@ interface GoalBarProps {
   onClear: () => void;
   /** 清除行内错误 */
   onDismissError: () => void;
-  /** goal 进入 blocked（验证失败/轮次耗尽等）时回调（App 弹 toast 展示受阻原因） */
-  onBlocked: (code: string, message: string) => void;
 }
 
 /* ---- 16px 线性图标（IconGoal/Pause/Play/Edit/Trash/Check/Close） ---- */
@@ -105,58 +103,23 @@ const CloseIcon = () => (
  *
  * 停靠于输入框卡片正上方的目标状态条。
  */
-export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, onClear, onDismissError, onBlocked }: GoalBarProps) {
+export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, onClear, onDismissError }: GoalBarProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [pending, setPending] = useState(false);
   // 乐观清除：发出 clear 后本地隐藏该 goal id，权威 null 到达前避免闪烁
   const [clearedGoalId, setClearedGoalId] = useState<string | null>(null);
   const pendingRef = useRef(false);
-  // 发起操作时的 goal (id, revision) 快照 + 操作名：goal 变化/错误到达时解除 pending
-  const actRef = useRef<{ id?: string; revision?: number; action?: GoalAction }>({});
-  // 已弹 toast 的 blocked goal id 集合：同一 goal 只提示一次（避免每秒状态
-  // 快照重复触发）；goal 离开 blocked 后再进入会重新提示
-  const blockedNotifiedRef = useRef<Set<string>>(new Set());
+  const actRef = useRef<{ id?: string; action?: GoalAction }>({});
 
-  // goal 进入 blocked（验证失败 cap/stall、轮次耗尽等）→ toast 展示受阻原因。
-  // 受阻信息不进 GoalBar 内联（长错误文本会挤占空间、影响体验），
-  // 由 App 的 showToast 呈现，bar 内仅保留相位标签与操作按钮
-  const prevPhaseRef = useRef<string | null>(null);
-  const prevGoalIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (goal == null) {
-      prevPhaseRef.current = null;
-      prevGoalIdRef.current = null;
-      return;
-    }
-    const prevPhase = prevPhaseRef.current;
-    const prevId = prevGoalIdRef.current;
-    prevPhaseRef.current = goal.phase;
-    prevGoalIdRef.current = goal.id;
-    if (
-      goal.phase === 'blocked' &&
-      goal.blockedReason?.message &&
-      (prevId !== goal.id || prevPhase !== 'blocked') &&
-      !blockedNotifiedRef.current.has(goal.id)
-    ) {
-      blockedNotifiedRef.current.add(goal.id);
-      onBlocked(goal.blockedReason.code, goal.blockedReason.message);
-    }
-    if (goal.phase !== 'blocked') {
-      blockedNotifiedRef.current.delete(goal.id);
-    }
-  }, [goal, onBlocked]);
-
-  // 新 goal 身份（清除/完成/外部替换）使本地编辑态失效：
-  // 不重置的话残留草稿的 Enter 会写覆盖新 goal
+  // 新 goal 身份（清除/完成/外部替换）使本地编辑态失效
   const goalId = goal?.id;
   useEffect(() => {
     setEditing(false);
     setClearedGoalId(null);
   }, [goalId]);
 
-  // 操作回执（错误到达 / goal 前进）→ 解除 pending；edit 成功关闭表单，
-  // clear 失败撤销乐观隐藏
+  // 操作回执（错误到达 / goal 前进）→ 解除 pending
   useEffect(() => {
     if (!pendingRef.current) return;
     if (actionError) {
@@ -167,21 +130,20 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
     }
     const g = goal;
     const at = actRef.current;
-    if (g == null || g.id !== at.id || g.revision !== at.revision) {
+    if (g == null || g.id !== at.id) {
       pendingRef.current = false;
       setPending(false);
       if (at.action === 'edit') setEditing(false);
     }
   }, [goal, actionError]);
 
-  // React state 在下一次渲染才禁用按钮；ref 封闭同渲染窗口，
-  // 防止快速连点重复提交同一 CAS（单飞）
+  // React state 在下一次渲染才禁用按钮；ref 封闭同渲染窗口，防止快速连点
   const runAction = (action: GoalAction, run: () => void) => {
     if (pendingRef.current) return;
     pendingRef.current = true;
     setPending(true);
     onDismissError();
-    actRef.current = { id: goal?.id, revision: goal?.revision, action };
+    actRef.current = { id: goal?.id, action };
     run();
   };
 
@@ -201,7 +163,7 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
   };
 
   // 加载中 / 无目标 / 已完成 / 乐观清除中：整条不渲染
-  if (goal === undefined || goal === null || goal.phase === 'complete' || goal.id === clearedGoalId) {
+  if (goal === undefined || goal === null || goal.status === 'complete' || goal.id === clearedGoalId) {
     return null;
   }
 
@@ -256,27 +218,20 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
     );
   }
 
-  // 悬浮提示：完整目标原文（压平换行）；blocked 时附加受阻原因（截断防溢出）
   const objectiveTooltip = goal.objective.replace(/\n/g, ' ');
-  const title =
-    goal.phase === 'blocked' && goal.blockedReason?.message
-      ? `${objectiveTooltip} — ${goal.blockedReason.message.slice(0, 200).replace(/\n/g, ' ')}`
-      : objectiveTooltip;
   return (
-    <div data-goal-bar title={title} className="glass-surface rounded-xl flex items-center gap-2.5 min-w-0 h-9 px-3 py-1 overflow-hidden cursor-default">
+    <div data-goal-bar title={objectiveTooltip} className="glass-surface rounded-xl flex items-center gap-2.5 min-w-0 h-9 px-3 py-1 overflow-hidden cursor-default">
       <span className="inline-flex shrink-0 text-content-disabled">
         <GoalGlyph />
       </span>
       <span className="shrink-0 text-[13px] leading-6 font-medium text-content-primary">
-        {t(lang, PHASE_LABEL_KEYS[goal.phase as 'active' | 'paused' | 'blocked'])}
+        {t(lang, STATUS_LABEL_KEYS[goal.status as 'active' | 'paused' | 'budget_limited'])}
       </span>
       <span className="flex-1 min-w-0 overflow-hidden text-[13px] leading-5 text-content-secondary whitespace-nowrap text-ellipsis cursor-default">
         {goal.objective}
       </span>
-      {/* 常驻轮次分数：roundsStarted/maxGoalRounds（受阻原因经 toast 呈现，
-          不进内联避免长错误文本撑破状态栏） */}
       <span className="shrink-0 text-xs text-content-disabled whitespace-nowrap tabular-nums">
-        {goal.roundsStarted}/{goal.maxGoalRounds}
+        {goal.continuations}
       </span>
       {actionError !== null && (
         <span role="alert" className="min-w-0 max-w-[40%] shrink truncate text-xs text-danger">
@@ -284,7 +239,7 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
         </span>
       )}
       <div className="flex items-center gap-2 shrink-0">
-        {goal.phase === 'active' && (
+        {goal.status === 'active' && (
           <button
             type="button"
             title={t(lang, 'goal:action.pause')}
@@ -296,7 +251,7 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
             <PauseIcon />
           </button>
         )}
-        {goal.phase === 'paused' && (
+        {goal.status === 'paused' && (
           <button
             type="button"
             title={t(lang, 'goal:action.resume')}

@@ -150,7 +150,7 @@ function AppInner({config}: {config: FrontendConfig}): React.JSX.Element {
 	const language = normalizeLanguage(session.status.ui_language);
 	// 当前 goal（Ctrl+G 热键与快捷键提示的显示依据；complete 后不可操作）
 	const currentGoal = session.status.goal as GoalStatus | null | undefined;
-	const hasGoal = !!currentGoal && currentGoal.phase !== 'complete';
+	const hasGoal = !!currentGoal && currentGoal.status !== 'complete';
 	// 上下文窗口占比（用于 idle 提示行末尾展示，保留一位小数）
 	const contextWindow = Number(session.status.context_window ?? 0);
 	const contextTokens = Number(session.status.context_tokens ?? 0);
@@ -712,18 +712,15 @@ function AppInner({config}: {config: FrontendConfig}): React.JSX.Element {
 	 *
 	 * @param value - 用户输入的字符串值
 	 */
-	// goal 快捷键操作（Ctrl+G 两段式）：CAS ref 从当前会话 goal 状态读取，
-	// 经 stdin 即时分发绕过 busy 串行，goal 自动续跑期间也能立即生效
+	// goal 快捷键操作（Ctrl+G 两段式）：经 stdin 即时分发绕过 busy 串行
 	const sendGoalAction = (action: 'pause' | 'resume' | 'edit' | 'clear', objective?: string): void => {
 		const goal = session.status.goal as GoalStatus | null | undefined;
-		if (!goal || goal.phase === 'complete') {
+		if (!goal || goal.status === 'complete') {
 			return;
 		}
 		session.sendRequest({
 			type: 'goal_action',
 			goal_action: action,
-			goal_id: goal.id,
-			revision: goal.revision,
 			objective,
 		});
 	};
@@ -993,7 +990,7 @@ function AppInner({config}: {config: FrontendConfig}): React.JSX.Element {
 			{(() => {
 				// Goal 存在且未完成时，以 Goal 状态行替代底部 Shimmer（Spinner）：
 				// 相位标签 + 目标 + round 计数；complete/无目标回退原 Spinner
-				if (currentGoal && currentGoal.phase !== 'complete') {
+				if (currentGoal && currentGoal.status !== 'complete') {
 					return (
 						<GoalStatusLine
 							goal={currentGoal}

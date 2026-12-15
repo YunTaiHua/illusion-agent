@@ -695,7 +695,7 @@ The `sandbox` config and the built-in risk levels (LOW/MEDIUM/HIGH) are **two in
 
 ## Subagent Default Models (agent_models)
 
-`agent_models` persists the default model for **built-in subagents** (`general-purpose` / `explore` / `verification` / `goal-verifier`). The `goal-verifier` is the goal system's adversarial verification subagent: it reuses the `verification` system prompt but is an independent entry, so its model can be configured separately. Built-in subagents have no definition file, so their model override lives only in `settings.json`:
+`agent_models` persists the default model for **built-in subagents** (`general-purpose` / `explore` / `verification`). Built-in subagents have no definition file, so their model override lives only in `settings.json`:
 
 ```json
 {

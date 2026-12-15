@@ -29,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 # 工具在执行过程中调用此回调上报中间状态，由 query.py 注入，
 # 最终通过 ToolProgressEvent 流式传递给前端。
 # progress_type 取值：thinking（LLM 思考）、text（LLM 回复）、tool（工具调用）、status（默认）。
-# 仅 agent 工具前台模式使用此回调上报子代理的执行进度。
+# 用于工具执行过程中上报进度（如子代理执行过程）。
 ProgressCallback = Callable[[str, str], Awaitable[None]]
 DirectoryAction = Callable[[], Awaitable[None]]
 DirectoryChange = Callable[[Path, dict[str, Any] | None, DirectoryAction | None], Awaitable[None]]
@@ -44,7 +44,7 @@ class ToolExecutionContext:
         metadata: 元数据字典
         on_progress: 进度回调（可选）。工具执行过程中调用以上报中间状态，
             由 query.py 注入，最终通过 ToolProgressEvent 流式传递给前端。
-            回调签名为 (message, progress_type)，仅 agent 工具前台模式使用。
+            回调签名为 (message, progress_type)。
         change_directory: 目录切换事务回调，接收目标目录、工作树状态和可选
             退出动作；环境准备或动作失败时不提交新执行环境。
     """

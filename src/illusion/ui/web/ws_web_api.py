@@ -512,6 +512,9 @@ class WebApiDispatcher:
         from illusion.tasks import get_task_manager
         await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
         await self._emit(self._host._status_snapshot())
+        # 9. 恢复出的 active goal 继续由空闲驱动器续跑
+        if error_msg is None and session is not None and not session.busy:
+            host._schedule_followup(session)
 
     # _build_replay_items 已提取为模块级函数 build_replay_items()，供本类和 ws_host 共用
 
@@ -1803,10 +1806,7 @@ class WebApiDispatcher:
             dict[str, Any]: 可直接 JSON 序列化的代理条目
         """
         from illusion.config.enabled import resolve
-        from illusion.coordinator.agent_definitions import (
-            GOAL_VERIFIER_AGENT_NAME,
-            get_agent_enabled_preferences,
-        )
+        from illusion.coordinator.agent_definitions import get_agent_enabled_preferences
 
         project_prefs, user_prefs = (
             enabled_prefs if enabled_prefs is not None
@@ -1838,13 +1838,10 @@ class WebApiDispatcher:
             "scope": scope,
             "workspace": workspace,
             "color": agent.color,
-            "background": agent.background,
             # 启停回显（统一 enabled_agents 映射：项目级覆盖用户级）
             "enabled": resolve(agent.name, project_prefs, user_prefs),
             # 启停写入作用域：项目级资源/项目级插件 → project，其余 → user
             "storage_scope": storage_scope or ("project" if scope == "project" else "user"),
-            # goal 专用标记（前端展示"Goal 专用"徽标；仅内置 goal-verifier 为 True）
-            "goal_specific": agent.name == GOAL_VERIFIER_AGENT_NAME,
             # 生效模型引用（env_N.model_M）；None 表示继承当前会话模型
             "model": model_ref,
             "model_resolved": model_resolved,
@@ -1871,10 +1868,8 @@ class WebApiDispatcher:
         from illusion.config.paths import get_config_dir
         from illusion.config.settings import load_settings
         from illusion.coordinator.agent_definitions import (
-            GOAL_VERIFIER_AGENT_NAME,
             get_agent_enabled_preferences,
             get_builtin_agent_definitions,
-            get_goal_verifier_definition,
             load_agents_dir,
         )
         from illusion.services import workspace_registry
@@ -1892,18 +1887,9 @@ class WebApiDispatcher:
             global_entries.append(
                 self._serialize_agent_entry(agent, settings, "builtin", enabled_prefs=global_prefs))
 
-        # 内置 goal-verifier（内部专用，独立配置模型）：作为内置条目展示。
-        # 用户/项目级创建了同名定义时不附加（以用户定义为准，避免重复条目）
         for agent in load_agents_dir(get_config_dir() / "agents"):
             global_entries.append(
                 self._serialize_agent_entry(agent, settings, "user", enabled_prefs=global_prefs))
-        if not any(
-            e.get("name") == GOAL_VERIFIER_AGENT_NAME
-            for e in global_entries if e.get("scope") == "user"
-        ):
-            global_entries.append(
-                self._serialize_agent_entry(
-                    get_goal_verifier_definition(), settings, "builtin", enabled_prefs=global_prefs))
 
         try:
             import os as _os
@@ -2088,15 +2074,9 @@ class WebApiDispatcher:
                     type="web_agent_op_result", web_agent_op="update",
                     success=False, error="缺少代理名称"))
                 return
-            from illusion.coordinator.agent_definitions import (
-                get_builtin_agent_definitions,
-                get_goal_verifier_definition,
-            )
+            from illusion.coordinator.agent_definitions import get_builtin_agent_definitions
 
-            builtin_names = {
-                a.name
-                for a in get_builtin_agent_definitions()
-            } | {get_goal_verifier_definition().name}
+            builtin_names = {a.name for a in get_builtin_agent_definitions()}
             if name not in builtin_names:
                 await self._emit(BackendEvent(
                     type="web_agent_op_result", web_agent_op="update",
@@ -3038,7 +3018,6 @@ def _collect_resources(bundle: RuntimeBundle) -> dict[str, Any]:
                 "source": agent.source,
                 "color": agent.color,
                 "model": agent.model,
-                "background": agent.background,
                 "enabled": resolve(agent.name, project_prefs, user_prefs),
             })
     except Exception:
@@ -3447,35 +3426,23 @@ def _git_status_snapshot(cwd: str) -> dict[str, Any]:
 
 
 def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
-    """从会话 transcript 收集智能体与后台任务（复用 /agent 指令的双数据源）。
+    """从会话 transcript 收集智能体与后台任务。
 
-    数据源与 /agent handler 保持一致：
-    1. 前台 agent：assistant 消息中 name=agent 的 ToolUseBlock（标题取
-       description/name/subagent_type 入参）+ user 消息中对应 tool_result
-       （跳过 "launched in background/as subprocess" 启动通知）；
-    2. 后台任务：user 消息 TextBlock 的 task-notification
-       （TASK_NOTIFICATION_RE：task-id/status/summary/task-name/result），
-       task-name/task-id 含 agent 判为智能体，否则为任务。
+    agent 工具调用返回启动回执后立即生成运行中条目；task-notification
+    到达后按 task-id 更新状态与摘要。task-id 前缀是类型权威（a/r/t 为
+    智能体，b 为后台命令任务）。
 
     Args:
         messages: 会话引擎消息列表（engine.messages）
 
     Returns:
-        list[dict[str, Any]]: [{id, title, type: agent|task, status, summary}]，
-        按出现顺序倒排（最近的在最前）
+        list[dict[str, Any]]: 任务条目，最近的在最前
     """
     from illusion.engine.messages import TextBlock, ToolResultBlock, ToolUseBlock
     from illusion.swarm.agent_executor import agent_type_display
     from illusion.tasks.types import TASK_NOTIFICATION_RE
 
     def _is_agent_id(task_id: str, task_name: str) -> bool:
-        # task_id 前缀即类型权威（tasks/manager._task_id）：
-        #   a/r = 后台 agent（in_process_agent/local_agent/remote_agent）
-        #   t = in_process_teammate（团队队友，同为智能体）
-        #   b = local_bash（后台命令任务）
-        # 未知格式回退：仅按 task_name 判断（task_id 为随机 hex 不含语义，
-        # 旧实现把含 "agent" 字样的 bash 命令误判为智能体、把类型段不含
-        # "agent" 的后台智能体误判为任务——正是分类混乱的根源）。
         prefix = task_id[:1].lower()
         if prefix in ("a", "r", "t"):
             return True
@@ -3483,52 +3450,60 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
             return False
         return "agent" in task_name.lower()
 
-    items: list[dict[str, Any]] = []
-    # agent_id/task_id → 启动该后台 agent 的工具调用 ID（供右栏执行详情）
-    background_tool_by_agent: dict[str, str] = {}
-
-    # 1. 前台 agent 工具调用 → 匹配 tool_result
-    front_results: dict[str, ToolResultBlock] = {}
+    results_by_tool: dict[str, ToolResultBlock] = {}
     for msg in messages:
         if msg.role != "user":
             continue
         for block in msg.content:
             if isinstance(block, ToolResultBlock):
-                front_results[block.tool_use_id] = block
+                results_by_tool[block.tool_use_id] = block
+
+    items_by_id: dict[str, dict[str, Any]] = {}
+    launch_by_agent: dict[str, str] = {}
+    order = 0
+
     for msg in messages:
         if msg.role != "assistant":
             continue
         for block in msg.content:
             if not isinstance(block, ToolUseBlock) or block.name != "agent":
                 continue
-            result = front_results.get(block.id)
-            if result is None:
-                continue
-            text = result.text_content or ""
-            if "launched in background" in text or "launched as subprocess" in text:
-                # 启动通知不是摘要，但其中 agent_id/task_id 可用于把后续
-                # task-notification 关联回启动它的工具调用
-                match = re.search(r"(?:agent_id|task_id)=([A-Za-z0-9_]+)", text)
-                if match:
-                    background_tool_by_agent[match.group(1)] = block.id
-                continue
             inputs = block.input if isinstance(block.input, dict) else {}
             title = str(
                 inputs.get("description") or inputs.get("name") or inputs.get("subagent_type") or "agent"
             )
-            interrupted = text.strip() in {"Tool agent interrupted", "Agent was interrupted"}
-            items.append({
-                "id": block.id,
-                "tool_use_id": block.id,
-                "title": title,
-                "type": "agent",
-                "status": "interrupted" if interrupted else ("failed" if result.is_error else "completed"),
-                "summary": " ".join(text.split())[:160],
-                "execution": "background" if inputs.get("run_in_background") else "foreground",
-                "termination_reason": "cancelled" if interrupted else None,
-            })
+            result = results_by_tool.get(block.id)
+            text = result.text_content if result else ""
+            match = re.search(r"(?:agent_id|task_id)=([A-Za-z0-9_-]+)", text)
+            order += 1
+            if match:
+                agent_id = match.group(1)
+                launch_by_agent[agent_id] = block.id
+                items_by_id[agent_id] = {
+                    "id": agent_id,
+                    "tool_use_id": block.id,
+                    "title": title,
+                    "type": "agent",
+                    "status": "running",
+                    "summary": " ".join(text.split())[:160],
+                    "execution": "background",
+                    "termination_reason": None,
+                    "_order": order,
+                }
+            elif result is not None:
+                interrupted = text.strip() in {"Tool agent interrupted", "Agent was interrupted"}
+                items_by_id[block.id] = {
+                    "id": block.id,
+                    "tool_use_id": block.id,
+                    "title": title,
+                    "type": "agent",
+                    "status": "interrupted" if interrupted else ("failed" if result.is_error else "completed"),
+                    "summary": " ".join(text.split())[:160],
+                    "execution": "background",
+                    "termination_reason": "cancelled" if interrupted else None,
+                    "_order": order,
+                }
 
-    # 2. 后台任务通知（agent / bash / powershell 等）
     for msg in messages:
         if msg.role != "user":
             continue
@@ -3542,20 +3517,33 @@ def _collect_agent_tasks(messages: list[Any]) -> list[dict[str, Any]]:
                     name_part, _, type_part = task_name.rpartition(" · ")
                     task_name = f"{name_part} · {agent_type_display(type_part)}"
                 is_agent = _is_agent_id(task_id, task_name)
-                items.append({
-                    "id": task_id,
-                    "title": task_name or task_id,
-                    "type": "agent" if is_agent else "task",
+                item = items_by_id.get(task_id) if is_agent else None
+                if item is None:
+                    order += 1
+                    item = {
+                        "id": task_id,
+                        "title": task_name or task_id,
+                        "type": "agent" if is_agent else "task",
+                        "_order": order,
+                    }
+                    items_by_id[task_id] = item
+                elif task_name:
+                    item["title"] = task_name
+                item.update({
                     "status": match.group("status").strip(),
                     "summary": " ".join((match.group("result") or match.group("summary") or "").split())[:160],
                     "execution": "background",
                     "termination_reason": match.group("termination_reason"),
-                    # 后台 agent 的启动工具调用 ID，供右栏直接打开过程
-                    "tool_use_id": background_tool_by_agent.get(task_id) if is_agent else None,
                 })
+                if is_agent:
+                    item["tool_use_id"] = item.get("tool_use_id") or launch_by_agent.get(task_id)
+                else:
+                    item["type"] = "task"
 
-    latest = {str(item["id"]): item for item in items}
-    return list(reversed(latest.values()))
+    ordered = sorted(items_by_id.values(), key=lambda entry: entry["_order"], reverse=True)
+    for entry in ordered:
+        entry.pop("_order", None)
+    return ordered
 
 
 # 任务输出尾部截断上限（与任务管理器 task_output_report 默认值一致，按字节）

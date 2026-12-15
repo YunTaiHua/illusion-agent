@@ -44,7 +44,6 @@ class AgentToolInput(ToolInput):
         prompt: 代理要执行的完整任务
         subagent_type: 代理类型（如 'general-purpose', 'explore', 'verification'）
         model: 可选的模型覆盖
-        run_in_background: 是否在后台运行
         name: 代理名称，用于通过 SendMessage 寻址
         mode: 权限模式覆盖
         isolation: 隔离模式（'worktree'）
@@ -60,10 +59,6 @@ class AgentToolInput(ToolInput):
     model: str | None = Field(
         default=None,
         description='Configured model reference env_N.model_M, or inherit. Omit or use JSON null to inherit; "null" is not a model reference.',
-    )
-    run_in_background: bool = Field(
-        default=False,
-        description="Set to true to run this agent in the background",
     )
     name: str | None = Field(
         default=None,
@@ -99,17 +94,6 @@ class _WorktreeOwnership:
         if self._cleanup is None:
             self._cleanup = asyncio.create_task(self.manager.finish_worktree(self.info))
         return await asyncio.shield(self._cleanup)
-
-
-def _parent_cancel_requested() -> bool:
-    """当前任务是否已收到取消请求（Python 3.10 无 cancelling() 时退化为 False）。
-
-    用于区分"父轮次被取消"与"子 agent 被外部停止"：前者必须继续传播，
-    后者应转为 error 工具结果让父轮次继续运行。
-    """
-    current = asyncio.current_task()
-    cancelling = getattr(current, "cancelling", None)
-    return bool(cancelling and cancelling())
 
 
 class AgentTool(BaseTool[AgentToolInput]):
@@ -167,9 +151,8 @@ class AgentTool(BaseTool[AgentToolInput]):
             "Usage notes:",
             "- Always include a short description (3-5 words) summarizing what the agent will do",
             "- Launch multiple agents concurrently whenever possible, to maximize performance; to do that, use a single message with multiple tool uses",
-            "- When the agent is done, it will return a single message back to you. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result.",
-            "- You can optionally run agents in the background using the run_in_background parameter. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.",
-            "- **Foreground vs background**: Use foreground (default) when you need the agent's results before you can proceed. Use background when you have genuinely independent work to do in parallel.",
+            "- Agents always run in the background: the call returns immediately with an agent ID, and you are notified when the agent finishes. Do NOT sleep, poll, or proactively check on its progress; continue with other work or respond to the user instead.",
+            "- The result returned by the agent is not visible to the user. To show the user the result, send a text message back to the user with a concise summary of the result.",
             "- Use SendMessage with the agent ID or exact name to queue a follow-up or resume a completed agent. Follow-ups run in the background with the agent's conversation history preserved for this parent runtime; results arrive as task notifications. Duplicate names require an ID.",
             "- The agent's outputs should generally be trusted",
             "- Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent",
@@ -214,8 +197,8 @@ class AgentTool(BaseTool[AgentToolInput]):
     ) -> ToolResult:
         """校验参数后构建派发配置并选择执行路径。
 
-        有父引擎时登记到会话管理器：前台同步等待本轮结果，后台立即返回
-        并经 task-notification 自动通知；无父引擎时回退子进程执行。
+        有父引擎时登记到会话管理器并立即返回启动回执，完成后经
+        task-notification 自动通知；无父引擎时回退子进程执行。
 
         Args:
             arguments: 工具输入参数。
@@ -345,44 +328,14 @@ class AgentTool(BaseTool[AgentToolInput]):
         source_tool_id = context.metadata.get("tool_use_id")
         session = sessions.create(config, arguments.description, config.parent_session_id,
                                   worktree_info, str(source_tool_id) if source_tool_id else None)
-        # 前后台都接收进度：后台 agent 的思考、工具与命令输出同样进入
-        # 右栏实时过程；终端仍按原有进度消息渲染。
-        execution, outcome = sessions.start(session, arguments.prompt, background=arguments.run_in_background,
-                                            on_progress=context.on_progress)
+        # 子代理总是后台运行：思考、工具与命令输出进入右栏实时过程。
+        sessions.start(session, arguments.prompt, on_progress=context.on_progress)
         ownership.transferred = True
         agent_id = session.record.id
         identity = f"Agent '{config.name}' (agent_id={agent_id})"
-        if arguments.run_in_background:
-            return ToolResult(
-                output=f"{identity} launched in background (task_id={agent_id}).\n"
-                       "You will be automatically notified when it completes — do NOT sleep, poll, "
-                       "or call task_output to check its progress. Continue with other work or respond to the user instead.",
-                metadata={"agent_id": agent_id, "background_launch": True},
-            )
-        # 前台等待本轮结束；结果文本已含保留工作树说明（如有）。
-        try:
-            await execution
-        except asyncio.CancelledError:
-            # 父轮次自身被取消必须继续传播；子 agent 被 task_stop/会话关闭
-            # 停止时转为 error 工具结果，父轮次继续运行。
-            if _parent_cancel_requested():
-                raise
-            # 让完成回调登记 settlement，等待终态与资源收尾落定。
-            for _ in range(5):
-                if session.settlement is not None:
-                    break
-                await asyncio.sleep(0)
-            if session.settlement is not None:
-                await asyncio.shield(session.settlement)
-            from illusion.tasks.types import task_status_text
-
-            return ToolResult(
-                output=f"{identity}\n\n{task_status_text(session.record)}",
-                is_error=True,
-                metadata={"agent_id": agent_id, "status": session.record.status,
-                          "termination_reason": session.record.termination_reason},
-            )
-        result = outcome.result()
-        output = result.result_text if result.success else result.error or "Agent execution failed"
-        return ToolResult(output=f"{identity}\n\n{output or ''}", is_error=not result.success,
-                          metadata={"agent_id": agent_id})
+        return ToolResult(
+            output=f"{identity} launched in background (task_id={agent_id}).\n"
+                   "You will be automatically notified when it completes — do NOT sleep, poll, "
+                   "or call task_output to check its progress. Continue with other work or respond to the user instead.",
+            metadata={"agent_id": agent_id, "background_launch": True, "status": "running"},
+        )

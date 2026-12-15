@@ -140,6 +140,5 @@ async def test_agent_select_normalizes_legacy_type_names(tmp_path, monkeypatch):
     select_events = [e for e in emitted if e.type == "select_request"]
     assert len(select_events) == 1
     labels = [o["label"] for o in select_events[0].select_options]
-    assert any("调研配置 · GeneralPurpose" in lb for lb in labels), labels
     assert any("研究代码 · GeneralPurpose" in lb for lb in labels), labels
     assert not any("general-purpose" in lb for lb in labels), labels

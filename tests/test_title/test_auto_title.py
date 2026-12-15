@@ -27,11 +27,11 @@ class FakeEngine:
         self,
         cwd: str | Path,
         messages: list[ConversationMessage] | None = None,
-        goal_manager: object | None = None,
+        goal_service: object | None = None,
     ) -> None:
         self.cwd = str(cwd)
         self._messages = messages if messages is not None else []
-        self.goal_manager = goal_manager
+        self.goal_service = goal_service
         self.checkpoint_store = SimpleNamespace(session_id="ses123")
         self.api_client = None
         self.model = "m"
@@ -100,7 +100,7 @@ def test_user_messages_filters_goal_injection_only():
         [
             ConversationMessage.from_user_text("你好"),
             ConversationMessage.from_user_text("/feedback完全删掉"),
-            ConversationMessage.from_user_text("<goal_round>1/2</goal_round> 目标"),
+            ConversationMessage.from_user_text("<goal_continuation>1/2</goal_continuation> 目标"),
         ],
     )
     assert _user_messages(engine) == ["你好", "/feedback完全删掉"]
@@ -109,25 +109,25 @@ def test_user_messages_filters_goal_injection_only():
 def test_extract_title_source_falls_back_to_goal():
     # 首条为 goal harness 注入消息（<goal_round>，非真实用户输入）：
     # 无真实用户消息，回退到 goal objective
-    goal = SimpleNamespace(snapshot=SimpleNamespace(objective="实现登录功能"))
-    engine = FakeEngine(".", [ConversationMessage.from_user_text("<goal_round>1/2</goal_round> 目标")], goal_manager=goal)
+    goal = SimpleNamespace(record=SimpleNamespace(objective="实现登录功能"))
+    engine = FakeEngine(".", [ConversationMessage.from_user_text("<goal_continuation>1/2</goal_continuation> 目标")], goal_service=goal)
     assert _extract_title_source(engine) == "实现登录功能"
 
 
 def test_extract_title_source_uses_goal_command_text():
     # /goal 命令原文已作为真实 user 消息入库（record_goal_command）：
     # 标题素材应捕获 /goal xxx 原文本身，而非回退到 goal objective
-    goal = SimpleNamespace(snapshot=SimpleNamespace(objective="实现登录功能"))
+    goal = SimpleNamespace(record=SimpleNamespace(objective="实现登录功能"))
     engine = FakeEngine(
         ".",
         [ConversationMessage.from_user_text("/goal 实现登录功能，支持第三方登录")],
-        goal_manager=goal,
+        goal_service=goal,
     )
     assert _extract_title_source(engine) == "/goal 实现登录功能，支持第三方登录"
 
 
 def test_goal_objective_absent_returns_empty():
-    engine = FakeEngine(".", [ConversationMessage.from_user_text("hi")], goal_manager=None)
+    engine = FakeEngine(".", [ConversationMessage.from_user_text("hi")], goal_service=None)
     assert _goal_objective(engine) == ""
 
 
@@ -185,7 +185,7 @@ async def test_schedule_skipped_when_no_source(tmp_path, monkeypatch):
     # → 素材为空，留待后续回合
     _enable_title(monkeypatch, tmp_path)
     captured = _capture_tasks(monkeypatch)
-    engine = FakeEngine(str(tmp_path), [ConversationMessage.from_user_text("<goal_round>1/2</goal_round> 目标")], goal_manager=None)
+    engine = FakeEngine(str(tmp_path), [ConversationMessage.from_user_text("<goal_continuation>1/2</goal_continuation> 目标")], goal_service=None)
     maybe_schedule_title(engine)
     assert captured == []
 

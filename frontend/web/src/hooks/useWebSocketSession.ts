@@ -298,6 +298,10 @@ interface SessionViewState {
   stopping: boolean;
   /** 模型请求重试进度（web_retry_status；null 表示未在重连，思考指示器据此切换文案） */
   retryStatus: { attempt: number; max: number } | null;
+  /** Goal 完成验证进行中（无流式输出的空白窗口，届时显示目标验证指示器） */
+  goalVerifying: boolean;
+  /** Goal 首轮工作开始中（尚未验证） */
+  goalStarting: boolean;
   /** 非正常完成的轮次（用户停止/流中断/错误，绝对轮号）：过程块保持展开不自动折叠 */
   terminatedTurns: number[];
   /** 全量轮次大纲（web_restore_completed 携带；null 表示无后端大纲，导航退化为本地轮次） */
@@ -430,6 +434,10 @@ export interface WebSocketSessionState {
   streamingReasoning: string;
   status: Record<string, unknown>;
   busy: boolean;
+  /** Goal 完成验证中（等待验证器返回，无流式输出） */
+  goalVerifying: boolean;
+  /** Goal 首轮工作开始中（尚未验证） */
+  goalStarting: boolean;
   modal: Record<string, unknown> | null;
   todoItems: TodoItemSnapshot[];
   pendingToolCalls: PendingToolCall[];
@@ -630,6 +638,8 @@ export interface WebSocketSessionState {
   deleteSessions: (sessionIds: string[], deleteAll?: boolean, cwd?: string) => void;
   clearModal: () => void;
   setBusyTrue: () => void;
+  /** 立即标记 goal 首轮启动等待（发送 /goal 后、后端事件到达前） */
+  setGoalStarting: (value: boolean) => void;
   /** 乐观提交用户文本：立即渲染 user 消息（后端回执按文本去重），杜绝消息被吞/卡住 */
   optimisticSubmit: (line: string, images?: ImageAttachment[]) => void;
   requestSelectCommand: (command: string) => void;
@@ -689,6 +699,8 @@ function createSessionView(id: string, cwd: string = ''): SessionViewState {
     reasoningStreaming: false,
     stopping: false,
     retryStatus: null,
+    goalVerifying: false,
+    goalStarting: false,
     terminatedTurns: [],
     turnOutline: null,
     firstLoadedTurn: 1,
@@ -932,6 +944,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   /** 模型请求重试耗尽回调（App 注册：失败原因以常驻 toast 展示） */
   const onRetryFailedRef = useRef<((message: string) => void) | null>(null);
   const suppressCommandResultCountRef = useRef(0);
+  /** 新会话视图创建前的 goal 首轮等待标记 */
+  const pendingGoalStartingRef = useRef(false);
   const suppressTranscriptRef = useRef(false);
   // 乐观渲染的用户消息（按会话记录最近一次待确认文本，用于回执去重）。
   // 前端提交普通文本时立即本地渲染该 user 消息，杜绝"用户消息被吞/卡住"偶发问题；
@@ -969,6 +983,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     let view = viewsRef.current[sid];
     if (!view) {
       view = createSessionView(sid);
+      if (pendingGoalStartingRef.current) view.goalStarting = true;
       viewsRef.current = { ...viewsRef.current, [sid]: view };
       setSessionViews(viewsRef.current);
     }
@@ -1280,6 +1295,12 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const setBusyTrue = useCallback((): void => {
     const sid = activeSessionIdRef.current;
     if (sid && !viewsRef.current[sid]?.busy) patchView(sid, { busy: 'dispatching' });
+  }, [patchView]);
+
+  const setGoalStarting = useCallback((value: boolean): void => {
+    pendingGoalStartingRef.current = value;
+    const sid = activeSessionIdRef.current;
+    if (sid) patchView(sid, { goalStarting: value, goalVerifying: false });
   }, [patchView]);
 
   /**
@@ -2053,7 +2074,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     if (sid) patchView(sid, { inlineOptions: payload });
   }, [patchView]);
 
-  /** 发送 GoalBar 操作（CAS ref 从当前会话 goal 状态调用时读取） */
+  /** 发送 GoalBar 操作 */
   const sendGoalAction = useCallback(
     (action: 'pause' | 'resume' | 'edit' | 'clear', objective?: string): void => {
       const sid = activeSessionIdRef.current;
@@ -2068,8 +2089,6 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       sendRequest({
         type: 'goal_action',
         goal_action: action,
-        goal_id: goal.id,
-        revision: goal.revision,
         ...(action === 'edit' && objective ? { objective } : {}),
       });
     },
@@ -2371,6 +2390,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         if (evt.type === 'line_complete') {
           // 行任务均带 session_id。无归属的面板请求异常也会补发 line_complete。
           if (!evt.session_id || typeof view.busy === 'object') return;
+          patchView(sid, { goalStarting: false, goalVerifying: false });
           const waiting = submittedLinesRef.current[sid] ?? 0;
           if (waiting > 1) {
             submittedLinesRef.current[sid] = waiting - 1;
@@ -3211,6 +3231,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         return;
       }
       if (evt.type === 'command_result' && evt.command_result_data) {
+        if (evt.command_result_data.suppress_toast === true) return;
+        pendingGoalStartingRef.current = false;
         const msg = evt.command_result_data.message ?? '';
         // 检查是否需要抑制显示
         if (suppressCommandResultCountRef.current > 0) {
@@ -3234,18 +3256,27 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         return;
       }
       if (evt.type === 'goal_status' && evt.goal_status) {
+        pendingGoalStartingRef.current = false;
         // Goal 轮次生命周期：toast 文案完全由后端 i18n 生成（message），
         // 前端直接展示，避免浏览器语言/前端字符串副本影响显示。
         const gs = evt.goal_status;
-        // round 事件同时更新 status.goal.roundsStarted，使 GoalBar 轮次进度实时刷新
-        if (gs.kind === 'round' && gs.round != null) {
+        const goalSid = evt.session_id ?? activeSessionIdRef.current;
+        if (goalSid) {
+          const starting = gs.kind === 'starting';
+          const verifying = gs.kind === 'verifying';
+          patchView(goalSid, starting || verifying
+            ? { goalStarting: starting, goalVerifying: verifying, busy: 'line', phase: 'thinking' }
+            : { goalStarting: false, goalVerifying: false });
+        }
+        if (gs.kind === 'continued' && gs.iteration != null) {
           setStatus((prev) => {
             const goal = (prev.goal as Record<string, unknown> | undefined);
             if (!goal) return prev;
-            return { ...prev, goal: { ...goal, roundsStarted: gs.round } };
+            return { ...prev, goal: { ...goal, continuations: gs.iteration } };
           });
         }
-        if (gs.message) {
+        // 续跑中的状态由 GoalBar/状态快照呈现；仅终态弹 toast，避免启动阶段连续 toast
+        if (gs.kind !== 'continued' && gs.kind !== 'verifying' && gs.kind !== 'starting' && gs.message) {
           onCommandResultRef.current?.(gs.message, 'info');
         }
         return;
@@ -3289,6 +3320,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       streamingReasoning: view?.streamingReasoning ?? '',
       status: { ...status, ...(view?.status ?? {}) },
       busy: !!view?.busy,
+      goalVerifying: !!view?.goalVerifying,
+      goalStarting: !!view?.goalStarting,
       modal: view?.modal ?? null,
       todoItems: view?.todoItems ?? [],
       pendingToolCalls: view?.pendingToolCalls ?? [],
@@ -3359,7 +3392,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       agentCatalog, agentCatalogLoading, agentOpResult,
       requestAgents, updateAgent, deleteAgent, clearAgentOpResult,
       clearFirstLogin,
-      deleteSessions, clearModal, setBusyTrue,
+      deleteSessions, clearModal, setBusyTrue, setGoalStarting,
       requestSelectCommand, setEffortValue, setModelValue,
       sendRequest, stopping: view?.stopping ?? false, sendStop,
       clearStaticItems, optimisticSubmit,
@@ -3393,7 +3426,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     sendAgentWizardInit, sendAgentGenerateRequest, sendAgentWizardSubmit, clearAgentWizardState,
     agentCatalog, agentCatalogLoading, agentOpResult,
     requestAgents, updateAgent, deleteAgent, clearAgentOpResult,
-    clearFirstLogin, deleteSessions, clearModal, setBusyTrue,
+    clearFirstLogin, deleteSessions, clearModal, setBusyTrue, setGoalStarting,
     requestSelectCommand, setEffortValue, setModelValue,
     sendRequest, sendStop, clearStaticItems, optimisticSubmit,
     goalActionError, sendGoalAction, clearGoalActionError,

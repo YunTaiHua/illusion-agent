@@ -799,6 +799,13 @@ class ChannelRunner:
                 render_event=render_event,
                 clear_output=clear_output,
             )
+            from illusion.ui.runtime import drive_session_until_idle
+
+            await drive_session_until_idle(
+                bundle,
+                print_system=print_system,
+                render_event=render_event,
+            )
             full_text = "".join(collected_text).strip()
             logger.info("agent 处理完成，回复长度=%d", len(full_text))
             if supports_edit and streaming_controller:

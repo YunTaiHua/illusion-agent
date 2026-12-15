@@ -696,7 +696,7 @@ LongCat 使用 `Authorization: Bearer` 认证方式，需要通过 `auth_token` 
 
 ## 子智能体默认模型 (agent_models)
 
-`agent_models` 固化**内置子智能体**（`general-purpose` / `explore` / `verification` / `goal-verifier`）的默认模型。其中 `goal-verifier` 是 goal 系统的对抗性验证子智能体：复用 `verification` 的系统提示词但作为独立条目，可单独配置模型（互不影响）。内置子智能体没有定义文件，其模型覆盖只能保存在 `settings.json`：
+`agent_models` 固化**内置子智能体**（`general-purpose` / `explore` / `verification`）的默认模型。内置子智能体没有定义文件，其模型覆盖只能保存在 `settings.json`：
 
 ```json
 {

@@ -53,6 +53,7 @@ from illusion.api.errors import (
 from illusion.api.retry import is_transient_failure
 from illusion.api.usage import UsageSnapshot
 from illusion.config.capabilities import ModelCapabilities
+from illusion.engine.background import BackgroundWorkTracker
 from illusion.engine.messages import (
     ContentBlock,
     ConversationMessage,
@@ -360,290 +361,6 @@ def _synthesize_pending_tool_results(
     ]
 
 
-# ---------------------------------------------------------------------------
-# 后台代理完成通知
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class BgAgentCompletion:
-    """后台代理完成通知。
-
-    当后台代理完成执行时，通过 BackgroundAgentTracker 传递给主查询循环。
-
-    Attributes:
-        agent_id: 代理 ID
-        notification_xml: 格式化的任务通知 XML
-    """
-
-    agent_id: str
-    notification_xml: str
-
-
-class BackgroundAgentTracker:
-    """追踪后台代理的完成状态，实现事件驱动的唤醒机制。
-
-    当主 agent 派发后台代理后，无需轮询检查状态，而是通过
-    asyncio.Event 等待后台代理完成通知，避免浪费 token。
-
-    使用示例：
-        >>> tracker = BackgroundAgentTracker()
-        >>> tracker.register("agent_abc123")
-        >>> # 后台代理完成时：
-        >>> tracker.notify_completed("agent_abc123", "<task-notification>...</task-notification>")
-        >>> # 主查询循环中：
-        >>> completed = await tracker.wait_for_completion()
-    """
-
-    def __init__(self) -> None:
-        self._wake_event: asyncio.Event = asyncio.Event()
-        self._completions: list[BgAgentCompletion] = []
-        self._pending: set[str] = set()
-        self._settled: set[str] = set()
-        self._deferred_notifications: dict[str, BgAgentCompletion] = {}
-        self._shutdown: bool = False
-        # 强引用持有后台 task，防止 GC 在 task 完成前回收
-        self._bg_tasks: set[asyncio.Task[None]] = set()
-        # 最近一次活动时间戳（monotonic）。后台 agent 通过 on_progress 回调
-        # 触发 notify_activity 刷新此值。wait_for_completion 据此判断是否
-        # 因长时间无活动而退出 busy（agent 仍在运行，下轮 handle_line 续接）。
-        self._last_activity: float = time.monotonic()
-
-    @property
-    def _pending_count(self) -> int:
-        return len(self._pending)
-
-    def register(self, agent_id: str) -> None:
-        """注册一个待处理的后台代理。
-
-        Args:
-            agent_id: 代理 ID
-        """
-        self._settled.discard(agent_id)
-        self._pending.add(agent_id)
-        # 注册即视为一次活动，避免刚启动就被 idle 超时误判
-        self._last_activity = time.monotonic()
-
-    def register_bg_task(self, task: asyncio.Task[None]) -> None:
-        """注册一个后台 task 的强引用，shutdown 时统一 cancel。
-
-        task 完成后自动从集合中移除，避免内存泄漏。
-
-        Args:
-            task: 后台 asyncio.Task
-        """
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
-
-    def notify_activity(self, agent_id: str, message: str) -> None:
-        """通知后台代理有活动（工具调用、文本生成等）。
-
-        不改变 _pending_count，仅刷新 _last_activity。不 set wake_event，
-        避免对每个 AssistantTextDelta 都空唤醒主循环（流式文本生成期间
-        可能有数千个 delta）。
-
-        wait_for_completion 的 idle 循环通过 wait_for(timeout=remaining)
-        自动在剩余时间内唤醒重算：只要活动持续刷新 _last_activity，
-        remaining 永远不会归零，主循环保持 busy。notify_completed 仍会
-        set wake_event 立即唤醒主循环返回 completion。
-
-        Args:
-            agent_id: 代理 ID
-            message: 活动描述（来自 on_activity 回调，仅用于调试）
-        """
-        if self._shutdown:
-            return
-        self._last_activity = time.monotonic()
-
-    def notify_completed(self, agent_id: str, notification_xml: str) -> None:
-        """通知后台代理已完成。
-
-        shutdown 后调用为 no-op，避免在关闭后累积虚假 completion。
-        重复 notify 不会使 _pending_count 变负（guard 生效）。
-
-        每次调用都 set wake_event，唤醒 wait_for_completion（语义为"等待任意
-        后台代理完成"）。原版 3cc12ba 即此行为，重构时误改为仅在 _pending_count
-        归 0 时 set，导致多后台任务场景下第一个完成无法唤醒主 agent，主 agent
-        只能等 30s 超时或所有任务完成。
-
-        Args:
-            agent_id: 代理 ID
-            notification_xml: 格式化的任务通知 XML
-        """
-        if self._shutdown or agent_id in self._settled:
-            return
-        self._settled.add(agent_id)
-        self._pending.discard(agent_id)
-        self._completions.append(
-            BgAgentCompletion(agent_id=agent_id, notification_xml=notification_xml)
-        )
-        # 完成也是一次活动，刷新时间戳
-        self._last_activity = time.monotonic()
-        # 每次都 set wake_event：wait_for_completion 语义是"等待任意完成"，
-        # 而非"等待全部完成"。drain 后 wake_event 会被 clear。
-        self._wake_event.set()
-
-    def defer_notification(self, agent_id: str, notification_xml: str) -> None:
-        """保存手动终止结果但不自动唤醒；下一次主动查询时再投递给模型。"""
-        if self._shutdown:
-            return
-        self.discard(agent_id)
-        self._deferred_notifications[agent_id] = BgAgentCompletion(agent_id, notification_xml)
-
-    def drain_deferred(self) -> list[BgAgentCompletion]:
-        notifications = list(self._deferred_notifications.values())
-        self._deferred_notifications.clear()
-        return notifications
-
-    def discard(self, agent_id: str) -> None:
-        """移除目标任务的待处理计数及续跑通知，不影响其他任务。"""
-        if self._shutdown:
-            return
-        self._pending.discard(agent_id)
-        self._settled.add(agent_id)
-        self._completions = [item for item in self._completions if item.agent_id != agent_id]
-        self._last_activity = time.monotonic()
-
-    def has_pending(self) -> bool:
-        """是否有待处理或已完成但未消费的后台代理。"""
-        return self._pending_count > 0 or bool(self._completions)
-
-    def has_completions(self) -> bool:
-        """是否有已完成但未消费的后台代理通知。
-
-        与 has_pending 的区别：has_pending 在任务仍在运行时也返回 True，
-        has_completions 仅在存在实际完成通知时返回 True。自动恢复调度
-        （_auto_resume_bg 等）应使用本方法，避免任务未完成时误触发
-        无意义的 LLM 调用。
-        """
-        return bool(self._completions)
-
-    def _drain_completions(self) -> list[BgAgentCompletion]:
-        """取出所有已完成的通知并重置唤醒事件。"""
-        completions = list(self._completions)
-        self._completions.clear()
-        self._wake_event.clear()
-        return completions
-
-    def drain_now(self) -> list[BgAgentCompletion]:
-        """非阻塞地取出所有已完成的通知。
-
-        用于 mid-turn drain：工具执行后立即检查已完成的后台任务通知，
-        不等待未完成的任务。
-        """
-        return self._drain_completions()
-
-    def clear(self) -> None:
-        """清除所有完成通知和 pending 计数（用户主动停止时调用）。
-
-        Ctrl+X 停止所有任务后调用，防止已 kill 任务触发的 notify_completed
-        导致 auto_resume_bg 错误恢复。
-        """
-        self._settled.update(self._pending)
-        self._pending.clear()
-        self._completions.clear()
-        self._deferred_notifications.clear()
-        self._wake_event.clear()
-
-    def shutdown(self) -> None:
-        """关闭 tracker，cancel 所有 pending 后台 task 并唤醒等待者。
-
-        多次调用安全（幂等）。shutdown 后 notify_completed 为 no-op，
-        wait_for_completion 立即返回当前已收集的 completions。
-        """
-        self._shutdown = True
-        # cancel 所有未完成的后台 task
-        for task in list(self._bg_tasks):
-            if not task.done():
-                task.cancel()
-        self._bg_tasks.clear()
-        # 唤醒所有 wait_for_completion 等待者
-        self._wake_event.set()
-
-    async def wait_for_completion(
-        self,
-        timeout: float | None = None,
-        idle_timeout: float | None = None,
-    ) -> list[BgAgentCompletion]:
-        """等待任意后台代理完成，返回所有已完成的通知。
-
-        - 已 shutdown：立即返回当前 completions（不 drain）
-        - 已有 completion：drain 并返回
-        - 无 pending：返回空列表
-        - 否则阻塞等待 wake_event
-
-        两种超时模式：
-            - timeout: 固定总超时（向后兼容）。超时后返回当前 completions（不 drain）。
-            - idle_timeout: 无活动超时。后台 agent 通过 notify_activity 刷新
-              _last_activity，只要持续有活动就一直等待，仅当长时间无活动时
-              才返回空列表（agent 仍在运行，下轮 handle_line 续接）。
-
-        Args:
-            timeout: 固定总超时秒数，None 表示不限制（与 idle_timeout 互斥）。
-                向后兼容用途，新代码应优先使用 idle_timeout。
-            idle_timeout: 无活动超时秒数，None 表示不启用活动感知模式。
-                启用后：有 completion 立即返回；无 completion 但有活动则继续等；
-                无活动超过 idle_timeout 才返回空列表。
-
-        Returns:
-            list[BgAgentCompletion]: 已完成的后台代理通知列表
-        """
-        # shutdown 后立即返回当前 completions（不 drain，因为已关闭）
-        if self._shutdown:
-            return list(self._completions)
-        if self._completions:
-            return self._drain_completions()
-        if self._pending_count <= 0:
-            return []
-
-        # 活动感知模式：循环等待，有活动就刷新，idle 超时才退出
-        # wake_event 仅由 notify_completed/shutdown 触发；notify_activity
-        # 只刷新 _last_activity，不 set event（避免高频空唤醒）。
-        # 因此 wait_for 超时后需重新计算 remaining：若活动持续刷新，
-        # remaining 永远不会归零，循环继续 wait；仅当真 idle 超时才退出。
-        if idle_timeout is not None:
-            while not self._shutdown and self._pending_count > 0:
-                if self._completions:
-                    return self._drain_completions()
-                # 计算剩余 idle 时间
-                remaining = idle_timeout - (time.monotonic() - self._last_activity)
-                if remaining <= 0:
-                    # idle 超时：返回当前 completions（不 drain），agent 仍存活
-                    return list(self._completions)
-                try:
-                    await asyncio.wait_for(self._wake_event.wait(), timeout=remaining)
-                    # wake_event 被 set：可能是 completion 或 shutdown
-                    # 循环顶部会重新检查 _completions 和 _shutdown
-                except TimeoutError:
-                    # wait_for 自然超时：可能是真 idle 超时，或活动刷新了
-                    # _last_activity 但未 set event。重新循环计算 remaining。
-                    # 若 _completions 在此期间到达（notify_completed 会 set event，
-                    # 不会走到这里），优先处理 completion。
-                    if self._completions:
-                        return self._drain_completions()
-                    # 继续循环：若 remaining 仍 > 0（活动刷新过），重新 wait；
-                    # 若 remaining <= 0（真 idle 超时），循环顶部返回。
-                    continue
-            # shutdown 或 pending 归零
-            if self._shutdown:
-                return list(self._completions)
-            return self._drain_completions() if self._completions else []
-
-        # 固定总超时模式（向后兼容）
-        try:
-            if timeout is not None:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=timeout)
-            else:
-                await self._wake_event.wait()
-        except TimeoutError:
-            # 超时返回当前 completions（不 drain），tracker 仍可继续使用
-            return list(self._completions)
-        # 等待期间发生 shutdown：返回当前 completions（不 drain）
-        if self._shutdown:
-            return list(self._completions)
-        return self._drain_completions()
-
-
 @dataclass
 class QueryContext:
     """跨查询运行的共享上下文。
@@ -686,8 +403,8 @@ class QueryContext:
     hook_executor: HookExecutor | None = None
     tool_metadata: dict[str, object] | None = None
     effort: EffortLevel | None = None
-    bg_agent_tracker: BackgroundAgentTracker | None = None
-    bg_agent_wait_timeout: float = 300.0  # 后台代理 idle 超时阈值（秒），与前台 IDLE_TIMEOUT 一致
+    background_tracker: BackgroundWorkTracker | None = None
+    bg_agent_wait_timeout: float = 300.0  # 后台代理 idle 超时阈值（秒）
     compact_state: Any = None  # AutoCompactState，从 QueryEngine 传入
     # 文件历史回调：工具执行前调用，参数为 (工具名称, 工具输入)
     on_before_tool_execute: Callable[[str, dict[str, Any]], None] | None = None
@@ -700,7 +417,7 @@ class QueryContext:
     # run_query 主循环 drain 此队列并 yield ToolProgressEvent。
     # 元素为 tuple[str, str, str]，即 (tool_use_id, message, progress_type)，
     # 第三个元素 progress_type 用于区分进度类型（如 status/thinking/text/tool）。
-    # 仅单工具路径使用（agent 工具前台模式），每轮工具执行前由 run_query 重置。
+    # 仅单工具路径使用（agent 工具在该路径上报子代理进度），每轮工具执行前由 run_query 重置。
     # 多工具并发路径不支持进度追踪：as_completed 按完成顺序 yield，主循环无法
     # 并发 drain 队列；且并发场景下进度消息意义有限（用户更关心整体完成情况）。
     # 如需支持，需改造为 wait(FIRST_COMPLETED) + 共享队列（消息带 tool_use_id 区分）。
@@ -809,8 +526,8 @@ async def run_query(
 
     # 自动恢复模式：主循环空闲期间后台任务已完成，先 drain 积压通知注入为
     # user 消息，让模型在新一轮开始时就能看到通知并继续处理。
-    if bg_auto_drain and context.bg_agent_tracker is not None:
-        completed = context.bg_agent_tracker.drain_now()
+    if bg_auto_drain and context.background_tracker is not None:
+        completed = context.background_tracker.drain_now()
         if completed:
             notification_parts = [c.notification_xml for c in completed]
             notification_text = "\n\n".join(notification_parts)
@@ -820,7 +537,7 @@ async def run_query(
     turn_count = 0  # 轮次计数器
     while context.max_turns is None or turn_count < context.max_turns:
         turn_count += 1
-        tracker = context.bg_agent_tracker
+        tracker = context.background_tracker
         if tracker is not None:
             deferred = tracker.drain_deferred()
             if deferred:
@@ -1032,7 +749,7 @@ async def run_query(
 
         # 如果没有工具调用，检查是否有待处理的后台代理
         if not final_message.tool_uses:
-            tracker = context.bg_agent_tracker
+            tracker = context.background_tracker
             if tracker is not None and tracker.has_pending():
                 from illusion.config.i18n import t as _t
                 # 先 drain 本轮已完成的，若有则让模型继续处理
@@ -1092,7 +809,7 @@ async def run_query(
                 # 单个工具：顺序执行
                 tc = tool_calls[0]
                 yield ToolExecutionStarted(tool_name=tc.name, tool_input=tc.input, tool_use_id=tc.id), None
-                # 创建进度队列（仅单工具路径使用，用于 agent 工具前台模式上报子代理工具调用进度）
+                # 创建进度队列（仅单工具路径使用，用于 agent 工具上报子代理工具调用进度）
                 context.progress_queue = asyncio.Queue()
                 exec_task: asyncio.Task[Any] | None = None
                 get_task: asyncio.Task[Any] | None = None
@@ -1130,8 +847,7 @@ async def run_query(
                         get_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await get_task
-                    # 同理取消未完成的工具执行，否则 exec_task 成为孤儿 task，
-                    # 前台 agent 会继续运行
+                    # 同理取消未完成的工具执行，否则 exec_task 成为孤儿 task 继续运行
                     if exec_task is not None and not exec_task.done():
                         exec_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
@@ -1357,7 +1073,7 @@ async def run_query(
         # 每轮工具执行后，drain 已完成但未消费的通知，注入为 user message，
         # 让 LLM 在下一轮调用时看到通知，无需轮询 task_output/sleep。
         # ------------------------------------------------------------------
-        tracker = context.bg_agent_tracker
+        tracker = context.background_tracker
         if tracker is not None:
             completed = tracker.drain_now()
             if completed:
@@ -1598,7 +1314,7 @@ async def _execute_tool_call(
         context.on_before_tool_execute(tool_name, tool_input)
 
     # 进度回调：将进度消息入队（仅当 progress_queue 存在时，即单工具路径）。
-    # agent 工具前台模式通过此回调上报子代理的工具调用进度。
+    # agent 工具通过此回调上报子代理的工具调用进度。
     async def _emit_progress(message: str, progress_type: str = "status") -> None:
         if context.progress_queue is not None:
             await context.progress_queue.put((tool_use_id, message, progress_type))
