@@ -51,6 +51,7 @@ from illusion.engine.stream_events import (
     AssistantStreamReset,
     AssistantTextDelta,
     AssistantTurnComplete,
+    CompactionStatusEvent,
     ErrorEvent,
     GoalStatusEvent,
     StatusEvent,
@@ -105,6 +106,7 @@ from illusion.ui.runtime import (
     start_runtime,
     sync_app_state,
 )
+from illusion.ui.status_events import compaction_status_events, status_toast_event
 from illusion.ui.web.security import assert_trusted_authority
 from illusion.ui.web.session_runtime import MAX_MATERIALIZED_SESSIONS, SessionRuntime
 from illusion.ui.web.ws_web_api import (
@@ -1200,6 +1202,9 @@ class WebBackendHost:
                         ),
                         session_id=session_id,
                     )
+                elif event.presentation == "toast":
+                    # 压缩等过程状态走 toast，不写入主聊天转录
+                    await self._emit(status_toast_event(event), session_id=session_id)
                 else:
                     await self._emit(
                         BackendEvent(
@@ -1208,6 +1213,11 @@ class WebBackendHost:
                         ),
                         session_id=session_id,
                     )
+                return
+            # 压缩生命周期：结构化状态驱动思考指示器，同时发 toast
+            if isinstance(event, CompactionStatusEvent):
+                for backend_event in compaction_status_events(event):
+                    await self._emit(backend_event, session_id=session_id)
                 return
             # goal 轮次生命周期：结构化事件（web 端 toast 呈现，不进转录）。
             # 附带后端本地化的 message：toast 文案完全由后端 i18n 生成，

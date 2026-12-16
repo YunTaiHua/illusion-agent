@@ -473,6 +473,12 @@ export function useBackendSession(config: FrontendConfig, onExit: (code?: number
 			setTasks(event.tasks ?? []);
 			return;
 		}
+		if (event.type === 'web_compaction_status' && event.compaction_status) {
+			// 终端没有 toast 通道：压缩提示作为系统消息进入转录
+			const message = event.compaction_status.message;
+			if (message) pushStatic({ role: 'system', text: message } as TranscriptItem);
+			return;
+		}
 		if (event.type === 'transcript_item' && event.item) {
 			// 跳过后台任务完成通知（<task-notification> XML），它是注入给 LLM 的
 			// 系统消息，不应作为真实用户消息显示

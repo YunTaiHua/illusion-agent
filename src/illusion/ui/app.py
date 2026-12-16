@@ -390,6 +390,7 @@ async def run_print_mode(
     from illusion.engine.stream_events import (
         AssistantTextDelta,
         AssistantTurnComplete,
+        CompactionStatusEvent,
         ErrorEvent,
         GoalStatusEvent,
         StatusEvent,
@@ -735,6 +736,20 @@ async def run_print_mode(
                     print(event.message, file=sys.stderr)
                 elif output_format == "stream-json":
                     obj = {"type": "status", "message": event.message}
+                    print(json.dumps(obj), flush=True)
+                    events_list.append(obj)
+            # 压缩生命周期（print 模式提示；stream-json 结构化透传）
+            elif isinstance(event, CompactionStatusEvent):
+                if output_format == "text":
+                    print(event.message, file=sys.stderr)
+                elif output_format == "stream-json":
+                    obj = {
+                        "type": "compaction_status",
+                        "stage": event.stage,
+                        "message": event.message,
+                        "before_tokens": event.before_tokens,
+                        "after_tokens": event.after_tokens,
+                    }
                     print(json.dumps(obj), flush=True)
                     events_list.append(obj)
             # goal 生命周期（print 模式本地化提示；stream-json 结构化透传）

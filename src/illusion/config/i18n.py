@@ -265,6 +265,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     "compact_warning_approaching": {"zh-CN": "上下文使用量：~{pct}% — 接近自动压缩阈值", "en-US": "Context usage: ~{pct}% — approaching auto-compact threshold"},
     "compact_compacted": {"zh-CN": "已压缩上下文以释放空间", "en-US": "Context compacted to free up space"},
     "compact_compacted_detail": {"zh-CN": "上下文压缩完成：{before} → {after} tokens（{pct_before}% → {pct_after}%）", "en-US": "Context compacted: {before} → {after} tokens ({pct_before}% → {pct_after}%)"},
+    "compact_in_progress": {"zh-CN": "正在压缩上下文…", "en-US": "Compacting context..."},
     "compact_rapid_refill_blocked": {"zh-CN": "压缩后上下文快速回填，已暂停自动压缩；请缩小工具输出或新建会话", "en-US": "Context refilled quickly after compaction; auto-compact paused. Reduce tool output or start a new session."},
     "compact_toast_title": {"zh-CN": "上下文压缩", "en-US": "Context compaction"},
     "compact_overflow_detected": {"zh-CN": "检测到上下文溢出，尝试响应式压缩…", "en-US": "Context overflow detected, attempting reactive compact..."},

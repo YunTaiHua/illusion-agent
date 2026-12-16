@@ -66,6 +66,7 @@ from illusion.engine.stream_events import (
     AssistantStreamReset,
     AssistantTextDelta,
     AssistantTurnComplete,
+    CompactionStatusEvent,
     ErrorEvent,
     StatusEvent,
     StreamEvent,
@@ -527,6 +528,7 @@ async def run_query(
         get_microcompact_threshold,
         microcompact_messages,
         reactive_compact,
+        should_autocompact,
     )
 
     # 使用从 QueryEngine 传入的持久化压缩状态
@@ -591,6 +593,17 @@ async def run_query(
 
         # --- 调用模型前检查自动压缩 ---------------
         tokens_before_compact = context.current_context_tokens(messages)
+        will_compact = should_autocompact(
+            messages,
+            context.model,
+            compact_state,
+            context_tokens=tokens_before_compact,
+        )
+        if will_compact:
+            yield CompactionStatusEvent(
+                stage="started",
+                message=t("compact_in_progress"),
+            ), None
         messages, was_compacted = await auto_compact_if_needed(
             messages,
             api_client=context.api_client,
@@ -617,7 +630,8 @@ async def run_query(
             window = get_context_window()
             pct_before = round(tokens_before_compact * 100 / window) if window > 0 else 0
             pct_after = round(tokens_after_compact * 100 / window) if window > 0 else 0
-            yield StatusEvent(
+            yield CompactionStatusEvent(
+                stage="finished",
                 message=t(
                     "compact_compacted_detail",
                     before=f"{tokens_before_compact:,}",
@@ -625,17 +639,24 @@ async def run_query(
                     pct_before=pct_before,
                     pct_after=pct_after,
                 ),
-                presentation="toast",
-                level="info",
+                before_tokens=tokens_before_compact,
+                after_tokens=tokens_after_compact,
             ), None
-        elif compact_state.auto_compact_suspended and not rapid_refill_warned:
-            # 压缩后上下文快速回填，自动压缩已暂停；本轮只提示一次。
-            rapid_refill_warned = True
-            yield StatusEvent(
-                message=t("compact_rapid_refill_blocked"),
-                presentation="toast",
-                level="error",
-            ), None
+        elif will_compact:
+            if compact_state.auto_compact_suspended and not rapid_refill_warned:
+                # 压缩后上下文快速回填，自动压缩已暂停；本轮只提示一次。
+                rapid_refill_warned = True
+                yield CompactionStatusEvent(
+                    stage="failed",
+                    message=t("compact_rapid_refill_blocked"),
+                    level="error",
+                ), None
+            else:
+                yield CompactionStatusEvent(
+                    stage="failed",
+                    message=t("compact_no_progress"),
+                    level="warning",
+                ), None
         # ---------------------------------------------------------------
 
         final_message: ConversationMessage | None = None
@@ -753,10 +774,9 @@ async def run_query(
             )
             prompt_too_long = "prompt" in error_lower and "long" in error_lower
             if prompt_too_long or payload_too_large:
-                yield StatusEvent(
+                yield CompactionStatusEvent(
+                    stage="started",
                     message=t("compact_overflow_detected"),
-                    presentation="toast",
-                    level="warning",
                 ), None
                 messages, was_compacted = await reactive_compact(
                     messages,
@@ -767,10 +787,9 @@ async def run_query(
                     strip_media=payload_too_large,
                 )
                 if was_compacted:
-                    yield StatusEvent(
+                    yield CompactionStatusEvent(
+                        stage="finished",
                         message=t("compact_reactive_success"),
-                        presentation="toast",
-                        level="info",
                     ), None
                     # 重试当前轮次（不增加 turn_count）；压缩改变了上下文，
                     # 工具层"已读"缓存同步失效（与自动压缩同一语义）
@@ -780,6 +799,11 @@ async def run_query(
                     turn_count -= 1
                     continue
                 # 压缩也失败，报错
+                yield CompactionStatusEvent(
+                    stage="failed",
+                    message=t("compact_overflow_failed", error=error_msg),
+                    level="error",
+                ), None
                 yield ErrorEvent(message=t("compact_overflow_failed", error=error_msg)), None
                 context.final_messages = messages
                 return

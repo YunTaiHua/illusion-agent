@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from illusion.engine.stream_events import StatusEvent
+from illusion.engine.stream_events import CompactionStatusEvent, StatusEvent
 from illusion.ui.backend_host import ReactBackendHost
 
 
@@ -48,3 +48,38 @@ async def test_plain_status_event_stays_in_transcript():
     event = host._emit.await_args.args[0]
     assert event.type == "transcript_item"
     assert event.item.text == "普通状态"
+
+
+@pytest.mark.asyncio
+async def test_compaction_status_emits_indicator_event_and_toast():
+    """压缩生命周期同时下发结构化状态（驱动指示器）与 toast。"""
+    host = _make_host()
+    render = await host._make_render_event()
+
+    await render(CompactionStatusEvent(stage="started", message="正在压缩上下文…"))
+
+    events = [call.args[0] for call in host._emit.await_args_list]
+    assert [event.type for event in events] == ["web_compaction_status", "toast"]
+    assert events[0].compaction_status["stage"] == "started"
+    assert events[0].compaction_status["message"] == "正在压缩上下文…"
+    assert events[1].toast["kind"] == "compact"
+    assert events[1].toast["body"] == "正在压缩上下文…"
+
+
+@pytest.mark.asyncio
+async def test_compaction_finished_carries_token_counts():
+    """结束事件携带压缩前后的占用，供状态与提示复用。"""
+    host = _make_host()
+    render = await host._make_render_event()
+
+    await render(CompactionStatusEvent(
+        stage="finished",
+        message="压缩完成",
+        before_tokens=1_000,
+        after_tokens=100,
+    ))
+
+    status = host._emit.await_args_list[0].args[0]
+    assert status.compaction_status["stage"] == "finished"
+    assert status.compaction_status["before_tokens"] == 1_000
+    assert status.compaction_status["after_tokens"] == 100

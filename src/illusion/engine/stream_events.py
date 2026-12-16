@@ -218,6 +218,28 @@ class ToolChainCompleted:
     results_summary: list[dict[str, Any]]
 
 
+@dataclass(frozen=True)
+class CompactionStatusEvent:
+    """上下文压缩的生命周期状态。
+
+    压缩有明确的开始与结束：前端据此切换等待指示器的文案并在结束时清除，
+    Web/Desktop 同时用 toast 提示结果。提示文本由后端按 ui_language 本地化。
+
+    Attributes:
+        stage: started / finished / failed
+        message: 已本地化的提示文案
+        level: toast 展示级别
+        before_tokens: 压缩前占用（finished 时提供）
+        after_tokens: 压缩后占用（finished 时提供）
+    """
+
+    stage: Literal["started", "finished", "failed"]
+    message: str
+    level: Literal["info", "warning", "error"] = "info"
+    before_tokens: int | None = None
+    after_tokens: int | None = None
+
+
 # 事件联合类型：所有可能的流事件类型
 StreamEvent = (
     AssistantStreamReset
@@ -228,6 +250,7 @@ StreamEvent = (
     | ToolProgressEvent
     | ErrorEvent
     | StatusEvent
+    | CompactionStatusEvent
     | GoalStatusEvent
     | ToolChainStarted
     | ToolChainCompleted

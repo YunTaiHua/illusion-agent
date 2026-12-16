@@ -303,6 +303,8 @@ interface SessionViewState {
   stopping: boolean;
   /** 模型请求重试进度（web_retry_status；null 表示未在重连，思考指示器据此切换文案） */
   retryStatus: { attempt: number; max: number } | null;
+  /** 上下文压缩进行中文案（web_compaction_status；null 表示未在压缩） */
+  compactionMessage: string | null;
   /** Goal 完成验证进行中（无流式输出的空白窗口，届时显示目标验证指示器） */
   goalVerifying: boolean;
   /** Goal 首轮工作开始中（尚未验证） */
@@ -450,6 +452,8 @@ export interface WebSocketSessionState {
   reasoningStreaming: boolean;
   /** 模型请求重试进度（null = 未在重连；思考指示器据此显示"重连中...N/M"） */
   retryStatus: { attempt: number; max: number } | null;
+  /** 上下文压缩进行中文案（null = 未在压缩；思考指示器据此切换文案） */
+  compactionMessage: string | null;
   /** 非正常完成的轮次（绝对轮号）：思考块与工具流保持展开不自动折叠 */
   terminatedTurns: number[];
   /** 正在恢复的会话 ID（null 表示无恢复进行中，活跃视图） */
@@ -704,6 +708,7 @@ function createSessionView(id: string, cwd: string = ''): SessionViewState {
     reasoningStreaming: false,
     stopping: false,
     retryStatus: null,
+    compactionMessage: null,
     goalVerifying: false,
     goalStarting: false,
     terminatedTurns: [],
@@ -1119,7 +1124,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     lineHadErrorRef.current[sid] = false;
     patchView(sid, {
       items, liveTurnStartIndex: null, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false,
-      pendingToolCalls: [], turnOutline: null, firstLoadedTurn: 1, loadingHistory: false, retryStatus: null,
+      pendingToolCalls: [], turnOutline: null, firstLoadedTurn: 1, loadingHistory: false,
+      retryStatus: null, compactionMessage: null,
       terminatedTurns: [],
       transcriptReplaceTick: (viewsRef.current[sid]?.transcriptReplaceTick ?? 0) + 1,
     });
@@ -1170,7 +1176,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       }
     }
     patchView(sid, { items, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false,
-      pendingToolCalls: [], busy: false, liveTurnStartIndex: null, stopping: false, retryStatus: null,
+      pendingToolCalls: [], busy: false, liveTurnStartIndex: null, stopping: false,
+      retryStatus: null, compactionMessage: null,
       ...(terminatedTurns !== view.terminatedTurns ? { terminatedTurns } : {}) });
   }, [discardBuffer, patchView]);
 
@@ -2364,6 +2371,16 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           patchView(sid, { retryStatus: { attempt, max } });
           return;
         }
+        // 上下文压缩生命周期：开始时切换指示器文案，结束时清除
+        if (evt.type === 'web_compaction_status' && evt.compaction_status) {
+          beginActivity();
+          const stage = String(evt.compaction_status.stage ?? '');
+          const message = String(evt.compaction_status.message ?? '');
+          patchView(sid, {
+            compactionMessage: stage === 'started' ? (message || null) : null,
+          });
+          return;
+        }
         // 行任务失败（普通模型错误，系统消息已另行下发）：标记终止轮
         if (evt.type === 'web_line_failed') {
           lineHadErrorRef.current[sid] = true;
@@ -2677,7 +2694,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
             }
           }
           patchView(sid, {
-            items: restoredItems, liveTurnStartIndex: restoredStart, pendingToolCalls: calls, retryStatus: null,
+            items: restoredItems, liveTurnStartIndex: restoredStart, pendingToolCalls: calls,
+            retryStatus: null, compactionMessage: null,
             ...(liveStart === null ? { assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false, terminatedTurns: [] } : {}),
             busy: running ? 'line' : false,
             materialized: true,
@@ -3332,6 +3350,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       pendingToolCalls: view?.pendingToolCalls ?? [],
       reasoningStreaming: view?.reasoningStreaming ?? false,
       retryStatus: view?.retryStatus ?? null,
+      compactionMessage: view?.compactionMessage ?? null,
       terminatedTurns: view?.terminatedTurns ?? [],
       restoringSessionId: view?.restoring ? view.id : null,
       setRestoringSessionId: (id: string | null) => {

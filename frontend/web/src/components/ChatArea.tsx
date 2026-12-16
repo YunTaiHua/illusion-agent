@@ -408,6 +408,8 @@ interface ChatAreaProps {
   goalStarting?: boolean;
   /** 模型请求重试进度（非空时思考指示器显示"重连中...N/M"） */
   retryStatus?: { attempt: number; max: number } | null;
+  /** 上下文压缩进行中文案（非空时思考指示器显示该文案） */
+  compactionMessage?: string | null;
   /** 非正常完成的轮次（绝对轮号）：思考块与工具流保持展开不自动折叠 */
   terminatedTurns?: number[];
   /** 是否已连接 */
@@ -469,6 +471,7 @@ export default function ChatArea({
   goalVerifying,
   goalStarting,
   retryStatus,
+  compactionMessage,
   terminatedTurns,
   connected,
   modal,
@@ -579,9 +582,12 @@ export default function ChatArea({
     && pendingToolCalls.length === 0 && !lastReplyDone;
   // 模型请求重连中：指示器在等待与流式两种状态下都显示重连进度
   const retryActive = busy && !!retryStatus;
-  // 唯一的思考指示器判定：Goal 启动/验证优先，其次普通等待模型/重连
+  // 上下文压缩进行中：优先于 Goal/重试文案，结束事件会清空该状态
+  const compacting = busy && !!compactionMessage;
+  // 唯一的思考指示器判定：压缩优先，其次 Goal 启动/验证、普通等待模型/重连
   const showThinkingIndicator =
-    goalStarting
+    compacting
+    || goalStarting
     || goalVerifying
     || waitingForModel
     || retryActive;
@@ -1241,13 +1247,15 @@ export default function ChatArea({
                 <div className="mt-4">
                   <ThinkingIndicator
                     lang={lang}
-                    retry={retryActive ? (retryStatus ?? undefined) : undefined}
+                    retry={compacting ? undefined : retryActive ? (retryStatus ?? undefined) : undefined}
                     label={
-                      goalVerifying
-                        ? t(lang, "goal_verifying")
-                        : goalStarting
-                          ? t(lang, "goal_starting")
-                          : undefined
+                      compacting
+                        ? (compactionMessage ?? undefined)
+                        : goalVerifying
+                          ? t(lang, "goal_verifying")
+                          : goalStarting
+                            ? t(lang, "goal_starting")
+                            : undefined
                     }
                   />
                 </div>

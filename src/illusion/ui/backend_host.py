@@ -43,6 +43,7 @@ from illusion.config.settings import load_settings, save_settings
 from illusion.engine.stream_events import (
     AssistantTextDelta,
     AssistantTurnComplete,
+    CompactionStatusEvent,
     ErrorEvent,
     GoalStatusEvent,
     StatusEvent,
@@ -85,6 +86,7 @@ from illusion.ui.runtime import (
     start_runtime,
     sync_app_state,
 )
+from illusion.ui.status_events import compaction_status_events, status_toast_event
 from illusion.utils.aioqueue import Queue, QueueShutDown
 from illusion.utils.signals import install_sigint_handler
 from illusion.utils.stderr_redirect import StderrRedirector
@@ -840,24 +842,16 @@ class ReactBackendHost:
                     )
                 elif event.presentation == "toast":
                     # 压缩等过程状态走 toast，不写入主聊天转录
-                    from illusion.config.i18n import t as _toast_t
-
-                    await self._emit(
-                        BackendEvent(
-                            type="toast",
-                            toast={
-                                "kind": "compact",
-                                "level": event.level,
-                                "title": _toast_t("compact_toast_title"),
-                                "body": event.message,
-                                "play_sound": False,
-                            },
-                        )
-                    )
+                    await self._emit(status_toast_event(event))
                 else:
                     await self._emit(
                         BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=event.message))
                     )
+                return
+            # 压缩生命周期：结构化状态驱动思考指示器，同时发 toast
+            if isinstance(event, CompactionStatusEvent):
+                for backend_event in compaction_status_events(event):
+                    await self._emit(backend_event)
                 return
             # goal 生命周期事件：结构化转发 + 终端可见提示
             if isinstance(event, GoalStatusEvent):

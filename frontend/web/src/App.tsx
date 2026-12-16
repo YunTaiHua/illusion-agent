@@ -1520,7 +1520,8 @@ export default function App() {
           liveTurnStartIndex={session.liveTurnStartIndex}
           streamingReasoning={session.streamingReasoning} pendingToolCalls={session.pendingToolCalls}
           reasoningStreaming={session.reasoningStreaming}
-          busy={session.busy} goalVerifying={session.goalVerifying} goalStarting={session.goalStarting} retryStatus={session.retryStatus}
+          busy={session.busy} goalVerifying={session.goalVerifying} goalStarting={session.goalStarting}
+          retryStatus={session.retryStatus} compactionMessage={session.compactionMessage}
           terminatedTurns={session.terminatedTurns} connected={session.connected}
           modal={session.modal} onPermissionResponse={handlePermissionResponse}
           onQuestionResponse={handleQuestionResponse}
