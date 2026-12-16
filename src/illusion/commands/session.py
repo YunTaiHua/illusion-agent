@@ -96,7 +96,8 @@ async def context_handler(args: str, context: CommandContext) -> CommandResult:
                 trigger=f"{context_usage.trigger_tokens:,}",
                 pct=trigger_pct,
             ))
-        if context_usage.total_tokens > 0:
+        # 有真实用量时只展示实测分项；压缩后锚点失效才展示估算组成
+        if context_usage.confidence == "estimated":
             lines.append(t(
                 "context_breakdown_line",
                 system=f"{context_usage.system_tokens:,}",

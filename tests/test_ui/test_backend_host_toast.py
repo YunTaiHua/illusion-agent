@@ -14,6 +14,8 @@ def _make_host() -> ReactBackendHost:
     """绕过完整初始化，只保留事件渲染所需的最小状态。"""
     host = ReactBackendHost.__new__(ReactBackendHost)
     host._emit = AsyncMock()
+    # 无 bundle 时压缩完成事件只发 toast，不推送状态快照
+    host._bundle = None
     return host
 
 

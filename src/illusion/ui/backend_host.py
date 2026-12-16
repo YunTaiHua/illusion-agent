@@ -852,6 +852,10 @@ class ReactBackendHost:
             if isinstance(event, CompactionStatusEvent):
                 for backend_event in compaction_status_events(event):
                     await self._emit(backend_event)
+                if event.stage == "finished" and self._bundle is not None:
+                    # 压缩成功：真实锚点已失效，立即回推状态让 UI 切到估算口径
+                    sync_app_state(self._bundle)
+                    await self._emit(self._status_snapshot())
                 return
             # goal 生命周期事件：结构化转发 + 终端可见提示
             if isinstance(event, GoalStatusEvent):

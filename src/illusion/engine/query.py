@@ -467,6 +467,9 @@ class QueryContext:
     # 本地估算到 provider 用量的校准比例，以及系统提示与工具定义的估算基线。
     estimate_ratio: float = DEFAULT_ESTIMATE_RATIO
     context_baseline_tokens: int = 0
+    # 压缩成功后通知引擎清除真实用量锚点：UI 需要在压缩完成时立即切到估算口径，
+    # 而不是等下一次 API 调用返回新的真实值。
+    on_compacted: Callable[[], None] | None = None
 
     def current_context_tokens(self, messages: list[ConversationMessage]) -> int:
         """当前上下文占用 = 真实锚点 + 校准后的增量估算。
@@ -617,6 +620,8 @@ async def run_query(
             # context_size 判断导致立即重复压缩
             context.last_api_usage = None
             context.last_api_usage_message_count = 0
+            if context.on_compacted is not None:
+                context.on_compacted()
             # 压缩已把历史替换为新列表，之前的微压缩释放量已包含在新估算里。
             context.microcompact_offset = 0
             context.compacted = True

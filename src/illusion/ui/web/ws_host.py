@@ -1218,6 +1218,16 @@ class WebBackendHost:
             if isinstance(event, CompactionStatusEvent):
                 for backend_event in compaction_status_events(event):
                     await self._emit(backend_event, session_id=session_id)
+                if event.stage == "finished":
+                    # 压缩成功：真实锚点已失效，立即回推会话状态让 UI 切到估算口径
+                    sync_app_state(session.bundle)
+                    await self._emit(
+                        BackendEvent(
+                            type="state_snapshot",
+                            state=self._session_state_payload(session),
+                        ),
+                        session_id=session_id,
+                    )
                 return
             # goal 轮次生命周期：结构化事件（web 端 toast 呈现，不进转录）。
             # 附带后端本地化的 message：toast 文案完全由后端 i18n 生成，

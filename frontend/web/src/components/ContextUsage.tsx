@@ -105,6 +105,8 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
   const title = capacity > 0 ? `${windowLabel}: ${percent.toFixed(1)}% (${summary})` : windowLabel;
   const cacheRead = Number(status.context_cache_read ?? 0);
   const trigger = Number(status.context_trigger ?? 0);
+  // 有真实用量时只展示实测分项；压缩后锚点失效，才展示本地估算组成
+  const hasMeasured = (status.context_confidence ?? 'measured') !== 'estimated';
   const breakdown = status.context_breakdown;
   const mediaCount = Number(status.context_media_count ?? 0);
   const mediaBytes = Number(status.context_media_bytes ?? 0);
@@ -208,10 +210,15 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
               <span>{triggerPct.toFixed(1)}%</span>
             </div>
           )}
-          {breakdown && (
-            <div className="mt-2 border-t border-border-light pt-2">
-              <h3 className="font-semibold text-content-primary mb-1">{t(lang, 'contextBreakdown')}</h3>
-              <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 [&>dd]:text-right [&>dd]:text-content-primary">
+          {hasMeasured ? (
+            /* 有实测数据：只展示真实输入/输出/缓存分项 */
+            <TokenBreakdown lang={lang} cached={cacheRead + Number(status.context_cache_creation ?? 0)}
+              input={Number(status.context_input ?? 0)} output={Number(status.context_output ?? 0)} cacheRead={cacheRead} />
+          ) : breakdown ? (
+            /* 压缩后或无实测数据：展示本地估算的上下文组成 */
+            <div className="mt-2 border-t border-border-light pt-3">
+              <h3 className="font-semibold text-content-primary mb-2">{t(lang, 'contextBreakdown')}</h3>
+              <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 [&>dd]:text-right [&>dd]:text-content-primary">
                 <dt>{t(lang, 'contextBreakdownSystem')}</dt>
                 <dd>{formatTokens(Number(breakdown.system ?? 0))}</dd>
                 <dt>{t(lang, 'contextBreakdownTools')}</dt>
@@ -226,9 +233,7 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
                 )}
               </dl>
             </div>
-          )}
-          <TokenBreakdown lang={lang} cached={cacheRead + Number(status.context_cache_creation ?? 0)}
-            input={Number(status.context_input ?? 0)} output={Number(status.context_output ?? 0)} cacheRead={cacheRead} />
+          ) : null}
           <TokenBreakdown lang={lang} cached={Number(status.cache_read_input_tokens ?? 0) + Number(status.cache_creation_input_tokens ?? 0)}
             input={Number(status.input_tokens ?? 0)} output={Number(status.output_tokens ?? 0)} />
         </div>,

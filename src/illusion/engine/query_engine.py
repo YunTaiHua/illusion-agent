@@ -1148,6 +1148,7 @@ class QueryEngine:
                 self._system_tools_tokens()
                 + (estimate_tokens(self._system_prompt) if self._system_prompt else 0)
             ),
+            on_compacted=self.invalidate_last_api_usage,
             on_before_tool_execute=self.on_before_tool_execute,
             on_cwd_changed=self._on_execution_directory_changed,
             file_state_cache=self._file_state_cache,
