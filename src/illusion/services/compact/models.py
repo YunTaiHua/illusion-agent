@@ -28,3 +28,11 @@ class TokenWarningState:
     estimated_tokens: int = 0
     threshold: int = 0
     context_window: int = 0
+
+
+class CompactionNoProgressError(Exception):
+    """压缩没有产生有效结果。
+
+    三种情况：没有可摘要的历史、摘要为空或与历史无关、压缩后占用未下降。
+    调用方应把它当作一次失败计数，而不是“压缩成功”。
+    """

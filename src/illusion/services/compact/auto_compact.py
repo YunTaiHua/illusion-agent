@@ -19,7 +19,7 @@ from illusion.services.compact.microcompact import (
     microcompact_messages,
     strip_images_from_messages,
 )
-from illusion.services.compact.models import AutoCompactState
+from illusion.services.compact.models import AutoCompactState, CompactionNoProgressError
 from illusion.services.compact.token_utils import should_autocompact
 
 log = logging.getLogger(__name__)
@@ -60,6 +60,9 @@ async def reactive_compact(
             suppress_follow_up=True,
         )
         return result, True
+    except CompactionNoProgressError as exc:
+        log.warning("Reactive compact made no progress: %s", exc)
+        return messages, False
     except IllusionAgentApiError as exc:
         log.error("Reactive compact failed: %s", exc)
         return messages, False
@@ -112,6 +115,15 @@ async def auto_compact_if_needed(
         state.consecutive_failures = 0
         state.warning_suppressed = True
         return result, True
+    except CompactionNoProgressError as exc:
+        state.consecutive_failures += 1
+        log.warning(
+            "Auto-compact made no progress (attempt %d/%d): %s",
+            state.consecutive_failures,
+            MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+            exc,
+        )
+        return messages, False
     except IllusionAgentApiError as exc:
         state.consecutive_failures += 1
         log.error(

@@ -50,11 +50,17 @@ from illusion.services.compact.message_ops import (
     _find_safe_split_index,  # noqa: F401
     _remove_orphaned_tool_results,  # noqa: F401
     create_compact_boundary_marker,
+    drop_stale_compact_markers,
     get_messages_after_compact_boundary,
     is_compact_boundary_marker,
+    is_compact_summary_message,
 )
 from illusion.services.compact.microcompact import microcompact_messages, strip_images_from_messages
-from illusion.services.compact.models import AutoCompactState, TokenWarningState
+from illusion.services.compact.models import (
+    AutoCompactState,
+    CompactionNoProgressError,
+    TokenWarningState,
+)
 from illusion.services.compact.token_utils import (
     calculate_token_warning_state,
     estimate_conversation_tokens,
@@ -79,6 +85,7 @@ __all__ = [
     "TOKEN_ESTIMATION_PADDING",
     "WARNING_THRESHOLD_BUFFER_TOKENS",
     "AutoCompactState",
+    "CompactionNoProgressError",
     "TokenWarningState",
     "auto_compact_if_needed",
     "build_compact_summary_message",
@@ -86,6 +93,7 @@ __all__ = [
     "compact_conversation",
     "compact_messages",
     "create_compact_boundary_marker",
+    "drop_stale_compact_markers",
     "estimate_conversation_tokens",
     "estimate_message_tokens",
     "format_compact_summary",
@@ -94,6 +102,7 @@ __all__ = [
     "get_context_window",
     "get_messages_after_compact_boundary",
     "is_compact_boundary_marker",
+    "is_compact_summary_message",
     "microcompact_messages",
     "reactive_compact",
     "should_autocompact",

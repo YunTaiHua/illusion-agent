@@ -780,7 +780,7 @@ async def test_render_command_result_no_usage_when_none(tmp_path: Path):
 
     emitted: list[tuple[str, str]] = []
 
-    async def _emitter(message: str, result_type: str) -> None:
+    async def _emitter(message: str, result_type: str, _suppress_toast: bool = False) -> None:
         emitted.append((message, result_type))
 
     async def _print_system(message: str) -> None:

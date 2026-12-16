@@ -18,14 +18,17 @@ from illusion.services.compact.constants import (
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
     MAX_PTL_RETRIES,
 )
+from illusion.services.compact.guards import has_meaningful_saving, summary_covers_history
 from illusion.services.compact.message_ops import (
     _ensure_message_alternation,
     _find_safe_split_index,
     _group_messages_by_turn,
     _remove_orphaned_tool_results,
     create_compact_boundary_marker,
+    drop_stale_compact_markers,
 )
 from illusion.services.compact.microcompact import microcompact_messages, strip_images_from_messages
+from illusion.services.compact.models import CompactionNoProgressError
 from illusion.services.compact.token_utils import estimate_message_tokens
 
 log = logging.getLogger(__name__)
@@ -45,7 +48,7 @@ async def compact_conversation(
     from illusion.api.client import ApiMessageCompleteEvent, ApiMessageRequest
 
     if len(messages) <= preserve_recent:
-        return list(messages)
+        return messages
 
     messages, _ = microcompact_messages(messages, keep_recent=DEFAULT_KEEP_RECENT)
     messages = strip_images_from_messages(messages)
@@ -54,8 +57,12 @@ async def compact_conversation(
     log.info("Compacting conversation: %d messages, ~%d tokens", len(messages), pre_compact_tokens)
 
     split_index = _find_safe_split_index(messages, preserve_recent)
+    if split_index <= 0:
+        raise CompactionNoProgressError("no summarizable history before the preserved window")
     older = messages[:split_index]
     newer = messages[split_index:]
+    if not any(msg.role == "assistant" for msg in older):
+        raise CompactionNoProgressError("history to summarize contains no assistant messages")
 
     compact_prompt = get_compact_prompt(custom_instructions)
     compact_messages_list = list(older) + [ConversationMessage.from_user_text(compact_prompt)]
@@ -97,9 +104,10 @@ async def compact_conversation(
             else:
                 raise
 
-    if not summary_text:
-        log.warning("Compact summary was empty — returning original messages")
-        return messages
+    if not summary_text.strip():
+        raise CompactionNoProgressError("summary is empty")
+    if not summary_covers_history(summary_text, older):
+        raise CompactionNoProgressError("summary does not reference any summarized history")
 
     summary_content = build_compact_summary_message(
         summary_text,
@@ -109,11 +117,18 @@ async def compact_conversation(
     summary_msg = ConversationMessage.from_user_text(summary_content)
     boundary_marker = create_compact_boundary_marker()
 
-    result = [summary_msg, boundary_marker, *newer]
+    # 保留段可能夹带旧的摘要与边界：本次摘要已覆盖它们的内容，继续保留会让摘要
+    # 逐次累积成历史里的主要占用。
+    result = [summary_msg, boundary_marker, *drop_stale_compact_markers(newer)]
     result = _remove_orphaned_tool_results(result)
     result = _ensure_message_alternation(result)
 
     post_compact_tokens = estimate_message_tokens(result)
+    if not has_meaningful_saving(pre_compact_tokens, post_compact_tokens):
+        raise CompactionNoProgressError(
+            f"compaction did not reduce context (~{pre_compact_tokens} -> ~{post_compact_tokens} tokens)"
+        )
+
     log.info(
         "Compaction done: %d -> %d messages, ~%d -> ~%d tokens (saved ~%d)",
         len(messages), len(result),

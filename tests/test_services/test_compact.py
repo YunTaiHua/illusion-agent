@@ -408,3 +408,194 @@ def test_reactive_compact_strip_media_for_payload_too_large():
                 inner = [inner]
             for piece in inner:
                 assert not isinstance(piece, MediaBlock)
+
+
+def _assert_no_orphaned_results(messages: list[ConversationMessage]) -> None:
+    """断言给定消息段内的 tool_result 都有对应 tool_use。"""
+    use_ids = {
+        block.id
+        for msg in messages
+        if msg.role == "assistant"
+        for block in msg.content
+        if isinstance(block, ToolUseBlock)
+    }
+    result_ids = {
+        block.tool_use_id
+        for msg in messages
+        if msg.role == "user"
+        for block in msg.content
+        if isinstance(block, ToolResultBlock)
+    }
+    assert result_ids <= use_ids, f"Orphaned tool_results: {result_ids - use_ids}"
+
+
+def _fake_api_client(summary_text: str):
+    """构造只返回指定摘要的流式客户端。"""
+    from illusion.api.client import ApiMessageCompleteEvent
+
+    async def fake_stream(_request):
+        yield ApiMessageCompleteEvent(
+            message=ConversationMessage(role="assistant", content=[TextBlock(text=summary_text)]),
+            usage=None,
+            stop_reason="end_turn",
+        )
+
+    class _Client:
+        def stream_message(self, _request):
+            return fake_stream(_request)
+
+    return _Client()
+
+
+def _build_long_history(filler: int = 6) -> list[ConversationMessage]:
+    """构造含可摘要前缀与保留尾段的会话。"""
+    messages = [
+        ConversationMessage.from_user_text("fix E:/PyCode/demo/src/app.py"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="reading the file")]),
+        ConversationMessage.from_user_text("also check the tests"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="will do")]),
+    ]
+    for index in range(filler):
+        if index % 2 == 0:
+            messages.append(ConversationMessage.from_user_text(f"follow-up {index}"))
+        else:
+            messages.append(ConversationMessage(role="assistant", content=[TextBlock(text=f"ack {index}")]))
+    return messages
+
+
+def test_safe_split_keeps_tool_pairs_inside_tail_window():
+    """尾部窗口自带的完整工具对不应让分割退化为 0。"""
+    from illusion.services.compact import _find_safe_split_index
+
+    messages = [
+        ConversationMessage.from_user_text("q1"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="a1")]),
+        ConversationMessage.from_user_text("q2"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="a2")]),
+        ConversationMessage(
+            role="assistant",
+            content=[ToolUseBlock(id="t1", name="read_file", input={"path": "/a.py"})],
+        ),
+        ConversationMessage(
+            role="user",
+            content=[ToolResultBlock(tool_use_id="t1", content="r1", is_error=False)],
+        ),
+        ConversationMessage(
+            role="assistant",
+            content=[ToolUseBlock(id="t2", name="read_file", input={"path": "/b.py"})],
+        ),
+        ConversationMessage(
+            role="user",
+            content=[ToolResultBlock(tool_use_id="t2", content="r2", is_error=False)],
+        ),
+        ConversationMessage(role="assistant", content=[TextBlock(text="done")]),
+        ConversationMessage.from_user_text("q3"),
+    ]
+
+    split = _find_safe_split_index(messages, preserve_recent=6)
+    assert split == len(messages) - 6
+    _assert_no_orphaned_results(messages[split:])
+
+
+def test_safe_split_ignores_orphaned_tool_result():
+    """找不到 tool_use 的孤立结果不应让分割退化为 0。"""
+    from illusion.services.compact import _find_safe_split_index
+
+    messages = [
+        ConversationMessage.from_user_text("q1"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="a1")]),
+        ConversationMessage.from_user_text("q2"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="a2")]),
+        ConversationMessage(
+            role="user",
+            content=[ToolResultBlock(tool_use_id="ghost", content="orphan", is_error=False)],
+        ),
+        ConversationMessage(role="assistant", content=[TextBlock(text="a3")]),
+        ConversationMessage.from_user_text("q3"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="a4")]),
+    ]
+
+    split = _find_safe_split_index(messages, preserve_recent=4)
+    assert split == len(messages) - 4
+
+
+def test_drop_stale_compact_markers():
+    """保留段里的旧摘要与旧边界会被移除。"""
+    from illusion.services.compact import drop_stale_compact_markers
+
+    summary = ConversationMessage.from_user_text(
+        "本会话从之前超出上下文限制的对话继续。以下摘要涵盖对话的早期部分。"
+    )
+    kept = ConversationMessage.from_user_text("keep me")
+    result = drop_stale_compact_markers([summary, create_compact_boundary_marker(), kept])
+    assert result == [kept]
+
+
+def test_summary_coverage_requires_history_anchor():
+    """摘要必须命中历史中的锚点，空转描述会被拒绝。"""
+    from illusion.services.compact.guards import summary_covers_history
+
+    older = [ConversationMessage.from_user_text("fix E:/PyCode/demo/src/app.py please")]
+    assert summary_covers_history("Updated E:/PyCode/demo/src/app.py", older) is True
+    assert summary_covers_history("No substantive task was requested.", older) is False
+
+
+def test_compact_conversation_returns_same_list_when_too_short():
+    """历史不足以分割时原样返回，不调用模型。"""
+    import asyncio
+
+    from illusion.services.compact import compact_conversation
+
+    class _UntouchableClient:
+        def stream_message(self, _request):
+            raise AssertionError("api client must not be called")
+
+    messages = [
+        ConversationMessage.from_user_text("a"),
+        ConversationMessage(role="assistant", content=[TextBlock(text="b")]),
+    ]
+    result = asyncio.run(compact_conversation(
+        messages,
+        api_client=_UntouchableClient(),
+        model="test-model",
+        preserve_recent=6,
+    ))
+    assert result is messages
+
+
+def test_compact_conversation_rejects_unrelated_summary():
+    """摘要与历史无关时按失败处理，不替换历史。"""
+    import asyncio
+
+    import pytest
+
+    from illusion.services.compact import CompactionNoProgressError, compact_conversation
+
+    messages = _build_long_history()
+    with pytest.raises(CompactionNoProgressError):
+        asyncio.run(compact_conversation(
+            messages,
+            api_client=_fake_api_client("No substantive task was requested in this conversation."),
+            model="test-model",
+            preserve_recent=6,
+        ))
+
+
+def test_compact_conversation_rejects_summary_larger_than_history():
+    """摘要没有降低占用时按失败处理，不写入历史。"""
+    import asyncio
+
+    import pytest
+
+    from illusion.services.compact import CompactionNoProgressError, compact_conversation
+
+    messages = _build_long_history()
+    oversized = "E:/PyCode/demo/src/app.py " + "x" * 6000
+    with pytest.raises(CompactionNoProgressError):
+        asyncio.run(compact_conversation(
+            messages,
+            api_client=_fake_api_client(oversized),
+            model="test-model",
+            preserve_recent=6,
+        ))
+

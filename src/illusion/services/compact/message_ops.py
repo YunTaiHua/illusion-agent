@@ -49,26 +49,45 @@ def _find_safe_split_index(
 
     split = n - preserve_recent
 
-    newer_tool_result_ids: set[str] = set()
+    # 尾部窗口自身携带的 tool_use 与对应结果同处保留区，无需向前回退；只把
+    # “tool_use 落在待摘要区”的结果当作需要回退的约束。遗漏这一步时，窗口内部的
+    # tool_use 永远匹配不到，函数会退化成 0（整段历史都不压缩）。
+    newer_tool_use_ids: set[str] = set()
+    for msg in messages[split:]:
+        if msg.role == "assistant":
+            for block in msg.content:
+                if isinstance(block, ToolUseBlock):
+                    newer_tool_use_ids.add(block.id)
+
+    pending_result_ids: set[str] = set()
     for msg in messages[split:]:
         if msg.role == "user":
             for block in msg.content:
-                if isinstance(block, ToolResultBlock):
-                    newer_tool_result_ids.add(block.tool_use_id)
+                if (
+                    isinstance(block, ToolResultBlock)
+                    and block.tool_use_id not in newer_tool_use_ids
+                ):
+                    pending_result_ids.add(block.tool_use_id)
 
-    if not newer_tool_result_ids:
+    if not pending_result_ids:
         return split
 
     for i in range(split - 1, -1, -1):
         msg = messages[i]
         if msg.role == "assistant":
             for block in msg.content:
-                if isinstance(block, ToolUseBlock) and block.id in newer_tool_result_ids:
-                    newer_tool_result_ids.discard(block.id)
-                    if not newer_tool_result_ids:
+                if isinstance(block, ToolUseBlock) and block.id in pending_result_ids:
+                    pending_result_ids.discard(block.id)
+                    if not pending_result_ids:
                         return i
 
-    return 0
+    # 找不到对应 tool_use 的结果属于孤立块，交给 _remove_orphaned_tool_results 清理；
+    # 不能因为个别孤立块放弃整段压缩。
+    log.warning(
+        "Cannot locate tool_use for %d tool_result(s); compressing up to the window boundary",
+        len(pending_result_ids),
+    )
+    return split
 
 
 def _remove_orphaned_tool_results(
@@ -183,3 +202,37 @@ def get_messages_after_compact_boundary(
     if last_boundary >= 0:
         return messages[last_boundary + 1:]
     return messages
+
+
+# 摘要消息的语言前缀。会话语言可能在两次压缩之间切换，固定识别两种既有前缀，
+# 不依赖当前 UI 语言。
+_SUMMARY_PREFIXES = (
+    "本会话从之前超出上下文限制",
+    "This session is being continued from a previous conversation",
+)
+
+
+def is_compact_summary_message(msg: ConversationMessage) -> bool:
+    """检查消息是否为压缩摘要（替换旧历史的那条用户消息）。"""
+    if msg.role != "user" or not msg.content:
+        return False
+    first = msg.content[0]
+    if not isinstance(first, TextBlock):
+        return False
+    text = first.text.lstrip()
+    return any(text.startswith(prefix) for prefix in _SUMMARY_PREFIXES)
+
+
+def drop_stale_compact_markers(
+    messages: list[ConversationMessage],
+) -> list[ConversationMessage]:
+    """移除待保留段中的旧摘要与旧边界，避免一次压缩后出现多条摘要。
+
+    新摘要已经覆盖这些消息的内容；保留段若残留旧摘要或旧边界，下次压缩会把
+    “摘要的摘要”当作素材，摘要数量与占用会持续累积。
+    """
+    return [
+        msg
+        for msg in messages
+        if not is_compact_boundary_marker(msg) and not is_compact_summary_message(msg)
+    ]

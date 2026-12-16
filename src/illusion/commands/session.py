@@ -111,7 +111,11 @@ async def context_handler(args: str, context: CommandContext) -> CommandResult:
 
 async def compact_handler(args: str, context: CommandContext) -> CommandResult:
     """压缩对话历史"""
-    from illusion.services.compact import compact_conversation, compact_messages
+    from illusion.services.compact import (
+        CompactionNoProgressError,
+        compact_conversation,
+        compact_messages,
+    )
 
     preserve_recent = 6
     custom_instructions: str | None = None
@@ -142,7 +146,14 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
             custom_instructions=custom_instructions,
             suppress_follow_up=False,
         )
-    except (IllusionAgentApiError, OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (
+        CompactionNoProgressError,
+        IllusionAgentApiError,
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+    ) as exc:
         import logging
         logging.getLogger(__name__).warning("LLM compact failed, falling back to simple compact: %s", exc)
         compacted = compact_messages(context.engine.messages, preserve_recent=preserve_recent)

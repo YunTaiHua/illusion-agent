@@ -270,6 +270,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     "compact_network_error": {"zh-CN": "网络错误：{error}。请检查网络连接后重试。", "en-US": "Network error: {error}. Check your internet connection and try again."},
     "compact_api_error": {"zh-CN": "API 错误：{error}", "en-US": "API error: {error}"},
     "compact_result": {"zh-CN": "已压缩对话：{before} → {after} 条消息（节省 ~{saved} tokens）。", "en-US": "Compacted conversation from {before} to {after} messages (saved ~{saved} tokens)."},
+    "compact_no_progress": {"zh-CN": "上下文无需压缩，或压缩未产生有效结果；历史保持不变。", "en-US": "Context does not need compaction, or compaction made no progress; history is unchanged."},
     "compact_summary_prefix": {"zh-CN": "本会话从之前超出上下文限制的对话继续。以下摘要涵盖对话的早期部分。", "en-US": "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."},
     "compact_recent_preserved": {"zh-CN": "最近的消息已原样保留。", "en-US": "Recent messages are preserved verbatim."},
     "compact_suppress_followup": {"zh-CN": "\n从上次中断处继续对话，不要向用户提问。直接继续 — 不要确认摘要，不要复述进展，不要以「我继续」等开头。像中断从未发生一样继续上次的任务。", "en-US": "\nContinue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. Pick up the last task as if the break never happened."},
