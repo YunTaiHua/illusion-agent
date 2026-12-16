@@ -45,6 +45,7 @@ from illusion.services.compact.constants import (
     TIME_BASED_MC_CLEARED_MESSAGE,
     WARNING_THRESHOLD_BUFFER_TOKENS,
 )
+from illusion.services.compact.media_budget import enforce_media_budget, estimate_media_tokens
 from illusion.services.compact.message_ops import (
     _ensure_message_alternation,  # noqa: F401
     _find_safe_split_index,  # noqa: F401
@@ -95,7 +96,9 @@ __all__ = [
     "compact_messages",
     "create_compact_boundary_marker",
     "drop_stale_compact_markers",
+    "enforce_media_budget",
     "estimate_conversation_tokens",
+    "estimate_media_tokens",
     "estimate_message_tokens",
     "format_compact_summary",
     "get_autocompact_threshold",

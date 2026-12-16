@@ -203,7 +203,11 @@ def _build_tool_result_content(
         file_path=metadata.get("media_path", ""),
         media_type=metadata.get("media_type", "application/octet-stream"),
         data=metadata.get("media_data", ""),
-        metadata={"size": metadata.get("media_size", 0)},
+        metadata={
+            "size": metadata.get("media_size", 0),
+            "width": metadata.get("media_width", 0),
+            "height": metadata.get("media_height", 0),
+        },
     )
     return [TextBlock(text=output), media_block]
 

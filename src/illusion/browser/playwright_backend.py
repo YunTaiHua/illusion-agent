@@ -673,14 +673,21 @@ class PlaywrightBackend(BrowserBackend):
     # ------------------------------------------------------------------
     # 观察
     # ------------------------------------------------------------------
-    async def _cdp_screenshot(self, page: Any, *, full_page: bool, timeout_ms: int) -> bytes:
+    async def _cdp_screenshot(
+        self, page: Any, *, full_page: bool, timeout_ms: int
+    ) -> tuple[bytes, int, int]:
         """不经 page.screenshot 直接读取已合成画面（不等待字体/布局）。
 
         page.screenshot 会等字体加载完成；页面资源被挂住（慢脚本/慢字体）时
         它一直等到超时——而画面其实早已可见。整页改用 CDP clip 覆盖内容
         尺寸，也不再临时改视口（改视口会打乱后续坐标点击）。
+
+        Returns:
+            (图像字节, 像素宽度, 像素高度)
         """
         cdp = None
+        width = 0
+        height = 0
         try:
             cdp = await asyncio.wait_for(
                 page.context.new_cdp_session(page), timeout=ACTION_TIMEOUT_MS / 1000,
@@ -693,20 +700,22 @@ class PlaywrightBackend(BrowserBackend):
                     cdp.send("Page.getLayoutMetrics"), timeout=ACTION_TIMEOUT_MS / 1000,
                 )
                 box = metrics.get("cssContentSize") or metrics.get("contentSize") or {}
-                width = float(box.get("width") or 0)
-                height = float(box.get("height") or 0)
+                width = int(float(box.get("width") or 0))
+                height = int(float(box.get("height") or 0))
                 if width <= 0 or height <= 0:
                     raise BrowserCommandError(
                         "Screenshot failed: the page has no rendered content to capture"
                     )
                 params["clip"] = {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+            else:
+                width, height = self._viewport
             result = await asyncio.wait_for(
                 cdp.send("Page.captureScreenshot", params), timeout=timeout_ms / 1000,
             )
             data = str(result.get("data") or "")
             if not data:
                 raise BrowserCommandError("Screenshot failed: the browser returned an empty frame")
-            return base64.b64decode(data)
+            return base64.b64decode(data), width, height
         except asyncio.TimeoutError as exc:
             raise BrowserCommandError(
                 f"Screenshot failed: no composited frame within {timeout_ms}ms"
@@ -721,7 +730,7 @@ class PlaywrightBackend(BrowserBackend):
     async def screenshot(self, tab_id: str, full_page: bool = False) -> ScreenshotData:
         page = self._page(tab_id)
         try:
-            data = await self._cdp_screenshot(
+            data, width, height = await self._cdp_screenshot(
                 page, full_page=full_page,
                 timeout_ms=FULLPAGE_TIMEOUT_MS if full_page else SCREENSHOT_TIMEOUT_MS,
             )
@@ -729,7 +738,7 @@ class PlaywrightBackend(BrowserBackend):
             raise
         except Exception as exc:
             raise BrowserCommandError(f"Screenshot failed: {exc}") from exc
-        return ScreenshotData(data=data, mime="image/jpeg")
+        return ScreenshotData(data=data, mime="image/jpeg", width=width, height=height)
 
     async def capture_panel_frame(self, tab_id: str) -> ScreenshotData | None:
         """右栏可视化取帧：页面仍在加载时也直接读回已合成画面。
@@ -739,13 +748,13 @@ class PlaywrightBackend(BrowserBackend):
         """
         page = self._page(tab_id)
         try:
-            data = await self._cdp_screenshot(
+            data, width, height = await self._cdp_screenshot(
                 page, full_page=False, timeout_ms=ACTION_TIMEOUT_MS,
             )
         except Exception:
             logger.debug("[browser] panel capture not ready", exc_info=True)
             return None
-        return ScreenshotData(data=data, mime="image/jpeg")
+        return ScreenshotData(data=data, mime="image/jpeg", width=width, height=height)
 
     async def snapshot(self, tab_id: str) -> dict[str, object]:
         from illusion.browser.snapshot import SNAPSHOT_SCRIPT

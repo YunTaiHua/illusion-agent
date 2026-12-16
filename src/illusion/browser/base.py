@@ -109,10 +109,14 @@ class ScreenshotData:
     Attributes:
         data: JPEG 编码的图像字节
         mime: MIME 类型（image/jpeg）
+        width: 图像像素宽度（0 表示未知，供 token 估算与媒体预算使用）
+        height: 图像像素高度（0 表示未知）
     """
 
     data: bytes
     mime: str = "image/jpeg"
+    width: int = 0
+    height: int = 0
 
 
 @dataclass

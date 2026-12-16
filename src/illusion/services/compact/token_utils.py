@@ -24,6 +24,7 @@ from illusion.services.compact.constants import (
     MICROCOMPACT_THRESHOLD_RATIO,
     WARNING_THRESHOLD_BUFFER_TOKENS,
 )
+from illusion.services.compact.media_budget import estimate_media_tokens
 from illusion.services.compact.models import AutoCompactState, TokenWarningState
 from illusion.services.token_estimation import estimate_tokens
 
@@ -49,7 +50,7 @@ def estimate_message_tokens(messages: list[ConversationMessage]) -> int:
                         if isinstance(inner, TextBlock):
                             total += estimate_tokens(inner.text)
                         elif isinstance(inner, MediaBlock):
-                            total += 2000
+                            total += estimate_media_tokens(inner)
             elif isinstance(block, ToolUseBlock):
                 total += estimate_tokens(block.name)
                 total += estimate_tokens(str(block.input))
@@ -58,7 +59,7 @@ def estimate_message_tokens(messages: list[ConversationMessage]) -> int:
                 if block.signature:
                     total += estimate_tokens(block.signature)
             elif isinstance(block, MediaBlock):
-                total += 2000
+                total += estimate_media_tokens(block)
     return total
 
 

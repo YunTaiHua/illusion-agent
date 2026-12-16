@@ -19,8 +19,10 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -84,10 +86,18 @@ def _error(exc: Exception) -> ToolResult:
     return ToolResult(output=message, is_error=True)
 
 
-def _media_metadata(data: bytes, mime: str, tab_id: str | None = None) -> dict[str, Any]:
+def _media_metadata(
+    data: bytes,
+    mime: str,
+    tab_id: str | None = None,
+    *,
+    width: int = 0,
+    height: int = 0,
+) -> dict[str, Any]:
     """把截图打包为工具结果媒体元数据（进模型上下文 + 前端展示）。
 
     tab_id 随帧下发：多 tab 并存时前端按 tab 过滤画面帧，避免截图串帧。
+    宽高用于按像素面积估算图片 token；缺失时由字节数兜底。
     """
     meta: dict[str, Any] = {
         "media_category": "image",
@@ -95,10 +105,45 @@ def _media_metadata(data: bytes, mime: str, tab_id: str | None = None) -> dict[s
         "media_data": base64.b64encode(data).decode("ascii"),
         "media_path": "",
         "media_size": len(data),
+        "media_width": width,
+        "media_height": height,
     }
     if tab_id:
         meta["tab_id"] = tab_id
     return meta
+
+
+def _persist_media(
+    data: bytes,
+    mime: str,
+    context: ToolExecutionContext,
+    *,
+    root: Path | None = None,
+) -> Path | None:
+    """把截图写入会话媒体目录，供压缩后按路径恢复。
+
+    写入失败只影响恢复能力，不能影响截图本身；失败时返回 None 并保持空路径。
+    root 仅供测试覆盖存储根目录。
+    """
+    session_id = _safe_segment(str(context.metadata.get("session_id") or "default"))
+    tool_use_id = _safe_segment(str(context.metadata.get("tool_use_id") or uuid4().hex))
+    suffix = ".png" if "png" in mime else ".jpg"
+    base = root if root is not None else Path.home() / ".illusion" / "data" / "media"
+    try:
+        directory = base / session_id
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{tool_use_id}{suffix}"
+        path.write_bytes(data)
+        return path
+    except OSError:
+        logger.debug("[browser] media persist failed", exc_info=True)
+        return None
+
+
+def _safe_segment(value: str) -> str:
+    """把会话/工具标识限制为单层安全路径片段。"""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", value).strip("._")
+    return cleaned[:64] or "default"
 
 
 def _tab_line(info: Any) -> str:
@@ -262,10 +307,17 @@ class BrowserScreenshotTool(BaseTool[BrowserScreenshotInput]):
                     await manager.on_frame(manager.last_frame)
                 except Exception:
                     logger.debug("[browser] frame push failed", exc_info=True)
-            return ToolResult(
-                output=f"[screenshot: {tab.url}]",
-                metadata=_media_metadata(shot.data, shot.mime, tab_id=tab.id),
+            metadata = _media_metadata(
+                shot.data,
+                shot.mime,
+                tab_id=tab.id,
+                width=shot.width,
+                height=shot.height,
             )
+            persisted = _persist_media(shot.data, shot.mime, context)
+            if persisted is not None:
+                metadata["media_path"] = str(persisted)
+            return ToolResult(output=f"[screenshot: {tab.url}]", metadata=metadata)
         except BrowserCommandError as exc:
             return _error(exc)
         except Exception as exc:  # noqa: BLE001

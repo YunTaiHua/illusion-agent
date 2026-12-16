@@ -522,6 +522,7 @@ async def run_query(
         AutoCompactState,
         auto_compact_if_needed,
         calculate_token_warning_state,
+        enforce_media_budget,
         get_context_window,
         get_microcompact_threshold,
         microcompact_messages,
@@ -555,6 +556,14 @@ async def run_query(
                 messages.append(ConversationMessage.from_user_text(
                     "\n\n".join(item.notification_xml for item in deferred)
                 ))
+
+        # --- 媒体预算：历史媒体字节超限时剥离最旧的图片 ---------------
+        messages, media_stripped = enforce_media_budget(messages)
+        if media_stripped:
+            logger.info(
+                "Stripped %d old media block(s) to stay within the payload budget",
+                media_stripped,
+            )
 
         # --- 模型请求前微压缩：每步先回收可清理的旧工具结果 ---------------
         if context.current_context_tokens(messages) >= get_microcompact_threshold(context.model):
