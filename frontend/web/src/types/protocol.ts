@@ -985,6 +985,21 @@ export interface WebSessionItem {
   in_memory?: boolean;
   /** 会话实时上下文占用 tokens（可选） */
   context_tokens?: number;
+  /** 自动压缩触发阈值（可选） */
+  context_trigger?: number;
+  /** 用量置信度（可选） */
+  context_confidence?: 'measured' | 'mixed' | 'estimated';
+  /** 上下文分类占用（可选） */
+  context_breakdown?: {
+    system?: number;
+    tools?: number;
+    messages?: number;
+    media?: number;
+  };
+  /** 历史中的媒体数量（可选） */
+  context_media_count?: number;
+  /** 历史中的媒体字节数（可选） */
+  context_media_bytes?: number;
   /** 累积输入 tokens（可选，输入框用量浮层展示） */
   input_tokens?: number;
   /** 累积输出 tokens（可选） */

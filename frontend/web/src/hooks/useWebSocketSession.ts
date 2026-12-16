@@ -85,6 +85,11 @@ const ASSISTANT_DELTA_FLUSH_CHARS = 16;
  */
 const SESSION_STATUS_FIELDS = [
   'context_tokens',
+  'context_trigger',
+  'context_confidence',
+  'context_breakdown',
+  'context_media_count',
+  'context_media_bytes',
   'input_tokens',
   'output_tokens',
   'cache_read_input_tokens',

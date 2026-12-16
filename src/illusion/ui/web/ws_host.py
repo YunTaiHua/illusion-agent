@@ -269,6 +269,11 @@ _SESSION_SCOPED_STATE_KEYS = (
     "context_cache_creation",
     "context_input",
     "context_output",
+    "context_trigger",
+    "context_confidence",
+    "context_breakdown",
+    "context_media_count",
+    "context_media_bytes",
     "input_tokens",
     "output_tokens",
     "cache_read_input_tokens",
@@ -2498,6 +2503,7 @@ class WebBackendHost:
             # 会话级上下文/用量实时数据（供右栏展示，行任务结束时随列表刷新）
             total = sr.engine.total_usage
             last_usage = sr.engine.last_api_usage
+            context_usage = sr.engine.context_usage()
             options.append({
                 "id": sr.session_id,
                 "label": sr.label or ("新会话" if zh else "New session"),
@@ -2511,7 +2517,8 @@ class WebBackendHost:
                 "active": sr.session_id == self._active_session_id,
                 "in_memory": True,
                 "cwd": sr.bundle.cwd,
-                "context_tokens": sr.context_tokens,
+                "context_tokens": context_usage.total_tokens,
+                **context_usage.to_payload(),
                 "input_tokens": total.input_tokens,
                 "output_tokens": total.output_tokens,
                 "cache_read_input_tokens": total.cache_read_input_tokens,
@@ -2544,6 +2551,11 @@ class WebBackendHost:
                 "in_memory": False,
                 "cwd": disk_cwd.get(sid, ""),
                 "context_tokens": 0,
+                "context_trigger": 0,
+                "context_confidence": "estimated",
+                "context_breakdown": None,
+                "context_media_count": 0,
+                "context_media_bytes": 0,
             })
         await self._emit(BackendEvent(
             type="web_sessions",
