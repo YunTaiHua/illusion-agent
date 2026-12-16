@@ -21,6 +21,7 @@ from illusion.services.compact.constants import (
     MANUAL_COMPACT_BUFFER_TOKENS,
     MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
+    MICROCOMPACT_THRESHOLD_RATIO,
     TOKEN_ESTIMATION_PADDING,
     WARNING_THRESHOLD_BUFFER_TOKENS,
 )
@@ -86,6 +87,15 @@ def get_autocompact_threshold(model: str) -> int:
     return effective - AUTOCOMPACT_BUFFER_TOKENS
 
 
+def get_microcompact_threshold(model: str) -> int:
+    """计算触发微压缩的 Token 数量阈值。
+
+    微压缩在自动压缩之前运行，先回收廉价可清理的工具结果，避免直接进入
+    LLM 摘要。
+    """
+    return int(get_autocompact_threshold(model) * MICROCOMPACT_THRESHOLD_RATIO)
+
+
 def calculate_token_warning_state(
     messages: list[ConversationMessage],
     model: str,
@@ -144,6 +154,8 @@ def should_autocompact(
         state: 自动压缩状态
         context_tokens: 外部提供的上下文占用（真实值），None 时回退到本地估算
     """
+    if state.auto_compact_suspended:
+        return False
     if state.consecutive_failures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES:
         return False
     token_count = (

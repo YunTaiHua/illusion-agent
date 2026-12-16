@@ -459,6 +459,9 @@ class QueryContext:
     # 提示缓存路由键（通常为会话 ID）：仅 Kimi（Moonshot）消费该字段，
     # 稳定同一会话的前缀缓存命中
     prompt_cache_key: str | None = None
+    # 本次查询中微压缩已释放的 token。清理发生在最近一次 API 调用之前的消息里，
+    # 增量估算看不到这部分收益，需要从占用中扣除，否则同一轮会立即再次触发压缩。
+    microcompact_offset: int = 0
 
     def current_context_tokens(self, messages: list[ConversationMessage]) -> int:
         """当前上下文估算 = 最后一次 API 调用的真实 context_size + 新增消息估算。
@@ -475,13 +478,15 @@ class QueryContext:
         """
         if self.last_api_usage is not None:
             new_messages = messages[self.last_api_usage_message_count:]
-            if new_messages:
-                return (
-                    self.last_api_usage.context_size
-                    + estimate_conversation_tokens(new_messages)
-                )
-            return self.last_api_usage.context_size
-        return estimate_conversation_tokens(messages)
+            total = (
+                self.last_api_usage.context_size
+                + estimate_conversation_tokens(new_messages)
+                if new_messages
+                else self.last_api_usage.context_size
+            )
+        else:
+            total = estimate_conversation_tokens(messages)
+        return max(0, total - self.microcompact_offset)
 
 
 async def run_query(
@@ -518,11 +523,15 @@ async def run_query(
         AutoCompactState,
         auto_compact_if_needed,
         calculate_token_warning_state,
+        get_microcompact_threshold,
+        microcompact_messages,
         reactive_compact,
     )
 
     # 使用从 QueryEngine 传入的持久化压缩状态
     compact_state: AutoCompactState = context.compact_state or AutoCompactState()
+    # 新一轮查询（用户输入或自动续跑）给自动压缩一次新的机会。
+    compact_state.auto_compact_suspended = False
 
     # 自动恢复模式：主循环空闲期间后台任务已完成，先 drain 积压通知注入为
     # user 消息，让模型在新一轮开始时就能看到通知并继续处理。
@@ -544,6 +553,13 @@ async def run_query(
                 messages.append(ConversationMessage.from_user_text(
                     "\n\n".join(item.notification_xml for item in deferred)
                 ))
+
+        # --- 模型请求前微压缩：每步先回收可清理的旧工具结果 ---------------
+        if context.current_context_tokens(messages) >= get_microcompact_threshold(context.model):
+            messages, freed = microcompact_messages(messages)
+            if freed:
+                context.microcompact_offset += freed
+                logger.info("Microcompact freed ~%d tokens before model request", freed)
 
         # --- 上下文警告检查 ---------------
         if not compact_state.warning_suppressed:
@@ -574,6 +590,8 @@ async def run_query(
             # context_size 判断导致立即重复压缩
             context.last_api_usage = None
             context.last_api_usage_message_count = 0
+            # 压缩已把历史替换为新列表，之前的微压缩释放量已包含在新估算里。
+            context.microcompact_offset = 0
             context.compacted = True
             context.compacted_message_count = len(messages)
             # 压缩后早期 read 注入的内容已从上下文移除（摘要替代），
@@ -1066,6 +1084,8 @@ async def run_query(
         for ctx in all_hook_ctxs:
             all_results.append(TextBlock(text=_wrap_in_system_reminder(ctx)))
         messages.append(ConversationMessage(role="user", content=all_results))
+        # 记录工具轮推进，供快速回填熔断判断"压缩后很快又满"。
+        compact_state.tool_turns_since_compact += 1
 
         # ------------------------------------------------------------------
         # Mid-turn drain：工具执行后立即检查已完成的后台任务通知

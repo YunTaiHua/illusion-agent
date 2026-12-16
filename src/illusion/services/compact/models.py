@@ -16,6 +16,12 @@ class AutoCompactState:
     consecutive_failures: int = 0
     last_compacted_at_turn: int = 0
     warning_suppressed: bool = False
+    # 上次全压缩之后完成的工具轮数。用于识别"压缩后很快又满"的快速回填。
+    tool_turns_since_compact: int = 0
+    # 连续在少量工具轮内再次压缩的次数。
+    consecutive_rapid_refills: int = 0
+    # 快速回填熔断后暂停自动压缩，直到下一次用户输入。
+    auto_compact_suspended: bool = False
 
 
 @dataclass

@@ -37,6 +37,7 @@ from illusion.services.compact.constants import (
     DEFAULT_GAP_THRESHOLD_MINUTES,
     DEFAULT_KEEP_RECENT,
     DEFAULT_PRESERVE_RECENT,
+    DEFAULT_PRESERVE_TOKENS,
     MANUAL_COMPACT_BUFFER_TOKENS,
     MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
@@ -67,6 +68,7 @@ from illusion.services.compact.token_utils import (
     estimate_message_tokens,
     get_autocompact_threshold,
     get_context_window,
+    get_microcompact_threshold,
     should_autocompact,
 )
 
@@ -77,6 +79,7 @@ __all__ = [
     "DEFAULT_GAP_THRESHOLD_MINUTES",
     "DEFAULT_KEEP_RECENT",
     "DEFAULT_PRESERVE_RECENT",
+    "DEFAULT_PRESERVE_TOKENS",
     "MANUAL_COMPACT_BUFFER_TOKENS",
     "MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES",
     "MAX_OUTPUT_TOKENS_FOR_SUMMARY",
@@ -101,6 +104,7 @@ __all__ = [
     "get_compact_prompt",
     "get_context_window",
     "get_messages_after_compact_boundary",
+    "get_microcompact_threshold",
     "is_compact_boundary_marker",
     "is_compact_summary_message",
     "microcompact_messages",

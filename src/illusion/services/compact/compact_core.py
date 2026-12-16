@@ -15,6 +15,7 @@ from illusion.services.compact.compact_prompt import (
 from illusion.services.compact.constants import (
     DEFAULT_KEEP_RECENT,
     DEFAULT_PRESERVE_RECENT,
+    DEFAULT_PRESERVE_TOKENS,
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
     MAX_PTL_RETRIES,
 )
@@ -22,6 +23,7 @@ from illusion.services.compact.guards import has_meaningful_saving, summary_cove
 from illusion.services.compact.message_ops import (
     _ensure_message_alternation,
     _find_safe_split_index,
+    _find_safe_token_split_index,
     _group_messages_by_turn,
     _remove_orphaned_tool_results,
     create_compact_boundary_marker,
@@ -40,14 +42,19 @@ async def compact_conversation(
     api_client: Any,
     model: str,
     system_prompt: str = "",
-    preserve_recent: int = DEFAULT_PRESERVE_RECENT,
+    preserve_recent: int | None = None,
+    preserve_tokens: int = DEFAULT_PRESERVE_TOKENS,
     custom_instructions: str | None = None,
     suppress_follow_up: bool = True,
 ) -> list[ConversationMessage]:
-    """通过调用 LLM 生成摘要来压缩消息。"""
+    """通过调用 LLM 生成摘要来压缩消息。
+
+    preserve_recent 显式提供时按消息条数保留（手动 /compact N）；否则按
+    preserve_tokens 预算从最新消息向前保留。
+    """
     from illusion.api.client import ApiMessageCompleteEvent, ApiMessageRequest
 
-    if len(messages) <= preserve_recent:
+    if preserve_recent is not None and len(messages) <= preserve_recent:
         return messages
 
     messages, _ = microcompact_messages(messages, keep_recent=DEFAULT_KEEP_RECENT)
@@ -56,7 +63,10 @@ async def compact_conversation(
     pre_compact_tokens = estimate_message_tokens(messages)
     log.info("Compacting conversation: %d messages, ~%d tokens", len(messages), pre_compact_tokens)
 
-    split_index = _find_safe_split_index(messages, preserve_recent)
+    if preserve_recent is not None:
+        split_index = _find_safe_split_index(messages, preserve_recent)
+    else:
+        split_index = _find_safe_token_split_index(messages, preserve_tokens)
     if split_index <= 0:
         raise CompactionNoProgressError("no summarizable history before the preserved window")
     older = messages[:split_index]

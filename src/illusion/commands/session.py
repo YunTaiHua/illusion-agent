@@ -117,7 +117,7 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
         compact_messages,
     )
 
-    preserve_recent = 6
+    preserve_recent: int | None = None
     custom_instructions: str | None = None
 
     if args:
@@ -156,7 +156,13 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
     ) as exc:
         import logging
         logging.getLogger(__name__).warning("LLM compact failed, falling back to simple compact: %s", exc)
-        compacted = compact_messages(context.engine.messages, preserve_recent=preserve_recent)
+        if preserve_recent is None:
+            compacted = compact_messages(context.engine.messages)
+        else:
+            compacted = compact_messages(
+                context.engine.messages,
+                preserve_recent=preserve_recent,
+            )
 
     context.engine.load_messages(compacted)
     # 压缩后清除 last_api_usage：压缩前的真实值已不代表压缩后的上下文，

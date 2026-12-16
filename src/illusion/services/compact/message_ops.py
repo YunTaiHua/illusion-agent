@@ -14,6 +14,7 @@ from illusion.engine.messages import (
     ToolUseBlock,
 )
 from illusion.services.compact.constants import COMPACT_BOUNDARY_PREFIX
+from illusion.services.compact.token_utils import estimate_message_tokens
 
 log = logging.getLogger(__name__)
 
@@ -42,12 +43,43 @@ def _find_safe_split_index(
     messages: list[ConversationMessage],
     preserve_recent: int,
 ) -> int:
-    """找到安全的分割索引，确保 tool_use/tool_result 对不被切断。"""
+    """按保留条数找到安全的分割索引。"""
     n = len(messages)
     if n <= preserve_recent:
         return 0
+    return _adjust_split_for_tool_pairs(messages, n - preserve_recent)
 
-    split = n - preserve_recent
+
+def _find_safe_token_split_index(
+    messages: list[ConversationMessage],
+    preserve_tokens: int,
+) -> int:
+    """按保留 token 预算找到安全的分割索引。
+
+    从最新消息向前累加到预算，至少保留最后一条，再前移到不会切断工具对的位置。
+    """
+    n = len(messages)
+    if n == 0:
+        return 0
+
+    used = 0
+    split = n - 1
+    for index in range(n - 1, -1, -1):
+        used += estimate_message_tokens([messages[index]])
+        split = index
+        if used >= preserve_tokens:
+            break
+    return _adjust_split_for_tool_pairs(messages, split)
+
+
+def _adjust_split_for_tool_pairs(
+    messages: list[ConversationMessage],
+    split: int,
+) -> int:
+    """把分割点前移到不会切断 tool_use/tool_result 配对的位置。"""
+    split = max(0, min(split, len(messages)))
+    if split <= 0:
+        return 0
 
     # 尾部窗口自身携带的 tool_use 与对应结果同处保留区，无需向前回退；只把
     # “tool_use 落在待摘要区”的结果当作需要回退的约束。遗漏这一步时，窗口内部的

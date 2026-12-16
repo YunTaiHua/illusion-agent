@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-# 可压缩的工具列表
+# 可压缩的工具列表。浏览器快照、子代理与技能结果往往一次就是数万字符，
+# 不清理会让窗口被少量历史结果长期占满。
 COMPACTABLE_TOOLS: frozenset[str] = frozenset({
     "read_file",
     "bash",
@@ -14,6 +15,13 @@ COMPACTABLE_TOOLS: frozenset[str] = frozenset({
     "web_fetch",
     "edit_file",
     "write_file",
+    "browser_snapshot",
+    "browser_evaluate",
+    "browser_tabs",
+    "browser_wait",
+    "agent",
+    "skill",
+    "task_output",
 })
 
 # 微压缩清除后的占位符消息
@@ -30,6 +38,20 @@ MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 DEFAULT_KEEP_RECENT = 5
 DEFAULT_GAP_THRESHOLD_MINUTES = 60
 DEFAULT_PRESERVE_RECENT = 6
+
+# 全压缩保留的最近上下文预算。按条数保留会让几条巨型工具结果继续占满窗口，
+# 压缩后很快再次触发。
+DEFAULT_PRESERVE_TOKENS = 15_000
+
+# 微压缩在自动压缩阈值之前触发（按自动阈值比例），并设置最小收益，
+# 避免每步都做无意义的扫描与重写。
+MICROCOMPACT_THRESHOLD_RATIO = 0.9
+DEFAULT_MIN_TOKEN_SAVINGS = 256
+
+# 快速回填熔断：压缩后不足该工具轮数又触发压缩记为一次快速回填，
+# 连续达到上限时暂停自动压缩，避免压缩空转循环。
+RAPID_REFILL_TOOL_TURN_THRESHOLD = 3
+MAX_CONSECUTIVE_RAPID_REFILLS = 3
 
 # Token 估算 padding（保守估计）
 TOKEN_ESTIMATION_PADDING = 4 / 3

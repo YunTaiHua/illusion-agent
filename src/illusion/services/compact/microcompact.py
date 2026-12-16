@@ -17,9 +17,10 @@ from illusion.engine.messages import (
 from illusion.services.compact.constants import (
     COMPACTABLE_TOOLS,
     DEFAULT_KEEP_RECENT,
+    DEFAULT_MIN_TOKEN_SAVINGS,
     TIME_BASED_MC_CLEARED_MESSAGE,
 )
-from illusion.services.token_estimation import estimate_tokens
+from illusion.services.compact.token_utils import estimate_message_tokens
 
 log = logging.getLogger(__name__)
 
@@ -59,67 +60,77 @@ def strip_images_from_messages(
     return result
 
 
-def _collect_compactable_tool_ids(messages: list[ConversationMessage]) -> list[str]:
-    """遍历消息并收集可压缩的工具使用 ID。"""
-    ids: list[str] = []
+def _collect_compactable_tool_groups(
+    messages: list[ConversationMessage],
+) -> list[list[str]]:
+    """按 assistant 消息收集可压缩工具结果组。
+
+    同一条 assistant 消息里的多个工具调用视为一组，保留时不会只留一半。
+    """
+    groups: list[list[str]] = []
     for msg in messages:
         if msg.role != "assistant":
             continue
-        for block in msg.content:
-            if isinstance(block, ToolUseBlock) and block.name in COMPACTABLE_TOOLS:
-                ids.append(block.id)
-    return ids
+        batch = [
+            block.id
+            for block in msg.content
+            if isinstance(block, ToolUseBlock) and block.name in COMPACTABLE_TOOLS
+        ]
+        if batch:
+            groups.append(batch)
+    return groups
 
 
 def microcompact_messages(
     messages: list[ConversationMessage],
     *,
     keep_recent: int = DEFAULT_KEEP_RECENT,
+    min_savings: int = DEFAULT_MIN_TOKEN_SAVINGS,
 ) -> tuple[list[ConversationMessage], int]:
-    """清除旧的可压缩工具结果，保留最近的 keep_recent 个。"""
-    keep_recent = max(1, keep_recent)
-    all_ids = _collect_compactable_tool_ids(messages)
+    """清除旧的可压缩工具结果，按工具调用组保留最近 keep_recent 组。
 
-    if len(all_ids) <= keep_recent:
+    返回新列表，不修改入参：调用方在收益不足时可直接沿用原历史。
+    """
+    keep_recent = max(1, keep_recent)
+    groups = _collect_compactable_tool_groups(messages)
+    if len(groups) <= keep_recent:
         return messages, 0
 
-    keep_set = set(all_ids[-keep_recent:])
-    clear_set = set(all_ids) - keep_set
+    clear_ids = {tool_id for group in groups[:-keep_recent] for tool_id in group}
+    before = estimate_message_tokens(messages)
 
-    tokens_saved = 0
+    result: list[ConversationMessage] = []
+    cleared = 0
     for msg in messages:
         if msg.role != "user":
+            result.append(msg)
             continue
         new_content: list[ContentBlock] = []
+        changed = False
         for block in msg.content:
-            if (
-                isinstance(block, ToolResultBlock)
-                and block.tool_use_id in clear_set
-            ):
-                old_content = block.content
-                if isinstance(old_content, str) and old_content == TIME_BASED_MC_CLEARED_MESSAGE:
-                    new_content.append(block)
-                    continue
-                if isinstance(old_content, str):
-                    tokens_saved += estimate_tokens(old_content)
-                elif isinstance(old_content, list):
-                    for inner in old_content:
-                        if isinstance(inner, TextBlock):
-                            tokens_saved += estimate_tokens(inner.text)
-                        elif isinstance(inner, MediaBlock):
-                            tokens_saved += 2000
-                new_content.append(
-                    ToolResultBlock(
-                        tool_use_id=block.tool_use_id,
-                        content=TIME_BASED_MC_CLEARED_MESSAGE,
-                        is_error=block.is_error,
-                    )
-                )
-            else:
+            if not (isinstance(block, ToolResultBlock) and block.tool_use_id in clear_ids):
                 new_content.append(block)
-        msg.content = new_content
+                continue
+            if (
+                isinstance(block.content, str)
+                and block.content == TIME_BASED_MC_CLEARED_MESSAGE
+            ):
+                new_content.append(block)
+                continue
+            new_content.append(ToolResultBlock(
+                tool_use_id=block.tool_use_id,
+                content=TIME_BASED_MC_CLEARED_MESSAGE,
+                is_error=block.is_error,
+            ))
+            changed = True
+            cleared += 1
+        result.append(msg.model_copy(update={"content": new_content}) if changed else msg)
 
-    if tokens_saved > 0:
-        log.info("Microcompact cleared %d tool results, saved ~%d tokens", len(clear_set), tokens_saved)
+    after = estimate_message_tokens(result)
+    tokens_saved = max(0, before - after)
+    if tokens_saved < max(0, min_savings):
+        log.debug("Microcompact skipped: ~%d tokens below min savings", tokens_saved)
+        return messages, 0
 
-    return messages, tokens_saved
+    log.info("Microcompact cleared %d tool results, saved ~%d tokens", cleared, tokens_saved)
+    return result, tokens_saved

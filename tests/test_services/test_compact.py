@@ -599,3 +599,206 @@ def test_compact_conversation_rejects_summary_larger_than_history():
             preserve_recent=6,
         ))
 
+
+def _tool_pair(
+    tool_id: str,
+    name: str,
+    content: str,
+) -> list[ConversationMessage]:
+    """构造一组工具调用与结果。"""
+    return [
+        ConversationMessage(
+            role="assistant",
+            content=[ToolUseBlock(id=tool_id, name=name, input={})],
+        ),
+        ConversationMessage(
+            role="user",
+            content=[ToolResultBlock(tool_use_id=tool_id, content=content, is_error=False)],
+        ),
+    ]
+
+
+def _result_content_map(messages: list[ConversationMessage]) -> dict[str, str]:
+    """收集 tool_use_id 到结果文本的映射。"""
+    mapping: dict[str, str] = {}
+    for msg in messages:
+        if msg.role != "user":
+            continue
+        for block in msg.content:
+            if isinstance(block, ToolResultBlock) and isinstance(block.content, str):
+                mapping[block.tool_use_id] = block.content
+    return mapping
+
+
+def test_microcompact_keeps_recent_tool_groups():
+    """按工具调用组保留最近的组，整组一起清理。"""
+    from illusion.services.compact import TIME_BASED_MC_CLEARED_MESSAGE, microcompact_messages
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    for index in range(4):
+        messages.extend(_tool_pair(f"g{index}", "read_file", f"group-{index}-" + "x" * 4000))
+
+    compacted, freed = microcompact_messages(messages, keep_recent=2)
+    assert freed > 0
+    content = _result_content_map(compacted)
+    assert content["g0"] == TIME_BASED_MC_CLEARED_MESSAGE
+    assert content["g1"] == TIME_BASED_MC_CLEARED_MESSAGE
+    assert content["g2"].startswith("group-2-")
+    assert content["g3"].startswith("group-3-")
+
+
+def test_microcompact_skips_below_min_savings():
+    """收益低于门槛时返回原列表，避免无意义重写。"""
+    from illusion.services.compact import microcompact_messages
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    messages.extend(_tool_pair("s0", "read_file", "ok"))
+    messages.extend(_tool_pair("s1", "read_file", "ok"))
+
+    compacted, freed = microcompact_messages(messages, keep_recent=1)
+    assert freed == 0
+    assert compacted is messages
+
+
+def test_microcompact_clears_browser_and_agent_results():
+    """浏览器快照、子代理与技能结果同样可被清理。"""
+    from illusion.services.compact import TIME_BASED_MC_CLEARED_MESSAGE, microcompact_messages
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    messages.extend(_tool_pair("b0", "browser_snapshot", "- button [ref=e1] " * 200))
+    messages.extend(_tool_pair("a0", "agent", "subagent report " * 200))
+    messages.extend(_tool_pair("k0", "skill", "skill body " * 200))
+
+    compacted, freed = microcompact_messages(messages, keep_recent=1)
+    assert freed > 0
+    content = _result_content_map(compacted)
+    assert content["b0"] == TIME_BASED_MC_CLEARED_MESSAGE
+    assert content["a0"] == TIME_BASED_MC_CLEARED_MESSAGE
+    assert content["k0"].startswith("skill body")
+
+
+def test_microcompact_does_not_mutate_input():
+    """清理返回新列表，调用方原历史保持不变。"""
+    from illusion.services.compact import microcompact_messages
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    messages.extend(_tool_pair("m0", "read_file", "payload-" + "y" * 4000))
+    messages.extend(_tool_pair("m1", "read_file", "tail-" + "z" * 4000))
+
+    compacted, freed = microcompact_messages(messages, keep_recent=1)
+    assert freed > 0
+    assert compacted is not messages
+    assert _result_content_map(messages)["m0"].startswith("payload-")
+
+
+def test_token_split_respects_budget_and_tool_pairs():
+    """按 token 预算从尾部保留，且不切断工具对。"""
+    from illusion.services.compact import estimate_message_tokens
+    from illusion.services.compact.message_ops import _find_safe_token_split_index
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    for index in range(3):
+        messages.extend(_tool_pair(f"t{index}", "read_file", "x" * 16_000))
+
+    split = _find_safe_token_split_index(messages, preserve_tokens=5_000)
+    assert 0 < split < len(messages)
+    _assert_no_orphaned_results(messages[split:])
+    assert estimate_message_tokens(messages[split:]) >= 5_000
+
+
+def test_compact_conversation_defaults_to_token_budget():
+    """默认使用 token 预算保留，而不是按消息条数。"""
+    import asyncio
+
+    from illusion.services.compact import compact_conversation, estimate_message_tokens
+
+    messages: list[ConversationMessage] = [
+        ConversationMessage.from_user_text("fix E:/PyCode/demo/src/app.py"),
+    ]
+    # 长出 6 条工具对（每条结果约 4k tokens），预算保留应只留下尾部一小段
+    for index in range(6):
+        messages.extend(_tool_pair(f"b{index}", "read_file", f"body-{index}-" + "x" * 16_000))
+
+    summary = "Summary of E:/PyCode/demo/src/app.py work."
+    result = asyncio.run(compact_conversation(
+        messages,
+        api_client=_fake_api_client(summary),
+        model="test-model",
+    ))
+    assert estimate_message_tokens(result) < 20_000
+    assert len(result) < len(messages)
+
+
+def test_should_autocompact_respects_suspension():
+    """快速回填熔断期间不再触发自动压缩。"""
+    from illusion.services.compact import AutoCompactState, should_autocompact
+
+    messages = [ConversationMessage.from_user_text("hello")]
+    state = AutoCompactState(auto_compact_suspended=True)
+    assert should_autocompact(messages, "test-model", state, context_tokens=10**9) is False
+
+
+def test_auto_compact_suspends_after_rapid_refills():
+    """压缩后很快再次触发且累计到上限时暂停自动压缩。"""
+    import asyncio
+
+    from illusion.services.compact import AutoCompactState, auto_compact_if_needed
+
+    class _UntouchableClient:
+        def stream_message(self, _request):
+            raise AssertionError("api client must not be called")
+
+    state = AutoCompactState(
+        compacted=True,
+        tool_turns_since_compact=1,
+        consecutive_rapid_refills=2,
+    )
+    messages = _build_long_history()
+    result, was_compacted = asyncio.run(auto_compact_if_needed(
+        messages,
+        api_client=_UntouchableClient(),
+        model="test-model",
+        state=state,
+        context_tokens=10**9,
+    ))
+    assert was_compacted is False
+    assert result is messages
+    assert state.auto_compact_suspended is True
+
+
+def test_auto_compact_resets_tool_turns_after_success():
+    """压缩成功后工具轮计数归零，重新开始快速回填统计。"""
+    import asyncio
+
+    from illusion.services.compact import AutoCompactState, auto_compact_if_needed
+
+    state = AutoCompactState(compacted=True, tool_turns_since_compact=5)
+    # 前缀足够大，摘要替换后占用才会显著下降（小历史压缩不划算，会被护栏拒绝）。
+    messages: list[ConversationMessage] = [
+        ConversationMessage.from_user_text("fix E:/PyCode/demo/src/app.py " + "a" * 8000),
+        ConversationMessage(role="assistant", content=[TextBlock(text="reading " + "b" * 8000)]),
+        ConversationMessage.from_user_text("also check the tests " + "c" * 8000),
+        ConversationMessage(role="assistant", content=[TextBlock(text="will do " + "d" * 8000)]),
+    ]
+    for index in range(6):
+        if index % 2 == 0:
+            messages.append(ConversationMessage.from_user_text(f"follow-up {index}"))
+        else:
+            messages.append(ConversationMessage(role="assistant", content=[TextBlock(text=f"ack {index}")]))
+
+    summary = "Updated E:/PyCode/demo/src/app.py and the tests."
+    result, was_compacted = asyncio.run(auto_compact_if_needed(
+        messages,
+        api_client=_fake_api_client(summary),
+        model="test-model",
+        state=state,
+        context_tokens=10**9,
+        preserve_recent=6,
+    ))
+    assert was_compacted is True
+    assert len(result) < len(messages)
+    assert state.tool_turns_since_compact == 0
+
+
+
+
