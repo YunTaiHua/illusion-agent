@@ -102,11 +102,14 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
   const color = percent >= 95 ? 'var(--error)' : percent >= 80 ? 'var(--warning)' : 'var(--primary)';
   const windowLabel = t(lang, 'context_window');
   const summary = `${formatTokens(used)} / ${formatTokens(capacity)}`;
-  const title = capacity > 0 ? `${windowLabel}: ${percent.toFixed(1)}% (${summary})` : windowLabel;
-  const cacheRead = Number(status.context_cache_read ?? 0);
-  const trigger = Number(status.context_trigger ?? 0);
   // 有真实用量时只展示实测分项；压缩后锚点失效，才展示本地估算组成
   const hasMeasured = (status.context_confidence ?? 'measured') !== 'estimated';
+  // 估算态在百分比与总量前加 ~，与终端状态栏语义一致
+  const estimated = !hasMeasured;
+  const percentText = `${estimated ? '~' : ''}${percent.toFixed(1)}%`;
+  const title = capacity > 0 ? `${windowLabel}: ${percentText} (${estimated ? '~' : ''}${summary})` : windowLabel;
+  const cacheRead = Number(status.context_cache_read ?? 0);
+  const trigger = Number(status.context_trigger ?? 0);
   const breakdown = status.context_breakdown;
   const mediaCount = Number(status.context_media_count ?? 0);
   const mediaBytes = Number(status.context_media_bytes ?? 0);
@@ -187,7 +190,7 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
           <div className="flex items-center justify-between text-[13px] font-semibold text-content-primary">
             <h3>{windowLabel}</h3>
             {capacity > 0 && (
-              <span className={percent >= 95 ? 'text-danger' : undefined}>{percent.toFixed(1)}%</span>
+              <span className={percent >= 95 ? 'text-danger' : undefined}>{percentText}</span>
             )}
           </div>
           {capacity > 0 ? (
@@ -196,7 +199,7 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
                 <div className="h-full rounded-full transition-[width] duration-300" style={{ width: `${percent}%`, backgroundColor: color }} />
               </div>
               <div className="flex flex-wrap justify-between gap-1">
-                <span>{summary}</span>
+                <span>{estimated ? '~' : ''}{summary}</span>
                 <span>{t(lang, 'remaining')} {formatTokens(Math.max(0, capacity - used))}</span>
               </div>
             </>

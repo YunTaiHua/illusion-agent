@@ -34,6 +34,11 @@ _ANCHOR_INPUT_KEYS = (
 
 # 连续 ASCII 标识（路径、标识符、命令片段），用于判断摘要是否真的覆盖了历史。
 _ANCHOR_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./\\:-]{7,}")
+# 连续中文片段：整句不要求原样命中，按滑窗取片段作为锚点。
+_CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]{4,}")
+_CJK_WINDOW = 6
+_CJK_STEP = 3
+_MIN_CJK_ANCHOR_LENGTH = 4
 
 _MIN_ANCHOR_LENGTH = 8
 _ANCHOR_HEAD_LIMIT = 100
@@ -76,9 +81,9 @@ def _extract_anchors(messages: list[ConversationMessage]) -> list[str]:
     tail: deque[str] = deque(maxlen=_ANCHOR_TAIL_LIMIT)
     seen: set[str] = set()
 
-    def add(value: str) -> None:
+    def add(value: str, min_length: int = _MIN_ANCHOR_LENGTH) -> None:
         value = value.strip()
-        if len(value) < _MIN_ANCHOR_LENGTH or value in seen:
+        if len(value) < min_length or value in seen:
             return
         seen.add(value)
         if len(head) < _ANCHOR_HEAD_LIMIT:
@@ -91,6 +96,8 @@ def _extract_anchors(messages: list[ConversationMessage]) -> list[str]:
             if isinstance(block, TextBlock):
                 for match in _ANCHOR_PATTERN.findall(block.text):
                     add(match)
+                for anchor in _cjk_anchors(block.text):
+                    add(anchor, min_length=_MIN_CJK_ANCHOR_LENGTH)
             elif isinstance(block, ToolUseBlock):
                 for key in _ANCHOR_INPUT_KEYS:
                     value = block.input.get(key)
@@ -98,3 +105,19 @@ def _extract_anchors(messages: list[ConversationMessage]) -> list[str]:
                         add(value)
 
     return head + list(tail)
+
+
+def _cjk_anchors(text: str) -> list[str]:
+    """从连续中文片段提取锚点：短句整段，长句按滑窗取片段。
+
+    整句原样命中对中文摘要过于苛刻（措辞常被改写），滑窗片段既能证明摘要
+    覆盖了历史，又允许模型改写描述。
+    """
+    anchors: list[str] = []
+    for run in _CJK_RUN_PATTERN.findall(text):
+        if len(run) <= _CJK_WINDOW:
+            anchors.append(run)
+            continue
+        for start in range(0, len(run) - _CJK_WINDOW + 1, _CJK_STEP):
+            anchors.append(run[start:start + _CJK_WINDOW])
+    return anchors

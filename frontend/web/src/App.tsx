@@ -494,17 +494,38 @@ export default function App() {
   // 常驻标记镜像：悬浮离开事件据此决定是否恢复自动消失（常驻永不自动消失）
   const toastPersistentRef = useRef(false);
   const toastKeyRef = useRef(0);
+  // 当前 toast 的来源类别（压缩类 toast 用原地更新，避免开始/结果连续闪两次）
+  const toastKindRef = useRef<string | null>(null);
 
   const closeToast = useCallback(() => {
     setToastExiting(true);
     toastPersistentRef.current = false;
-    setTimeout(() => { setToastMessage(null); setToastExiting(false); }, 200);
+    setTimeout(() => {
+      setToastMessage(null);
+      setToastExiting(false);
+      toastKindRef.current = null;
+    }, 200);
   }, []);
 
-  const showToast = useCallback((text: string, type: string, sound = false, persistent = false) => {
+  const showToast = useCallback((text: string, type: string, sound = false, persistent = false, kind?: string) => {
     if (sound) playToastSound(type as NotifyLevel);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastKeyRef.current += 1;
+    setToastExiting(false);
+    toastKindRef.current = kind ?? null;
+    setToastMessage({ text, type: type as 'success' | 'error' | 'info' | 'warning', persistent });
+    toastHoverRef.current = false;
+    toastPersistentRef.current = persistent;
+    if (persistent) return;
+    toastTimerRef.current = setTimeout(() => {
+      if (!toastHoverRef.current) { closeToast(); }
+      toastTimerRef.current = null;
+    }, TOAST_DURATION);
+  }, [closeToast]);
+
+  /** 原地更新当前 toast：保留入场动画与卡片位置，只刷新文案与计时段 */
+  const updateToast = useCallback((text: string, type: string, persistent = false) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastExiting(false);
     setToastMessage({ text, type: type as 'success' | 'error' | 'info' | 'warning', persistent });
     toastHoverRef.current = false;
@@ -570,7 +591,13 @@ export default function App() {
     session.setOnToast((payload) => {
       // 压缩是过程提示：应用内 toast 展示，不写入转录，也不透传系统通知。
       if (payload.kind === 'compact') {
-        showToast(payload.body, payload.level);
+        const persistent = payload.persistent === true;
+        // 同一压缩流程的开始/结果共用一张 toast：原地更新文案，避免连续闪烁
+        if (toastKindRef.current === 'compact') {
+          updateToast(payload.body, payload.level, persistent);
+        } else {
+          showToast(payload.body, payload.level, false, persistent, 'compact');
+        }
         return;
       }
       if (isAppSupervised()) return;
@@ -591,7 +618,7 @@ export default function App() {
       session.setOnToast(null);
       session.setOnRetryFailed(null);
     };
-  }, [session.setOnSelectRequest, session.setOnCommandResult, session.setOnUpdateAvailable, session.setOnToast, session.setOnRetryFailed, session.setOnRewindRestored, webElementContexts.addContexts, imageAttachments.replace, pickWorkspacePath, showToast, lang]);
+  }, [session.setOnSelectRequest, session.setOnCommandResult, session.setOnUpdateAvailable, session.setOnToast, session.setOnRetryFailed, session.setOnRewindRestored, webElementContexts.addContexts, imageAttachments.replace, pickWorkspacePath, showToast, updateToast, lang]);
 
   // 浏览器模式下的通知权限预申请：Chromium 拦截后台/无手势的
   // requestPermission，若等页面隐藏后透传时才申请会被静默拒绝。

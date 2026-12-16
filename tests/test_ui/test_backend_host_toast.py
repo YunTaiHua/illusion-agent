@@ -85,3 +85,20 @@ async def test_compaction_finished_carries_token_counts():
     assert status.compaction_status["stage"] == "finished"
     assert status.compaction_status["before_tokens"] == 1_000
     assert status.compaction_status["after_tokens"] == 100
+
+
+@pytest.mark.asyncio
+async def test_compaction_failed_toast_is_persistent():
+    """失败/熔断提示常驻直到手动关闭，其余级别自动消失。"""
+    host = _make_host()
+    render = await host._make_render_event()
+
+    await render(CompactionStatusEvent(stage="failed", message="压缩失败", level="error"))
+    failed_toast = host._emit.await_args_list[1].args[0].toast
+    assert failed_toast["persistent"] is True
+    assert failed_toast["level"] == "error"
+
+    host._emit.reset_mock()
+    await render(CompactionStatusEvent(stage="finished", message="压缩完成"))
+    info_toast = host._emit.await_args_list[1].args[0].toast
+    assert info_toast["persistent"] is False

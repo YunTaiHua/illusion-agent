@@ -1003,6 +1003,8 @@ class QueryEngine:
         self._tool_registry = environment.registry
         self._hook_executor = environment.hooks
         self._system_prompt = environment.prompt
+        # 工具目录可能随目录/工作树切换变化，工具定义估算缓存需要失效。
+        self._tools_tokens_cache = None
         self._file_state_cache.clear()
 
     def _release_execution_worktree(self) -> None:

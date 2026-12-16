@@ -28,6 +28,7 @@ from illusion.browser.base import (
     clamp_viewport,
     validate_url,
 )
+from illusion.browser.image_size import jpeg_dimensions
 
 logger = logging.getLogger(__name__)
 
@@ -198,14 +199,18 @@ class DesktopBridgeBackend(BrowserBackend):
         raw = str(result.get("jpegBase64", ""))
         if not raw:
             return await self._screenshot_viewport(tab_id)
-        return ScreenshotData(data=base64.b64decode(raw), mime="image/jpeg")
+        data = base64.b64decode(raw)
+        width, height = jpeg_dimensions(data)
+        return ScreenshotData(data=data, mime="image/jpeg", width=width, height=height)
 
     async def _screenshot_viewport(self, tab_id: str) -> ScreenshotData:
         result = await self._post("screenshot", {"tabId": tab_id}, timeout=35.0)
         raw = str(result.get("jpegBase64", ""))
         if not raw:
             raise BrowserCommandError("Desktop bridge returned an empty screenshot")
-        return ScreenshotData(data=base64.b64decode(raw), mime="image/jpeg")
+        data = base64.b64decode(raw)
+        width, height = jpeg_dimensions(data)
+        return ScreenshotData(data=data, mime="image/jpeg", width=width, height=height)
 
     async def snapshot(self, tab_id: str) -> dict[str, object]:
         result = await self._post("snapshot", {"tabId": tab_id}, timeout=35.0)

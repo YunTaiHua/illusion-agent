@@ -28,6 +28,7 @@ from illusion.services.compact.message_ops import (
     _remove_orphaned_tool_results,
     create_compact_boundary_marker,
     drop_stale_compact_markers,
+    is_compact_summary_message,
 )
 from illusion.services.compact.microcompact import microcompact_messages, strip_images_from_messages
 from illusion.services.compact.models import CompactionNoProgressError
@@ -76,7 +77,8 @@ async def compact_conversation(
     if not any(msg.role == "assistant" for msg in older):
         raise CompactionNoProgressError("history to summarize contains no assistant messages")
 
-    compact_prompt = get_compact_prompt(custom_instructions)
+    previous_summary = _extract_previous_summary(older)
+    compact_prompt = get_compact_prompt(custom_instructions, previous_summary or None)
     # 摘要请求本身也会撞上窗口上限；先按预算裁剪最旧的轮组，避免压缩永远失败。
     summary_budget = max(
         1_000,
@@ -201,3 +203,11 @@ def compact_messages(
     ]
     result = _remove_orphaned_tool_results(result)
     return _ensure_message_alternation(result)
+
+
+def _extract_previous_summary(messages: list[ConversationMessage]) -> str:
+    """取历史中最后一条压缩摘要，供 update 模式合并。"""
+    for msg in reversed(messages):
+        if is_compact_summary_message(msg):
+            return msg.text
+    return ""

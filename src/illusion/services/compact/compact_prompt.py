@@ -12,10 +12,35 @@ from illusion.services.compact.constants import (
     NO_TOOLS_TRAILER,
 )
 
+UPDATE_COMPACT_PREAMBLE = """\
+UPDATE MODE: The conversation already has a previous summary, provided inside
+<previous-summary> tags below. Fold it together with the newer messages into ONE
+updated summary. Keep unresolved tasks, user instructions, constraints and key file
+paths from the previous summary; do not repeat it verbatim and do not drop items
+that are still pending.
 
-def get_compact_prompt(custom_instructions: str | None = None) -> str:
-    """构建发送给模型的完整压缩提示词。"""
+<previous-summary>
+{previous_summary}
+</previous-summary>
+
+"""
+
+
+def get_compact_prompt(
+    custom_instructions: str | None = None,
+    previous_summary: str | None = None,
+) -> str:
+    """构建发送给模型的完整压缩提示词。
+
+    Args:
+        custom_instructions: 用户附加的压缩指令
+        previous_summary: 上一版摘要；提供时进入 update 模式，要求合并而非覆盖
+    """
     prompt = NO_TOOLS_PREAMBLE + BASE_COMPACT_PROMPT
+    if previous_summary and previous_summary.strip():
+        prompt += "\n\n" + UPDATE_COMPACT_PREAMBLE.format(
+            previous_summary=previous_summary.strip()
+        )
     if custom_instructions and custom_instructions.strip():
         prompt += f"\n\nAdditional Instructions:\n{custom_instructions}"
     prompt += NO_TOOLS_TRAILER

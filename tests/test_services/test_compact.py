@@ -863,5 +863,89 @@ def test_should_emit_warning_throttles_by_interval_and_growth():
     assert should_emit_warning(state, 97, 1002.0 + 300.0) is True
 
 
+def test_plan_summary_messages_truncates_tool_output():
+    """预算不足时先截断工具结果，尽量保留全部轮次。"""
+    from illusion.services.compact import estimate_message_tokens
+    from illusion.services.compact.planner import plan_summary_messages
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    for index in range(3):
+        messages.extend(_tool_pair(f"big{index}", "read_file", "x" * 20_000))
+
+    budget = estimate_message_tokens(messages) // 2
+    trimmed, dropped = plan_summary_messages(messages, budget)
+
+    assert dropped == 0
+    assert estimate_message_tokens(trimmed) <= budget
+    assert "omitted" in _result_content_map(trimmed)["big0"]
+
+
+def test_plan_summary_messages_omits_tool_output_when_still_over():
+    """截断后仍超预算时省略工具输出正文。"""
+    from illusion.services.compact.planner import (
+        OMITTED_TOOL_RESULT,
+        plan_summary_messages,
+    )
+
+    messages: list[ConversationMessage] = [ConversationMessage.from_user_text("start")]
+    for index in range(3):
+        messages.extend(_tool_pair(f"big{index}", "read_file", "x" * 20_000))
+
+    trimmed, dropped = plan_summary_messages(messages, budget=100)
+
+    assert dropped == 0
+    assert _result_content_map(trimmed)["big0"] == OMITTED_TOOL_RESULT
+
+
+def test_plan_summary_messages_falls_back_to_text_only():
+    """工具结果省略后仍超预算时只保留纯文本，丢弃工具调用与结果。"""
+    from illusion.engine.messages import ToolUseBlock
+    from illusion.services.compact import estimate_message_tokens
+    from illusion.services.compact.planner import plan_summary_messages
+
+    messages: list[ConversationMessage] = [
+        ConversationMessage.from_user_text("start"),
+        ConversationMessage(
+            role="assistant",
+            content=[ToolUseBlock(id="t1", name="read_file", input={"path": "y" * 20_000})],
+        ),
+        ConversationMessage(
+            role="user",
+            content=[ToolResultBlock(tool_use_id="t1", content="ok", is_error=False)],
+        ),
+        ConversationMessage(role="assistant", content=[TextBlock(text="done")]),
+    ]
+
+    trimmed, dropped = plan_summary_messages(messages, budget=100)
+
+    assert dropped == 0
+    assert estimate_message_tokens(trimmed) <= 100
+    for msg in trimmed:
+        for block in msg.content:
+            assert isinstance(block, TextBlock)
+
+
+def test_compact_prompt_update_mode_includes_previous_summary():
+    """上一版摘要进入 update 模式提示，要求合并而非覆盖。"""
+    from illusion.services.compact.compact_prompt import get_compact_prompt
+
+    prompt = get_compact_prompt(previous_summary="OLD SUMMARY TEXT")
+    assert "<previous-summary>" in prompt
+    assert "OLD SUMMARY TEXT" in prompt
+    assert "UPDATE MODE" in prompt
+
+    plain = get_compact_prompt()
+    assert "<previous-summary>" not in plain
+
+
+def test_summary_coverage_accepts_chinese_anchor():
+    """中文历史通过滑窗片段命中，纯英文锚点不再是唯一依据。"""
+    from illusion.services.compact.guards import summary_covers_history
+
+    older = [ConversationMessage.from_user_text("请修复上下文压缩的统计问题")]
+    assert summary_covers_history("已经修复了上下文压缩的统计问题并补充测试", older) is True
+    assert summary_covers_history("completely unrelated content", older) is False
+
+
 
 

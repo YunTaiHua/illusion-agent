@@ -725,6 +725,8 @@ export interface ToastPayload {
   body: string;
   /** 是否播放提示音效（后端已联动 notifications.enabled/sound） */
   play_sound: boolean;
+  /** 是否常驻直到手动关闭（失败/熔断类提示） */
+  persistent?: boolean;
 }
 
 /**

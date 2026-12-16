@@ -43,5 +43,7 @@ def _toast_event(level: str, message: str) -> BackendEvent:
             "title": t("compact_toast_title"),
             "body": message,
             "play_sound": False,
+            # 失败/熔断需要用户看到，常驻直到手动关闭；其余自动消失
+            "persistent": level == "error",
         },
     )
