@@ -31,7 +31,9 @@ from illusion.services.compact.message_ops import (
 )
 from illusion.services.compact.microcompact import microcompact_messages, strip_images_from_messages
 from illusion.services.compact.models import CompactionNoProgressError
-from illusion.services.compact.token_utils import estimate_message_tokens
+from illusion.services.compact.planner import plan_summary_messages
+from illusion.services.compact.token_utils import estimate_message_tokens, get_context_window
+from illusion.services.token_estimation import estimate_tokens
 
 log = logging.getLogger(__name__)
 
@@ -75,7 +77,18 @@ async def compact_conversation(
         raise CompactionNoProgressError("history to summarize contains no assistant messages")
 
     compact_prompt = get_compact_prompt(custom_instructions)
-    compact_messages_list = list(older) + [ConversationMessage.from_user_text(compact_prompt)]
+    # 摘要请求本身也会撞上窗口上限；先按预算裁剪最旧的轮组，避免压缩永远失败。
+    summary_budget = max(
+        1_000,
+        get_context_window()
+        - MAX_OUTPUT_TOKENS_FOR_SUMMARY
+        - (estimate_tokens(system_prompt) if system_prompt else 0)
+        - 2_000,
+    )
+    older_for_summary, _ = plan_summary_messages(older, summary_budget)
+    compact_messages_list = list(older_for_summary) + [
+        ConversationMessage.from_user_text(compact_prompt)
+    ]
 
     summary_text = ""
     ptl_retries = 0

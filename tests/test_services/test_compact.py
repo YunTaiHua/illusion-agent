@@ -800,5 +800,54 @@ def test_auto_compact_resets_tool_turns_after_success():
     assert state.tool_turns_since_compact == 0
 
 
+def _build_turn_groups(count: int, chars: int = 4000) -> list[ConversationMessage]:
+    """构造按轮分组的 user/assistant 交替历史。"""
+    messages: list[ConversationMessage] = []
+    for index in range(count):
+        messages.append(ConversationMessage.from_user_text(f"request {index} " + "u" * chars))
+        messages.append(ConversationMessage(
+            role="assistant",
+            content=[TextBlock(text=f"reply {index} " + "a" * chars)],
+        ))
+    return messages
+
+
+def test_plan_summary_messages_keeps_history_within_budget():
+    """摘要历史超出预算时丢弃最旧的轮组，保留第一组与最近一组。"""
+    from illusion.services.compact import estimate_message_tokens
+    from illusion.services.compact.planner import plan_summary_messages
+
+    messages = _build_turn_groups(10)
+    trimmed, dropped = plan_summary_messages(messages, budget=8_000)
+
+    assert dropped > 0
+    assert trimmed[0] is messages[0]
+    assert estimate_message_tokens(trimmed) <= 8_000
+    assert len(trimmed) < len(messages)
+
+
+def test_plan_summary_messages_is_noop_within_budget():
+    """未超预算时原样返回。"""
+    from illusion.services.compact.planner import plan_summary_messages
+
+    messages = _build_turn_groups(2)
+    trimmed, dropped = plan_summary_messages(messages, budget=10**6)
+
+    assert dropped == 0
+    assert trimmed is messages
+
+
+def test_plan_summary_messages_keeps_minimum_groups():
+    """轮组不足时不做裁剪，留给压缩重试处理。"""
+    from illusion.services.compact.planner import plan_summary_messages
+
+    # 一轮 user/assistant 会被分成两组（assistant 起始处切分），已到下限
+    messages = _build_turn_groups(1)
+    trimmed, dropped = plan_summary_messages(messages, budget=1)
+
+    assert dropped == 0
+    assert trimmed is messages
+
+
 
 
