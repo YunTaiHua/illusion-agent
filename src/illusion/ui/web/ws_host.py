@@ -2070,7 +2070,9 @@ class WebBackendHost:
         payload["phase"] = session.phase
         engine = session.engine
         payload["goal"] = engine.goal_status_payload()
-        payload["context_tokens"] = engine.current_context_tokens()
+        context_usage = engine.context_usage()
+        payload["context_tokens"] = context_usage.total_tokens
+        payload.update(context_usage.to_payload())
         # 最后一次 API 调用的真实分项：引擎无调用记录时显式置 0。
         # 不能依赖 app_state 的值——全局 app_state 可能残留其他会话 sync 的
         # 分项数据，新建会话（无 last_api_usage）时会显示上一会话的旧值。

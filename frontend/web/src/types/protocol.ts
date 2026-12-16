@@ -715,10 +715,10 @@ export interface BrowserFrame {
  * + 提示音——生命周期事件不再有应用内卡片。
  */
 export interface ToastPayload {
-  /** 通知类别：任务完成 / 任务终止 / 询问 / 权限 */
-  kind: 'task_complete' | 'task_stopped' | 'ask' | 'permission';
+  /** 通知类别：任务完成 / 任务终止 / 询问 / 权限 / 上下文压缩 */
+  kind: 'task_complete' | 'task_stopped' | 'ask' | 'permission' | 'compact';
   /** 展示级别：决定 toast 颜色与提示音样式 */
-  level: 'success' | 'error' | 'info';
+  level: 'success' | 'error' | 'info' | 'warning';
   /** 已本地化的标题 */
   title: string;
   /** 已本地化的正文（任务完成时为最终答案预览） */
@@ -1147,6 +1147,21 @@ export interface StatusPayload {
   context_input?: number;
   /** 最后一次 API 调用的输出 tokens */
   context_output?: number;
+  /** 自动压缩触发阈值 */
+  context_trigger?: number;
+  /** 用量置信度：measured（真实锚点）/ mixed（锚点 + 估算增量）/ estimated */
+  context_confidence?: 'measured' | 'mixed' | 'estimated';
+  /** 上下文分类占用 */
+  context_breakdown?: {
+    system?: number;
+    tools?: number;
+    messages?: number;
+    media?: number;
+  };
+  /** 历史中的媒体数量 */
+  context_media_count?: number;
+  /** 历史中的媒体字节数 */
+  context_media_bytes?: number;
   /** 累积 API input tokens（非缓存） */
   input_tokens?: number;
   /** 累积 API output tokens */

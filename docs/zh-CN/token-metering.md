@@ -28,11 +28,13 @@
 | 输入（未缓存） | **最后一次 API 调用**的未缓存输入（这些 token 会被自动缓存写入，下次调用即为缓存） | `last_api_usage.input_tokens` |
 | 输出 | **最后一次 API 调用**的输出 | `last_api_usage.output_tokens` |
 | 缓存命中率 | `cache_read` / (`cache_read` + `cache_creation` + `input_tokens`)，只统计真正从缓存读取的 token（见 §1.4） | `last_api_usage` |
-| 已用上下文 | 当前上下文占用 = 最后一次 API 调用的 `context_size` + 其后新增消息的估算增量（§1.5） | `engine.current_context_tokens()` |
+| 已用上下文 | 当前上下文占用 = 真实锚点 + 校准比例 × 增量估算（含系统提示与工具定义，§1.5） | `engine.context_usage()` |
 | 剩余 | 上下文窗口 − 已用上下文 | 计算得出 |
 | 累积用量 | 会话期间所有 API 调用的总和，由 `CostTracker` 累加（缓存 = 命中 + 写入） | `engine.total_usage` |
 
 注意：前三行（输入缓存/未缓存/输出）和缓存命中率描述的是**最后一次 API 调用**，最后一行描述的是**整个会话**——两者的统计口径不同。
+
+实际输出还会在最后两行前追加“自动压缩触发线”和“上下文组成”两行。
 
 在首次 API 调用之前，或压缩后（`last_api_usage` 被清除），只显示估算行：
 
@@ -113,7 +115,10 @@
 ### 1.5 上下文占用计算
 
 ```
-context_tokens = last_api_usage.context_size + 估算(最后一次 API 调用之后新增的消息)
+context_tokens = last_api_usage.context_size + 校准比例 × 估算(该次调用之后新增的消息)
+
+# 无真实锚点（新会话或压缩后）
+context_tokens = 校准比例 × (消息估算 + 系统提示估算 + 工具定义估算)
 ```
 
 其中：
@@ -122,9 +127,15 @@ context_tokens = last_api_usage.context_size + 估算(最后一次 API 调用之
 context_size = input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens
 ```
 
-以最后一次 API 调用的真实 `context_size` 为基准，对之后新增的消息做本地估算（字符数启发式，乘以 4/3 保守系数）。这与 Claude Code 的 `tokenCountWithEstimation` 思路一致——真实用量为基准、仅对增量做估算——以避免低估上下文（低估会导致压缩触发过晚、API 调用失败）。
+校准比例由最近一次 API 调用的真实输入与本地估算的比值得到，采用滑动平均并限制在
+0.3–3.0；无实测时使用 1.25。这样不再依赖固定的 4/3 系数：不同 tokenizer、代码或
+JSON 密度、中文比例带来的偏差由实测比例吸收。
 
-压缩后 `last_api_usage` 会被清除，上下文回退到纯估算，直到下一次 API 调用提供新的真实值。
+快照同时统计系统提示、工具定义、媒体数量与字节数，并随状态载荷下发
+（`context_trigger`、`context_confidence`、`context_breakdown`、
+`context_media_count`/`context_media_bytes`）。压缩后真实锚点失效，占用回退为
+"消息 + 系统提示 + 工具定义"的估算，置信度标记为 `estimated`；下一次 API 调用返回
+真实值后自动校正。
 
 ---
 
@@ -134,13 +145,23 @@ context_size = input_tokens + cache_read_input_tokens + cache_creation_input_tok
 
 ### 2.1 微压缩（Microcompact）
 
-**做什么**：清除旧的可压缩工具结果内容（来自 `read_file`、`bash`、`grep`、`glob`、`web_search`、`web_fetch`、`edit_file`、`write_file`），替换为占位符 `[Old tool result content cleared]`。保留最近 5 个可压缩工具结果。无需调用 LLM，廉价且快速。
+**做什么**：清除旧的可压缩工具结果内容，替换为占位符 `[Old tool result content cleared]`。
+可压缩工具包括 `read_file`、`bash`、`grep`、`glob`、`web_search`、`web_fetch`、
+`edit_file`、`write_file`，以及 `browser_snapshot`、`browser_evaluate`、
+`browser_tabs`、`browser_wait`、`agent`、`skill`、`task_output`。按工具调用组保留最近
+5 组；单次收益不足 256 tokens 时不重写历史。无需调用 LLM，廉价且快速。
 
-**何时触发**：作为自动压缩的第一步（见下文）。如果微压缩单独释放的 token 足以使占用降到阈值以下，则跳过全压缩。
+**何时触发**：每个模型请求之前，阈值为自动压缩阈值的 90%。如果微压缩单独释放的
+token 足以使占用降到自动阈值以下，本轮不再执行全压缩。
 
 ### 2.2 全压缩（LLM 摘要）
 
-**做什么**：调用 LLM 为较早的消息生成结构化摘要并替换之。保留最近 6 条消息原样不动。结果为 `[摘要] + [COMPACT_BOUNDARY 标记] + 最近消息`。代价是一次额外的 LLM 调用。
+**做什么**：调用 LLM 为较早的消息生成结构化摘要并替换之。按 token 预算保留最近
+15,000 tokens 的历史（从最新消息向前累加，不切断工具调用对）；手动 `/compact N`
+仍按消息条数保留。结果为 `[摘要] + [COMPACT_BOUNDARY 标记] + 保留段`。
+
+护栏：没有可摘要的历史、摘要未引用历史锚点、压缩后占用未下降时，本次压缩按失败
+处理并回滚，不再把空转当成功。保留段中的旧摘要与旧边界会被移除，避免摘要逐次累积。
 
 **何时触发**：当微压缩不足以释放足够空间时，或通过 `/compact` 手动触发。
 
@@ -159,14 +180,17 @@ blocking_limit            = context_window - 3,000                           // 
 | 自动压缩 | `context_tokens >= auto_compact_threshold` | 先微压缩，不足则全压缩 |
 | 阻塞 | `context_tokens >= blocking_limit`（自动压缩被禁用） | 阻止继续输入，直到手动压缩 |
 
-检查在 `run_query` 的每个 agent 轮次开始时、调用 API 之前执行。使用的上下文值与 `/context usage` 显示的一致（最后一次 API 调用的真实 `context_size` + 估算增量），保证两者口径统一。
+检查在 `run_query` 的每个模型请求之前执行。使用的上下文值与 `/context usage` 一致
+（真实锚点 + 校准增量）；Web 与终端的用量浮层同时展示该触发线与当前百分比，终端在
+估算态用 `~` 前缀标识。
 
 ### 2.4 自动压缩流程
 
-1. 每轮开始，若 `context_tokens >= auto_compact_threshold`，先执行微压缩。
-2. 将释放的 token 从 `context_tokens` 中减去；若此时低于阈值，则仅完成微压缩。
-3. 否则执行全压缩（LLM 摘要），保留最近 6 条消息。
-4. 连续 3 次压缩失败后，熔断器停止重试（上下文已不可挽回地超限）。
+1. 每轮模型请求前先执行微压缩（阈值 = 自动阈值 × 0.9）。
+2. 若占用仍达到自动阈值，判定是否为快速回填：压缩后不足 3 个工具轮又触发压缩，
+   连续累计 3 次时暂停自动压缩，直到下一次用户输入。
+3. 否则执行全压缩；成功后重置工具轮计数。
+4. 连续 3 次压缩失败后熔断，停止自动重试。
 
 ### 2.5 响应式压缩
 
@@ -177,8 +201,14 @@ blocking_limit            = context_window - 3,000                           // 
 压缩完成后：
 
 - `last_api_usage` 被清除——压缩前的真实用量已不再代表压缩后的上下文。
-- `context_tokens` 回退到纯本地估算（含 4/3 保守系数），直到下一次 API 调用返回新的真实值。
-- 压缩警告被抑制，直到下一次 API 响应——因为压缩后 token 计数不准确（与 Claude Code 的 `suppressCompactWarning` 行为一致）。
-- 压缩 API 调用自身的用量**不计入**累积用量——它属于内部记账，与 Claude Code 相同。
+- `context_tokens` 回退为"消息 + 系统提示 + 工具定义"的估算（按校准比例折算），
+  置信度标记为 `estimated`，直到下一次 API 调用返回新的真实值。
+- 压缩警告被抑制，直到下一次 API 响应——因为压缩后 token 计数不准确。
+- 压缩 API 调用自身的用量**不计入**累积用量——它属于内部记账。
 
 这保证了压缩后上下文显示不会出现陈旧的（虚高的）值，并在下一次 API 调用时自动校正。
+
+### 2.7 提示位置
+
+Web / Desktop 端的压缩过程提示（接近阈值、压缩完成、溢出恢复、快速回填熔断）通过
+toast 展示，不写入主聊天转录；终端仍显示在状态行。

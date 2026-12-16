@@ -68,6 +68,12 @@ from illusion.hooks import HookEvent, HookExecutor
 from illusion.permissions.checker import PermissionChecker
 from illusion.permissions.modes import PermissionMode
 from illusion.services.compact import AutoCompactState, estimate_conversation_tokens
+from illusion.services.compact.usage import (
+    DEFAULT_ESTIMATE_RATIO,
+    ContextUsage,
+    build_context_usage,
+    update_estimate_ratio,
+)
 from illusion.services.file_history import (
     FileHistoryState,
     make_snapshot,
@@ -76,6 +82,7 @@ from illusion.services.file_history import (
 from illusion.services.file_history import (
     load as _file_history_load,
 )
+from illusion.services.token_estimation import estimate_tokens
 from illusion.skills.types import SlashReferences
 from illusion.tools.base import DirectoryAction, ToolRegistry
 from illusion.utils.file_state_cache import FileStateCache
@@ -236,6 +243,10 @@ class QueryEngine:
         self._last_api_usage: UsageSnapshot | None = None
         # last_api_usage 记录时的消息数快照，用于计算"自上次 API 调用以来新增消息"的增量
         self._last_api_usage_message_count: int = 0
+        # 本地估算到 provider 用量的校准比例；无实测时用保守初值。
+        self._estimate_ratio: float = DEFAULT_ESTIMATE_RATIO
+        # 工具定义序列化后的估算缓存（工具目录在会话内固定）
+        self._tools_tokens_cache: int | None = None
         self._background_tracker = BackgroundWorkTracker()  # 后台工作通知队列
         self._agent_sessions: AgentSessionManager | None = None
         self._compact_state = AutoCompactState()  # 自动压缩状态（跨会话持久）
@@ -378,23 +389,48 @@ class QueryEngine:
         self._last_api_usage_message_count = 0
 
     def current_context_tokens(self) -> int:
-        """当前上下文估算 = 最后一次 API 调用的真实 context_size + 新增消息估算。
-
-        以最后一次 API 调用的真实 usage 为基准，新增消息用本地估算补齐，防止低估
-        （低估会导致自动压缩触发过晚，API 调用失败）。
+        """返回当前上下文占用（真实锚点 + 校准后的增量估算）。
 
         Returns:
             int: 当前上下文占用 token 估算
         """
-        if self._last_api_usage is not None:
-            new_messages = self._messages[self._last_api_usage_message_count:]
-            if new_messages:
-                return (
-                    self._last_api_usage.context_size
-                    + estimate_conversation_tokens(new_messages)
+        return self.context_usage().total_tokens
+
+    def context_usage(self) -> ContextUsage:
+        """构建当前上下文用量快照。
+
+        真实用量来自最后一次 API 调用，其后新增的消息与系统提示、工具定义按
+        校准比例折算；压缩后无锚点时整体回退为估算。
+        """
+        from illusion.services.compact.token_utils import (
+            get_autocompact_threshold,
+            get_context_window,
+        )
+
+        return build_context_usage(
+            self._messages,
+            system_prompt=self._system_prompt or "",
+            tools_tokens=self._system_tools_tokens(),
+            context_window=get_context_window(),
+            trigger_tokens=get_autocompact_threshold(self._model),
+            last_usage=self._last_api_usage,
+            anchor_count=self._last_api_usage_message_count,
+            ratio=self._estimate_ratio,
+        )
+
+    def _system_tools_tokens(self) -> int:
+        """估算工具定义开销（会话内缓存）。"""
+        if self._tools_tokens_cache is None:
+            import json
+
+            try:
+                schema = self._tool_registry.to_api_schema()
+                self._tools_tokens_cache = estimate_tokens(
+                    json.dumps(schema, ensure_ascii=False)
                 )
-            return self._last_api_usage.context_size
-        return estimate_conversation_tokens(self._messages)
+            except Exception:  # noqa: BLE001 - 估算失败不应影响上下文显示
+                self._tools_tokens_cache = 0
+        return self._tools_tokens_cache
 
     @property
     def tool_registry(self) -> ToolRegistry:
@@ -1107,6 +1143,11 @@ class QueryEngine:
             compact_state=self._compact_state,
             last_api_usage=self._last_api_usage,
             last_api_usage_message_count=self._last_api_usage_message_count,
+            estimate_ratio=self._estimate_ratio,
+            context_baseline_tokens=(
+                self._system_tools_tokens()
+                + (estimate_tokens(self._system_prompt) if self._system_prompt else 0)
+            ),
             on_before_tool_execute=self.on_before_tool_execute,
             on_cwd_changed=self._on_execution_directory_changed,
             file_state_cache=self._file_state_cache,
@@ -1128,6 +1169,16 @@ class QueryEngine:
         # 记录最后一次 API 调用的真实用量（含缓存分项）及消息数快照
         self._last_api_usage = usage
         self._last_api_usage_message_count = len(self._messages)
+        # 用本次实测校准本地估算比例：系统提示、工具定义与消息一同参与比较，
+        # 避免固定系数在不同 tokenizer 上系统性偏高或偏低。
+        estimated_total = (
+            estimate_conversation_tokens(self._messages)
+            + self._system_tools_tokens()
+            + (estimate_tokens(self._system_prompt) if self._system_prompt else 0)
+        )
+        self._estimate_ratio = update_estimate_ratio(
+            self._estimate_ratio, usage.context_size, estimated_total
+        )
         # 持久化累积 usage + 最后一次调用的单次分项
         # （单次分项用于 rewind/resume 后恢复 StatusBar 显示）
         if self._checkpoint_store is not None:

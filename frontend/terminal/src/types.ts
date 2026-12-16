@@ -385,6 +385,21 @@ export type StatusPayload = {
 	context_input?: number;
 	/** 最后一次 API 调用的输出 tokens */
 	context_output?: number;
+	/** 自动压缩触发阈值 */
+	context_trigger?: number;
+	/** 用量置信度：measured / mixed / estimated */
+	context_confidence?: 'measured' | 'mixed' | 'estimated';
+	/** 上下文分类占用 */
+	context_breakdown?: {
+		system?: number;
+		tools?: number;
+		messages?: number;
+		media?: number;
+	};
+	/** 历史中的媒体数量 */
+	context_media_count?: number;
+	/** 历史中的媒体字节数 */
+	context_media_bytes?: number;
 	/** 累积 API input tokens（非缓存） */
 	input_tokens?: number;
 	/** 累积 API output tokens */

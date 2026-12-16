@@ -838,6 +838,22 @@ class ReactBackendHost:
                     await self._emit(
                         BackendEvent(type="bg_agent_status", message=event.message)
                     )
+                elif event.presentation == "toast":
+                    # 压缩等过程状态走 toast，不写入主聊天转录
+                    from illusion.config.i18n import t as _toast_t
+
+                    await self._emit(
+                        BackendEvent(
+                            type="toast",
+                            toast={
+                                "kind": "compact",
+                                "level": event.level,
+                                "title": _toast_t("compact_toast_title"),
+                                "body": event.message,
+                                "play_sound": False,
+                            },
+                        )
+                    )
                 else:
                     await self._emit(
                         BackendEvent(type="transcript_item", item=TranscriptItem(role="system", text=event.message))

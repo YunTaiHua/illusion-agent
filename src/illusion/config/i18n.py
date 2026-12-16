@@ -264,6 +264,9 @@ MESSAGES: dict[str, dict[str, str]] = {
     # --- compact ---
     "compact_warning_approaching": {"zh-CN": "上下文使用量：~{pct}% — 接近自动压缩阈值", "en-US": "Context usage: ~{pct}% — approaching auto-compact threshold"},
     "compact_compacted": {"zh-CN": "已压缩上下文以释放空间", "en-US": "Context compacted to free up space"},
+    "compact_compacted_detail": {"zh-CN": "上下文压缩完成：{before} → {after} tokens（{pct_before}% → {pct_after}%）", "en-US": "Context compacted: {before} → {after} tokens ({pct_before}% → {pct_after}%)"},
+    "compact_rapid_refill_blocked": {"zh-CN": "压缩后上下文快速回填，已暂停自动压缩；请缩小工具输出或新建会话", "en-US": "Context refilled quickly after compaction; auto-compact paused. Reduce tool output or start a new session."},
+    "compact_toast_title": {"zh-CN": "上下文压缩", "en-US": "Context compaction"},
     "compact_overflow_detected": {"zh-CN": "检测到上下文溢出，尝试响应式压缩…", "en-US": "Context overflow detected, attempting reactive compact..."},
     "compact_reactive_success": {"zh-CN": "响应式压缩成功，正在重试请求…", "en-US": "Reactive compact succeeded, retrying request..."},
     "compact_overflow_failed": {"zh-CN": "上下文溢出且响应式压缩失败：{error}", "en-US": "Context overflow and reactive compact failed: {error}"},
@@ -281,8 +284,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "context_input_uncached": {"zh-CN": "输入（未缓存）：{uncached:,} tokens ({uncached_pct}%)", "en-US": "Input (Uncached): {uncached:,} tokens ({uncached_pct}%)"},
     "context_output_line": {"zh-CN": "输出：{output_tokens:,} tokens ({output_pct}%)", "en-US": "Output: {output_tokens:,} tokens ({output_pct}%)"},
     "context_cache_hit_rate": {"zh-CN": "缓存命中率：{hit_rate}%", "en-US": "Cache Hit Rate: {hit_rate}%"},
-    "context_used_total": {"zh-CN": "已用上下文：{used:,} tokens ({percentage}%)", "en-US": "Context Used: {used:,} tokens ({percentage}%)"},
+    "context_used_total": {"zh-CN": "已用上下文：{used} tokens ({percentage}%)", "en-US": "Context Used: {used} tokens ({percentage}%)"},
     "context_remaining": {"zh-CN": "剩余：{remaining:,} tokens", "en-US": "Remaining: {remaining:,} tokens"},
+    "context_trigger_line": {"zh-CN": "自动压缩触发线：{trigger} tokens ({pct}%)", "en-US": "Auto-compact trigger: {trigger} tokens ({pct}%)"},
+    "context_breakdown_line": {"zh-CN": "上下文组成：系统={system} 工具={tools} 消息={messages}", "en-US": "Composition: system={system} tools={tools} messages={messages}"},
     "context_cumulative_detail": {"zh-CN": "累积用量：缓存={cache_read:,} 未缓存={input_tokens:,} 输出={output_tokens:,}", "en-US": "Cumulative Usage: cached={cache_read:,} uncached={input_tokens:,} output={output_tokens:,}"},
     "permission_denied_stopped": {"zh-CN": "权限被拒绝（{tool}）。", "en-US": "Permission denied ({tool})."},
     # --- update ---

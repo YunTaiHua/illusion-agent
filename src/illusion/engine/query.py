@@ -78,6 +78,7 @@ from illusion.engine.stream_events import (
 from illusion.hooks import HookEvent, HookExecutor
 from illusion.permissions.checker import PermissionChecker
 from illusion.services.compact.token_utils import estimate_conversation_tokens
+from illusion.services.compact.usage import DEFAULT_ESTIMATE_RATIO
 from illusion.tools.base import (
     DirectoryAction,
     ToolExecutionContext,
@@ -462,13 +463,12 @@ class QueryContext:
     # 本次查询中微压缩已释放的 token。清理发生在最近一次 API 调用之前的消息里，
     # 增量估算看不到这部分收益，需要从占用中扣除，否则同一轮会立即再次触发压缩。
     microcompact_offset: int = 0
+    # 本地估算到 provider 用量的校准比例，以及系统提示与工具定义的估算基线。
+    estimate_ratio: float = DEFAULT_ESTIMATE_RATIO
+    context_baseline_tokens: int = 0
 
     def current_context_tokens(self, messages: list[ConversationMessage]) -> int:
-        """当前上下文估算 = 最后一次 API 调用的真实 context_size + 新增消息估算。
-
-        与 QueryEngine.current_context_tokens() 同逻辑。真实 usage 为基准，
-        新增消息用本地估算补齐，防止低估（低估会导致自动压缩触发过晚，
-        API 调用失败）。
+        """当前上下文占用 = 真实锚点 + 校准后的增量估算。
 
         Args:
             messages: 当前消息列表（run_query 的会话消息）
@@ -478,14 +478,13 @@ class QueryContext:
         """
         if self.last_api_usage is not None:
             new_messages = messages[self.last_api_usage_message_count:]
-            total = (
-                self.last_api_usage.context_size
-                + estimate_conversation_tokens(new_messages)
-                if new_messages
-                else self.last_api_usage.context_size
-            )
+            increment = estimate_conversation_tokens(new_messages) if new_messages else 0
+            total = self.last_api_usage.context_size + int(increment * self.estimate_ratio)
         else:
-            total = estimate_conversation_tokens(messages)
+            total = int(
+                (estimate_conversation_tokens(messages) + self.context_baseline_tokens)
+                * self.estimate_ratio
+            )
         return max(0, total - self.microcompact_offset)
 
 
@@ -523,6 +522,7 @@ async def run_query(
         AutoCompactState,
         auto_compact_if_needed,
         calculate_token_warning_state,
+        get_context_window,
         get_microcompact_threshold,
         microcompact_messages,
         reactive_compact,
@@ -532,6 +532,8 @@ async def run_query(
     compact_state: AutoCompactState = context.compact_state or AutoCompactState()
     # 新一轮查询（用户输入或自动续跑）给自动压缩一次新的机会。
     compact_state.auto_compact_suspended = False
+    # 熔断提示只在本轮查询内提示一次，避免每轮刷 toast。
+    rapid_refill_warned = False
 
     # 自动恢复模式：主循环空闲期间后台任务已完成，先 drain 积压通知注入为
     # user 消息，让模型在新一轮开始时就能看到通知并继续处理。
@@ -570,20 +572,23 @@ async def run_query(
             if warning.is_above_warning_threshold and not warning.is_above_autocompact_threshold:
                 pct = int(warning.estimated_tokens * 100 / warning.context_window) if warning.context_window > 0 else 0
                 yield StatusEvent(
-                    message=t("compact_warning_approaching", pct=pct)
+                    message=t("compact_warning_approaching", pct=pct),
+                    presentation="toast",
+                    level="warning",
                 ), None
         # 压缩后重置警告抑制（下次微压缩时清除）
         if compact_state.warning_suppressed:
             compact_state.warning_suppressed = False
 
         # --- 调用模型前检查自动压缩 ---------------
+        tokens_before_compact = context.current_context_tokens(messages)
         messages, was_compacted = await auto_compact_if_needed(
             messages,
             api_client=context.api_client,
             model=context.model,
             system_prompt=context.system_prompt,
             state=compact_state,
-            context_tokens=context.current_context_tokens(messages),
+            context_tokens=tokens_before_compact,
         )
         if was_compacted:
             # 压缩成功后清除 usage 快照，防止同一循环内用压缩前的
@@ -599,7 +604,29 @@ async def run_query(
             # 只回提示不回正文（与 apply_restore 清缓存同一语义）
             if context.file_state_cache is not None:
                 context.file_state_cache.clear()
-            yield StatusEvent(message=t("compact_compacted")), None
+            tokens_after_compact = context.current_context_tokens(messages)
+            window = get_context_window()
+            pct_before = round(tokens_before_compact * 100 / window) if window > 0 else 0
+            pct_after = round(tokens_after_compact * 100 / window) if window > 0 else 0
+            yield StatusEvent(
+                message=t(
+                    "compact_compacted_detail",
+                    before=f"{tokens_before_compact:,}",
+                    after=f"{tokens_after_compact:,}",
+                    pct_before=pct_before,
+                    pct_after=pct_after,
+                ),
+                presentation="toast",
+                level="info",
+            ), None
+        elif compact_state.auto_compact_suspended and not rapid_refill_warned:
+            # 压缩后上下文快速回填，自动压缩已暂停；本轮只提示一次。
+            rapid_refill_warned = True
+            yield StatusEvent(
+                message=t("compact_rapid_refill_blocked"),
+                presentation="toast",
+                level="error",
+            ), None
         # ---------------------------------------------------------------
 
         final_message: ConversationMessage | None = None
@@ -717,7 +744,11 @@ async def run_query(
             )
             prompt_too_long = "prompt" in error_lower and "long" in error_lower
             if prompt_too_long or payload_too_large:
-                yield StatusEvent(message=t("compact_overflow_detected")), None
+                yield StatusEvent(
+                    message=t("compact_overflow_detected"),
+                    presentation="toast",
+                    level="warning",
+                ), None
                 messages, was_compacted = await reactive_compact(
                     messages,
                     api_client=context.api_client,
@@ -727,7 +758,11 @@ async def run_query(
                     strip_media=payload_too_large,
                 )
                 if was_compacted:
-                    yield StatusEvent(message=t("compact_reactive_success")), None
+                    yield StatusEvent(
+                        message=t("compact_reactive_success"),
+                        presentation="toast",
+                        level="info",
+                    ), None
                     # 重试当前轮次（不增加 turn_count）；压缩改变了上下文，
                     # 工具层"已读"缓存同步失效（与自动压缩同一语义）
                     if context.file_state_cache is not None:

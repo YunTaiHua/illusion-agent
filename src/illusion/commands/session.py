@@ -44,13 +44,15 @@ async def context_handler(args: str, context: CommandContext) -> CommandResult:
     subcommand = tokens[0] if tokens else "usage"
 
     if subcommand in ("usage", "__usage__"):
-        # 上下文占用：最后一次 API 调用的真实值 + 新增消息估算
-        estimated_used = context.engine.current_context_tokens()
+        # 上下文占用：真实锚点 + 校准后的增量估算
+        context_usage = context.engine.context_usage()
+        estimated_used = context_usage.total_tokens
         usage = context.engine.total_usage
         context_window = get_context_window()
         percentage = round(estimated_used * 100 / context_window) if context_window > 0 else 0
         remaining = max(0, context_window - estimated_used)
         last_usage = context.engine.last_api_usage
+        used_prefix = "~" if context_usage.confidence == "estimated" else ""
         if last_usage is not None:
             # 最后一次 API 调用的真实分项
             cache_read = last_usage.cache_read_input_tokens
@@ -70,15 +72,37 @@ async def context_handler(args: str, context: CommandContext) -> CommandResult:
                 t("context_input_uncached", uncached=uncached, uncached_pct=uncached_pct),
                 t("context_output_line", output_tokens=output, output_pct=output_pct),
                 t("context_cache_hit_rate", hit_rate=hit_rate),
-                t("context_used_total", used=estimated_used, percentage=percentage),
+                t(
+                    "context_used_total",
+                    used=f"{used_prefix}{estimated_used:,}",
+                    percentage=percentage,
+                ),
                 t("context_remaining", remaining=remaining),
             ]
         else:
             lines = [
                 t("context_usage_title", context_window=context_window),
-                t("context_used_total", used=estimated_used, percentage=percentage),
+                t(
+                    "context_used_total",
+                    used=f"{used_prefix}{estimated_used:,}",
+                    percentage=percentage,
+                ),
                 t("context_remaining", remaining=remaining),
             ]
+        if context_usage.trigger_tokens > 0 and context_window > 0:
+            trigger_pct = round(context_usage.trigger_tokens * 100 / context_window)
+            lines.append(t(
+                "context_trigger_line",
+                trigger=f"{context_usage.trigger_tokens:,}",
+                pct=trigger_pct,
+            ))
+        if context_usage.total_tokens > 0:
+            lines.append(t(
+                "context_breakdown_line",
+                system=f"{context_usage.system_tokens:,}",
+                tools=f"{context_usage.tools_tokens:,}",
+                messages=f"{context_usage.message_tokens:,}",
+            ))
         # 累积用量（缓存 = cache_read + cache_creation）
         cached_total = (
             usage.cache_read_input_tokens + usage.cache_creation_input_tokens

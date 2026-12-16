@@ -22,7 +22,6 @@ from illusion.services.compact.constants import (
     MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
     MICROCOMPACT_THRESHOLD_RATIO,
-    TOKEN_ESTIMATION_PADDING,
     WARNING_THRESHOLD_BUFFER_TOKENS,
 )
 from illusion.services.compact.models import AutoCompactState, TokenWarningState
@@ -32,7 +31,11 @@ log = logging.getLogger(__name__)
 
 
 def estimate_message_tokens(messages: list[ConversationMessage]) -> int:
-    """估算会话消息的总 Token 数，包含 4/3 padding。"""
+    """估算会话消息的总 Token 数。
+
+    这里是未经校准的纯估算；上下文占用与阈值判断通过用量快照按 provider
+    实测比例折算，避免固定系数在不同 tokenizer 上系统性偏高或偏低。
+    """
     total = 0
     for msg in messages:
         for block in msg.content:
@@ -56,7 +59,7 @@ def estimate_message_tokens(messages: list[ConversationMessage]) -> int:
                     total += estimate_tokens(block.signature)
             elif isinstance(block, MediaBlock):
                 total += 2000
-    return int(total * TOKEN_ESTIMATION_PADDING)
+    return total
 
 
 def estimate_conversation_tokens(messages: list[ConversationMessage]) -> int:

@@ -18,6 +18,7 @@ from illusion.engine.stream_events import GoalStatusEvent
 from illusion.goal.model import GoalSettings, GoalVerification
 from illusion.goal.service import GoalService
 from illusion.permissions.modes import PermissionMode
+from illusion.services.compact.usage import DEFAULT_ESTIMATE_RATIO
 
 
 class _StubApiClient:
@@ -52,6 +53,10 @@ def _make_engine(service: GoalService, responses: list[str]) -> QueryEngine:
     engine._cost_tracker = CostTracker()
     engine._last_api_usage = None
     engine._last_api_usage_message_count = 0
+    # 用量校准所需字段：与 __init__ 保持一致
+    engine._estimate_ratio = DEFAULT_ESTIMATE_RATIO
+    engine._tools_tokens_cache = None
+    engine._system_prompt = ""
     engine._cwd = Path(".")
     return engine
 

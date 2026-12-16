@@ -43,7 +43,6 @@ from illusion.services.compact.constants import (
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
     MAX_PTL_RETRIES,
     TIME_BASED_MC_CLEARED_MESSAGE,
-    TOKEN_ESTIMATION_PADDING,
     WARNING_THRESHOLD_BUFFER_TOKENS,
 )
 from illusion.services.compact.message_ops import (
@@ -85,7 +84,6 @@ __all__ = [
     "MAX_OUTPUT_TOKENS_FOR_SUMMARY",
     "MAX_PTL_RETRIES",
     "TIME_BASED_MC_CLEARED_MESSAGE",
-    "TOKEN_ESTIMATION_PADDING",
     "WARNING_THRESHOLD_BUFFER_TOKENS",
     "AutoCompactState",
     "CompactionNoProgressError",

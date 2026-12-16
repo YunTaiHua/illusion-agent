@@ -1143,9 +1143,9 @@ def sync_app_state(bundle: RuntimeBundle) -> None:
     """
     settings = bundle.current_settings()
     bundle.engine.set_max_turns(settings.max_turns)
-    # 上下文占用：最后一次 API 调用的真实值 + 新增消息估算
-    # （压缩后 last_api_usage 被清除，回退到纯估算直到下次 API 调用）
-    context_tokens = bundle.engine.current_context_tokens()
+    # 上下文占用：真实锚点为基准，增量与系统/工具开销按校准比例折算
+    context_usage = bundle.engine.context_usage()
+    context_tokens = context_usage.total_tokens
     # 最后一次 API 调用的真实分项（供 Web 前端展示；无数据时为 0）
     last_usage = bundle.engine.last_api_usage
     usage = bundle.engine.total_usage
@@ -1169,6 +1169,16 @@ def sync_app_state(bundle: RuntimeBundle) -> None:
         context_cache_creation=last_usage.cache_creation_input_tokens if last_usage else 0,
         context_input=last_usage.input_tokens if last_usage else 0,
         context_output=last_usage.output_tokens if last_usage else 0,
+        context_trigger=context_usage.trigger_tokens,
+        context_confidence=context_usage.confidence,
+        context_breakdown={
+            "system": context_usage.system_tokens,
+            "tools": context_usage.tools_tokens,
+            "messages": context_usage.message_tokens,
+            "media": context_usage.media.count,
+        },
+        context_media_count=context_usage.media.count,
+        context_media_bytes=context_usage.media.bytes,
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         cache_read_input_tokens=usage.cache_read_input_tokens,

@@ -487,7 +487,7 @@ export default function App() {
   const [rewindDraft, setRewindDraft] = useState<string | null>(null);
 
   // Toast 状态（persistent：常驻 toast，无自动消失时限，仅手动关闭）
-  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'info'; persistent?: boolean } | null>(null);
+  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' | 'warning'; persistent?: boolean } | null>(null);
   const [toastExiting, setToastExiting] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastHoverRef = useRef(false);
@@ -506,7 +506,7 @@ export default function App() {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastKeyRef.current += 1;
     setToastExiting(false);
-    setToastMessage({ text, type: type as 'success' | 'error' | 'info', persistent });
+    setToastMessage({ text, type: type as 'success' | 'error' | 'info' | 'warning', persistent });
     toastHoverRef.current = false;
     toastPersistentRef.current = persistent;
     if (persistent) return;
@@ -568,9 +568,16 @@ export default function App() {
     //      为 Web Notification）+ 提示音，应用内不再有对应卡片——避免同
     //      一事件"系统横幅 + 应用内 toast"双重打扰。
     session.setOnToast((payload) => {
+      // 压缩是过程提示：应用内 toast 展示，不写入转录，也不透传系统通知。
+      if (payload.kind === 'compact') {
+        showToast(payload.body, payload.level);
+        return;
+      }
       if (isAppSupervised()) return;
       notifyDesktop(payload.title || 'IllusionAgent', payload.body);
-      if (payload.play_sound) playToastSound(payload.level);
+      if (payload.play_sound) {
+        playToastSound(payload.level === 'warning' ? 'info' : payload.level);
+      }
     });
     // 模型请求重试耗尽：失败原因以常驻 toast 展示（无消失时限，手动关闭）
     session.setOnRetryFailed((message) => {
@@ -1877,7 +1884,10 @@ export default function App() {
                 <div
                   key={toastKeyRef.current}
                   className={`h-full animate-progress-shrink ${
-                    toastMessage.type === 'error' ? 'bg-danger/80' : toastMessage.type === 'success' ? 'bg-success/80' : 'bg-primary/80'
+                    toastMessage.type === 'error' ? 'bg-danger/80'
+                      : toastMessage.type === 'success' ? 'bg-success/80'
+                      : toastMessage.type === 'warning' ? 'bg-warning/80'
+                      : 'bg-primary/80'
                   }`}
                   style={{ animationDuration: `${TOAST_DURATION}ms` }}
                 />

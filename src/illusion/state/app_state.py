@@ -63,6 +63,11 @@ class AppState:
     context_cache_creation: int = 0  # 最后一次 API 调用的缓存写入 tokens
     context_input: int = 0  # 最后一次 API 调用的非缓存输入 tokens
     context_output: int = 0  # 最后一次 API 调用的输出 tokens
+    context_trigger: int = 0  # 自动压缩触发阈值
+    context_confidence: str = "estimated"  # measured / mixed / estimated
+    context_breakdown: dict[str, int] | None = None  # system / tools / messages / media
+    context_media_count: int = 0  # 历史中的媒体数量
+    context_media_bytes: int = 0  # 历史中的媒体字节数
     max_tokens: int = 16384  # 最大输出令牌数
     input_tokens: int = 0  # 累积 API input tokens（非缓存）
     output_tokens: int = 0  # 累积 API output tokens

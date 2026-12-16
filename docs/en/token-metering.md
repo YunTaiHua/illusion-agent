@@ -28,11 +28,13 @@ Cumulative Usage: cached=1,230,000 uncached=187,900 output=12,200
 | Input (Uncached) | Uncached input of the **last API call** (these tokens are written to cache by automatic caching and will be cached on the next call) | `last_api_usage.input_tokens` |
 | Output | Output of the **last API call** | `last_api_usage.output_tokens` |
 | Cache Hit Rate | `cache_read` / (`cache_read` + `cache_creation` + `input_tokens`), only counts tokens actually read from cache (see §1.4) | `last_api_usage` |
-| Context Used | Current context occupancy = last API call's `context_size` + estimated delta of messages added after it (§1.5) | `engine.current_context_tokens()` |
+| Context Used | Current context occupancy = real anchor + calibrated ratio × estimated delta (includes system prompt and tool definitions, §1.5) | `engine.context_usage()` |
 | Remaining | Context Window − Context Used | computed |
 | Cumulative Usage | Session totals across all API calls, accumulated by `CostTracker` (cached = hits + writes) | `engine.total_usage` |
 
 Note that the top three lines (Input Cached / Uncached / Output) and Cache Hit Rate describe the **last API call**, while the bottom line describes the **whole session** — they are different scopes.
+
+The real output also appends an "Auto-compact trigger" line and a "Composition" line before the last entries.
 
 Before the first API call, or right after compaction (`last_api_usage` is invalidated), only the estimated lines are shown:
 
@@ -113,7 +115,10 @@ Hit rate = 8000 / (8000 + 4000 + 8000) = 40%
 ### 1.5 Context Occupancy Calculation
 
 ```
-context_tokens = last_api_usage.context_size + estimate(new messages since last API call)
+context_tokens = last_api_usage.context_size + ratio × estimate(messages added since that call)
+
+# No real anchor (new session or right after compaction)
+context_tokens = ratio × (message estimate + system prompt estimate + tool definition estimate)
 ```
 
 where:
@@ -122,9 +127,16 @@ where:
 context_size = input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens
 ```
 
-The last API call's real `context_size` is used as the baseline, and any messages added after that call are estimated locally (character-based heuristic with a 4/3 conservative padding). This mirrors Claude Code's `tokenCountWithEstimation` approach — real usage as the baseline, estimation only for the delta — to avoid underestimating the context (which would cause compaction to trigger too late and the API call to fail).
+The ratio comes from the latest API call's measured input divided by the local estimate. It is
+smoothed over time and clamped to 0.3–3.0, starting at 1.25 when no measurement exists. This
+replaces the fixed 4/3 padding: differences between tokenizers, code or JSON density, and CJK
+share are absorbed by the measured ratio.
 
-After compaction, `last_api_usage` is invalidated and the context falls back to pure estimation until the next API call provides a new real value.
+The snapshot also tracks the system prompt, tool definitions, media count, and media bytes, and
+ships them in the state payload (`context_trigger`, `context_confidence`, `context_breakdown`,
+`context_media_count`/`context_media_bytes`). After compaction the real anchor is invalidated
+and occupancy falls back to "messages + system prompt + tool definitions", marked as
+`estimated`; the next API call corrects it automatically.
 
 ---
 
@@ -134,13 +146,28 @@ Compaction frees context window space when the conversation grows too large. The
 
 ### 2.1 Micro-Compaction (Microcompact)
 
-**What it does:** Clears the content of old compactable tool results (from `read_file`, `bash`, `grep`, `glob`, `web_search`, `web_fetch`, `edit_file`, `write_file`), replacing them with the placeholder `[Old tool result content cleared]`. Keeps the most recent 5 compactable tool results. No LLM call is needed — it is cheap and fast.
+**What it does:** Clears the content of old compactable tool results, replacing them with the
+placeholder `[Old tool result content cleared]`. Compactable tools are `read_file`, `bash`,
+`grep`, `glob`, `web_search`, `web_fetch`, `edit_file`, `write_file`, plus
+`browser_snapshot`, `browser_evaluate`, `browser_tabs`, `browser_wait`, `agent`, `skill`, and
+`task_output`. The most recent 5 tool-call groups are kept; a pass that would free fewer than
+256 tokens does not rewrite history. No LLM call is needed — it is cheap and fast.
 
-**When it triggers:** As the first step of auto-compaction (see below). If micro-compaction alone frees enough tokens to drop below the threshold, full compaction is skipped.
+**When it triggers:** Before every model request, at 90% of the auto-compact threshold. If
+micro-compaction alone frees enough tokens to drop below the auto threshold, full compaction is
+skipped for that request.
 
 ### 2.2 Full Compaction (LLM Summary)
 
-**What it does:** Calls the LLM to generate a structured summary of the older messages, which replaces them. Preserves the most recent 6 messages verbatim. The result is `[summary] + [COMPACT_BOUNDARY marker] + recent messages`. This costs one extra LLM call.
+**What it does:** Calls the LLM to generate a structured summary of the older messages, which
+replaces them. Keeps the most recent 15,000 tokens of history (accumulated from the newest
+message backwards, never splitting a tool-call pair); manual `/compact N` still keeps a message
+count. The result is `[summary] + [COMPACT_BOUNDARY marker] + preserved messages`.
+
+Guards: an empty summarizable history, a summary that references no history anchor, or a result
+that does not reduce occupancy is treated as a failure and rolled back instead of being recorded
+as success. Stale summaries and boundary markers inside the preserved segment are removed so
+summaries cannot accumulate.
 
 **When it triggers:** When micro-compaction is not enough, or when triggered manually via `/compact`.
 
@@ -159,14 +186,18 @@ blocking_limit            = context_window - 3,000                           // 
 | Auto-compact | `context_tokens >= auto_compact_threshold` | Triggers micro-compact first, then full compact if needed |
 | Blocking | `context_tokens >= blocking_limit` (auto-compact disabled) | Blocks further input until manually compacted |
 
-The check runs at the start of every agentic turn inside `run_query`, before the API call. The context value used is the same as `/context usage` displays (last API call's real `context_size` + estimated delta), keeping the two consistent.
+The check runs before every model request inside `run_query`. The context value used is the same
+as `/context usage` displays (real anchor + calibrated delta); the web and terminal usage
+popovers also show this trigger line, and the terminal marks estimated values with a `~` prefix.
 
 ### 2.4 Auto-Compaction Flow
 
-1. At the start of each turn, if `context_tokens >= auto_compact_threshold`, micro-compaction runs first.
-2. The freed tokens are subtracted from `context_tokens`; if it now falls below the threshold, only micro-compaction happened.
-3. Otherwise, full compaction (LLM summary) runs, preserving the recent 6 messages.
-4. After 3 consecutive compaction failures, a circuit breaker stops retrying (the context is irrecoverably over the limit).
+1. Micro-compaction runs before every model request (threshold = 90% of the auto threshold).
+2. If occupancy still reaches the auto threshold, rapid refill is evaluated: triggering
+   compaction again within 3 tool turns counts as a rapid refill, and 3 consecutive rapid
+   refills suspend auto-compaction until the next user input.
+3. Otherwise full compaction runs; a success resets the tool-turn counter.
+4. After 3 consecutive compaction failures, a circuit breaker stops retrying.
 
 ### 2.5 Reactive Compaction
 
@@ -177,8 +208,15 @@ If the API returns a `prompt too long` error, reactive compaction is triggered: 
 After compaction:
 
 - `last_api_usage` is invalidated — the pre-compaction real usage no longer represents the compacted context.
-- `context_tokens` falls back to pure local estimation (with conservative 4/3 padding) until the next API call returns a new real value.
-- The compaction warning is suppressed until the next API response, because token counts are not accurate right after compaction (same behavior as Claude Code's `suppressCompactWarning`).
-- The compaction API call's own usage is **not** added to the cumulative usage — it is internal bookkeeping, same as Claude Code.
+- `context_tokens` falls back to "messages + system prompt + tool definitions" estimated with
+  the calibrated ratio, marked as `estimated`, until the next API call returns a new real value.
+- The compaction warning is suppressed until the next API response, because token counts are not accurate right after compaction.
+- The compaction API call's own usage is **not** added to the cumulative usage — it is internal bookkeeping.
 
 This ensures the context display never shows a stale (over-estimated) value after compaction and self-corrects on the next API call.
+
+### 2.7 Where Notices Appear
+
+On Web / Desktop, compaction notices (approaching threshold, compaction completed, overflow
+recovery, rapid-refill suspension) are shown as toasts and never written into the main chat
+transcript. The terminal keeps showing them in the status line.

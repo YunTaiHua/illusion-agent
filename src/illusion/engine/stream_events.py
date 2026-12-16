@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from illusion.api.usage import UsageSnapshot
 from illusion.engine.messages import ConversationMessage
@@ -147,12 +147,17 @@ class StatusEvent:
         retry_attempt: 模型请求重试序号（1-based；None 表示非重试状态。
             Web 端据此在思考指示器上呈现重连进度，不把重试噪声写进转录）
         retry_max: 模型请求最大重试次数
+        presentation: 展示通道。压缩等过程状态走 toast，不写入主聊天转录；
+            终端仍按状态行处理。
+        level: toast 级别，决定颜色与提示音样式
     """
 
     message: str
     bg_agent: bool = False
     retry_attempt: int | None = None
     retry_max: int | None = None
+    presentation: Literal["transcript", "toast"] = "transcript"
+    level: Literal["info", "warning", "error"] = "info"
 
 
 @dataclass(frozen=True)

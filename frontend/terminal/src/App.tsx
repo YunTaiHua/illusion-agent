@@ -155,6 +155,8 @@ function AppInner({config}: {config: FrontendConfig}): React.JSX.Element {
 	const contextWindow = Number(session.status.context_window ?? 0);
 	const contextTokens = Number(session.status.context_tokens ?? 0);
 	const contextPct = contextWindow > 0 ? Math.min(100, Math.round(contextTokens * 1000 / contextWindow) / 10) : 0;
+	// 估算态（无真实锚点或含未校正增量）用 ~ 前缀标识
+	const contextEstimated = (session.status.context_confidence ?? 'measured') !== 'measured';
 	// 高危操作（如 rm / git reset --hard）只提供两选项（允许一次 / 拒绝），不可会话级豁免
 	const permissionHighRisk = isPermissionModal && session.modal?.high_risk === true;
 
@@ -1062,9 +1064,9 @@ function AppInner({config}: {config: FrontendConfig}): React.JSX.Element {
 						<>
 							<Text> {theme.icons.middleDot} </Text>
 							{t(language, 'contextUsageSummary')
-								.replace('{used}', fmtTokens(contextTokens))
+								.replace('{used}', `${contextEstimated ? '~' : ''}${fmtTokens(contextTokens)}`)
 								.replace('{window}', fmtTokens(contextWindow))
-								.replace('{pct}', contextPct.toFixed(1))}
+								.replace('{pct}', `${contextEstimated ? '~' : ''}${contextPct.toFixed(1)}`)}
 						</>
 					) : null}
 				</Text>

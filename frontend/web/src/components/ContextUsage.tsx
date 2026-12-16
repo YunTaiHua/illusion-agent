@@ -26,6 +26,18 @@ function formatTokens(count: number): string {
 }
 
 /**
+ * 将字节数缩写为媒体占用的展示格式
+ *
+ * @param bytes - 字节数
+ * @returns 不足 1KB 时显示原值，否则以 KB / MB 为单位
+ */
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)}KB`;
+  return `${bytes}B`;
+}
+
+/**
  * API 用量分项
  *
  * @param props.lang - 当前 UI 语言
@@ -92,6 +104,17 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
   const summary = `${formatTokens(used)} / ${formatTokens(capacity)}`;
   const title = capacity > 0 ? `${windowLabel}: ${percent.toFixed(1)}% (${summary})` : windowLabel;
   const cacheRead = Number(status.context_cache_read ?? 0);
+  const trigger = Number(status.context_trigger ?? 0);
+  const confidence = status.context_confidence ?? 'measured';
+  const breakdown = status.context_breakdown;
+  const mediaCount = Number(status.context_media_count ?? 0);
+  const mediaBytes = Number(status.context_media_bytes ?? 0);
+  const triggerPct = capacity > 0 && trigger > 0 ? Math.round(trigger * 1000 / capacity) / 10 : 0;
+  const estimatedHint = confidence === 'estimated'
+    ? t(lang, 'contextConfidenceEstimated')
+    : confidence === 'mixed'
+      ? t(lang, 'contextConfidenceMixed')
+      : null;
 
   // 欢迎态的输入框位于滚动容器内，用 Portal 避免浮层被裁剪。
   // 首帧绘制前对齐圆环右缘，朝空间较大的一侧展开，矮窗口允许浮层内部滚动。
@@ -185,6 +208,34 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
             <p className="mt-2">{t(lang, 'usage_unavailable')}</p>
           )}
           {/* 最近一次 API 调用与会话累积量互不替代，首次调用前只显示窗口汇总 */}
+          {capacity > 0 && triggerPct > 0 && (
+            <div className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-content-disabled">
+              <span>{t(lang, 'contextCompactionTrigger')}</span>
+              <span>{triggerPct.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown && (
+            <div className="mt-2 border-t border-border-light pt-2">
+              <h3 className="font-semibold text-content-primary mb-1">{t(lang, 'contextBreakdown')}</h3>
+              <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 [&>dd]:text-right [&>dd]:text-content-primary">
+                <dt>{t(lang, 'contextBreakdownSystem')}</dt>
+                <dd>{formatTokens(Number(breakdown.system ?? 0))}</dd>
+                <dt>{t(lang, 'contextBreakdownTools')}</dt>
+                <dd>{formatTokens(Number(breakdown.tools ?? 0))}</dd>
+                <dt>{t(lang, 'contextBreakdownMessages')}</dt>
+                <dd>{formatTokens(Number(breakdown.messages ?? 0))}</dd>
+                {mediaCount > 0 && (
+                  <>
+                    <dt>{t(lang, 'contextBreakdownMedia')}</dt>
+                    <dd>{mediaCount} · {formatBytes(mediaBytes)}</dd>
+                  </>
+                )}
+              </dl>
+            </div>
+          )}
+          {estimatedHint && (
+            <p className="mt-2 text-[11px] text-content-disabled">{estimatedHint}</p>
+          )}
           <TokenBreakdown lang={lang} cached={cacheRead + Number(status.context_cache_creation ?? 0)}
             input={Number(status.context_input ?? 0)} output={Number(status.context_output ?? 0)} cacheRead={cacheRead} />
           <TokenBreakdown lang={lang} cached={Number(status.cache_read_input_tokens ?? 0) + Number(status.cache_creation_input_tokens ?? 0)}

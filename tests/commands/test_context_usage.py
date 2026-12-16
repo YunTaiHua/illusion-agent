@@ -5,6 +5,7 @@ import pytest
 
 from illusion.api.usage import UsageSnapshot
 from illusion.commands.session import context_handler
+from illusion.services.compact.usage import ContextUsage
 
 
 @pytest.mark.asyncio
@@ -18,7 +19,9 @@ async def test_context_usage_with_last_api_usage():
         cache_read_input_tokens=175200,
         cache_creation_input_tokens=0,
     )
-    ctx.engine.current_context_tokens.return_value = 200100
+    ctx.engine.context_usage.return_value = ContextUsage(
+        total_tokens=200100, confidence="measured"
+    )
     ctx.engine.total_usage = UsageSnapshot(
         input_tokens=187900,
         output_tokens=12200,
@@ -54,7 +57,9 @@ async def test_context_usage_first_call_hit_rate_zero():
         cache_read_input_tokens=0,
         cache_creation_input_tokens=35200,
     )
-    ctx.engine.current_context_tokens.return_value = 44568
+    ctx.engine.context_usage.return_value = ContextUsage(
+        total_tokens=44568, confidence="measured"
+    )
     ctx.engine.total_usage = UsageSnapshot(
         input_tokens=8800,
         output_tokens=568,
@@ -80,7 +85,9 @@ async def test_context_usage_no_last_api_usage():
     ctx = MagicMock()
     ctx.engine.messages = []
     ctx.engine.last_api_usage = None
-    ctx.engine.current_context_tokens.return_value = 24822
+    ctx.engine.context_usage.return_value = ContextUsage(
+        total_tokens=24822, confidence="measured"
+    )
     ctx.engine.total_usage = UsageSnapshot()
     with patch("illusion.commands.session.load_settings") as ls, \
          patch("illusion.commands.session.get_context_window", return_value=1000000):
@@ -99,7 +106,9 @@ async def test_context_usage_message_has_no_spark_prefix():
     ctx = MagicMock()
     ctx.engine.messages = []
     ctx.engine.last_api_usage = UsageSnapshot(input_tokens=100, output_tokens=50)
-    ctx.engine.current_context_tokens.return_value = 150
+    ctx.engine.context_usage.return_value = ContextUsage(
+        total_tokens=150, confidence="measured"
+    )
     ctx.engine.total_usage = UsageSnapshot(input_tokens=100, output_tokens=50)
     with patch("illusion.commands.session.load_settings") as ls, \
          patch("illusion.commands.session.get_context_window", return_value=1000000):
