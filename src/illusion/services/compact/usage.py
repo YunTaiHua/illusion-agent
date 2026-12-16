@@ -61,7 +61,6 @@ class ContextUsage:
                 "system": self.system_tokens,
                 "tools": self.tools_tokens,
                 "messages": self.message_tokens,
-                "media": self.media.count,
             },
             "context_media_count": self.media.count,
             "context_media_bytes": self.media.bytes,

@@ -256,9 +256,14 @@ async def test_compact_command_works(tmp_path: Path, monkeypatch):
     compact_command, compact_args = registry.lookup("/compact 2")
     compact_result = await compact_command.handler(compact_args, context)
     # 消息可能是中文或英文（取决于 ui_language 设置）
-    assert "Compacted conversation" in compact_result.message or "压缩对话" in compact_result.message
-    # LLM compact 会失败（FakeApiClient），回退到传统方法
-    # 传统方法会添加 boundary marker，所以消息数 >= 3
+    # FakeApiClient 返回空摘要：按“无需压缩/未产生有效结果”提示，不静默降级
+    assert (
+        "Compacted conversation" in compact_result.message
+        or "压缩对话" in compact_result.message
+        or "does not need compaction" in compact_result.message
+        or "无需压缩" in compact_result.message
+    )
+    # 历史保持可用（压缩未产生有效结果时不会被机械截断）
     assert len(context.engine.messages) >= 3
 
 

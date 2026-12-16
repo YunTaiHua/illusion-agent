@@ -479,6 +479,12 @@ export function useBackendSession(config: FrontendConfig, onExit: (code?: number
 			if (message) pushStatic({ role: 'system', text: message } as TranscriptItem);
 			return;
 		}
+		if (event.type === 'toast' && event.toast?.kind === 'compact') {
+			// 压缩类 toast（如接近阈值警告）在终端以系统消息呈现
+			const body = event.toast.body;
+			if (body) pushStatic({ role: 'system', text: body } as TranscriptItem);
+			return;
+		}
 		if (event.type === 'transcript_item' && event.item) {
 			// 跳过后台任务完成通知（<task-notification> XML），它是注入给 LLM 的
 			// 系统消息，不应作为真实用户消息显示

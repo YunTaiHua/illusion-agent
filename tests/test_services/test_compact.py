@@ -849,5 +849,19 @@ def test_plan_summary_messages_keeps_minimum_groups():
     assert trimmed is messages
 
 
+def test_should_emit_warning_throttles_by_interval_and_growth():
+    """接近阈值提示按时间间隔或用量涨幅节流。"""
+    from illusion.services.compact import AutoCompactState, should_emit_warning
+
+    state = AutoCompactState()
+    assert should_emit_warning(state, 85, 1000.0) is True
+    assert should_emit_warning(state, 86, 1001.0) is False
+    # 增长 10 个百分点后再次提示
+    assert should_emit_warning(state, 95, 1002.0) is True
+    assert should_emit_warning(state, 96, 1003.0) is False
+    # 间隔达到 5 分钟后再次提示
+    assert should_emit_warning(state, 97, 1002.0 + 300.0) is True
+
+
 
 

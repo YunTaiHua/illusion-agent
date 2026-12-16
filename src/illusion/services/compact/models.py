@@ -22,6 +22,9 @@ class AutoCompactState:
     consecutive_rapid_refills: int = 0
     # 快速回填熔断后暂停自动压缩，直到下一次用户输入。
     auto_compact_suspended: bool = False
+    # 接近阈值提示的节流状态（上次提示时间与当时的百分比）
+    last_warning_at: float = 0.0
+    last_warning_pct: int = 0
 
 
 @dataclass

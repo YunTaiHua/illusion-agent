@@ -142,7 +142,9 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
         compact_messages,
     )
 
-    preserve_recent: int | None = None
+    # 手动压缩按消息条数保留（与 /compact N 一致），自动压缩才走 token 预算；
+    # 否则历史不足预算时会直接判定“无可摘要历史”，退化成粗略摘要。
+    preserve_recent: int = 6
     custom_instructions: str | None = None
 
     if args:
@@ -171,8 +173,15 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
             custom_instructions=custom_instructions,
             suppress_follow_up=False,
         )
+    except CompactionNoProgressError:
+        # 无可摘要历史或未产生有效结果：不静默退化成粗略摘要，明确告知用户
+        from illusion.config.i18n import t
+        return CommandResult(
+            message=t("compact_no_progress"),
+            replay_messages=context.engine.messages,
+            refresh_state=True,
+        )
     except (
-        CompactionNoProgressError,
         IllusionAgentApiError,
         OSError,
         ValueError,
@@ -181,13 +190,10 @@ async def compact_handler(args: str, context: CommandContext) -> CommandResult:
     ) as exc:
         import logging
         logging.getLogger(__name__).warning("LLM compact failed, falling back to simple compact: %s", exc)
-        if preserve_recent is None:
-            compacted = compact_messages(context.engine.messages)
-        else:
-            compacted = compact_messages(
-                context.engine.messages,
-                preserve_recent=preserve_recent,
-            )
+        compacted = compact_messages(
+            context.engine.messages,
+            preserve_recent=preserve_recent,
+        )
 
     context.engine.load_messages(compacted)
     # 压缩后清除 last_api_usage：压缩前的真实值已不代表压缩后的上下文，

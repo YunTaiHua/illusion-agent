@@ -467,9 +467,10 @@ class QueryContext:
     # 本地估算到 provider 用量的校准比例，以及系统提示与工具定义的估算基线。
     estimate_ratio: float = DEFAULT_ESTIMATE_RATIO
     context_baseline_tokens: int = 0
-    # 压缩成功后通知引擎清除真实用量锚点：UI 需要在压缩完成时立即切到估算口径，
-    # 而不是等下一次 API 调用返回新的真实值。
-    on_compacted: Callable[[], None] | None = None
+    # 压缩成功后通知引擎同步状态（清除真实用量锚点并替换消息列表）：
+    # UI 会在完成的瞬间读取引擎状态，若消息列表仍是压缩前的旧列表，
+    # 估算值会停在压缩前的高占用。
+    on_compacted: Callable[[list[ConversationMessage]], None] | None = None
 
     def current_context_tokens(self, messages: list[ConversationMessage]) -> int:
         """当前上下文占用 = 真实锚点 + 校准后的增量估算。
@@ -532,6 +533,7 @@ async def run_query(
         microcompact_messages,
         reactive_compact,
         should_autocompact,
+        should_emit_warning,
     )
 
     # 使用从 QueryEngine 传入的持久化压缩状态
@@ -540,6 +542,24 @@ async def run_query(
     compact_state.auto_compact_suspended = False
     # 熔断提示只在本轮查询内提示一次，避免每轮刷 toast。
     rapid_refill_warned = False
+
+    def _apply_compaction_success() -> None:
+        """压缩成功后的状态收尾（自动与响应式路径共用）。"""
+        # 压缩成功后清除 usage 快照，防止同一循环内用压缩前的
+        # context_size 判断导致立即重复压缩
+        context.last_api_usage = None
+        context.last_api_usage_message_count = 0
+        if context.on_compacted is not None:
+            context.on_compacted(messages)
+        # 压缩已把历史替换为新列表，之前的微压缩释放量已包含在新估算里。
+        context.microcompact_offset = 0
+        context.compacted = True
+        context.compacted_message_count = len(messages)
+        # 压缩后早期 read 注入的内容已从上下文移除（摘要替代），
+        # 工具层"已读"缓存必须同步失效，否则 read_file 去重命中
+        # 只回提示不回正文（与 apply_restore 清缓存同一语义）
+        if context.file_state_cache is not None:
+            context.file_state_cache.clear()
 
     # 自动恢复模式：主循环空闲期间后台任务已完成，先 drain 积压通知注入为
     # user 消息，让模型在新一轮开始时就能看到通知并继续处理。
@@ -572,9 +592,25 @@ async def run_query(
 
         # --- 模型请求前微压缩：每步先回收可清理的旧工具结果 ---------------
         if context.current_context_tokens(messages) >= get_microcompact_threshold(context.model):
+            # 只有落在真实锚点前缀内的清理不会体现在增量估算里，需要换算后
+            # 从占用中扣除；锚点之后的清理已反映在消息估算中，重复扣减会让
+            # 阈值判断系统性偏低、压缩迟迟不触发。
+            anchor = (
+                context.last_api_usage_message_count
+                if context.last_api_usage is not None
+                else None
+            )
+            prefix_before = (
+                estimate_conversation_tokens(messages[:anchor]) if anchor else 0
+            )
             messages, freed = microcompact_messages(messages)
             if freed:
-                context.microcompact_offset += freed
+                if anchor:
+                    prefix_after = estimate_conversation_tokens(messages[:anchor])
+                    lost_in_prefix = max(0, prefix_before - prefix_after)
+                    context.microcompact_offset += int(
+                        lost_in_prefix * context.estimate_ratio
+                    )
                 logger.info("Microcompact freed ~%d tokens before model request", freed)
 
         # --- 上下文警告检查 ---------------
@@ -585,11 +621,12 @@ async def run_query(
             )
             if warning.is_above_warning_threshold and not warning.is_above_autocompact_threshold:
                 pct = int(warning.estimated_tokens * 100 / warning.context_window) if warning.context_window > 0 else 0
-                yield StatusEvent(
-                    message=t("compact_warning_approaching", pct=pct),
-                    presentation="toast",
-                    level="warning",
-                ), None
+                if should_emit_warning(compact_state, pct, time.monotonic()):
+                    yield StatusEvent(
+                        message=t("compact_warning_approaching", pct=pct),
+                        presentation="toast",
+                        level="warning",
+                    ), None
         # 压缩后重置警告抑制（下次微压缩时清除）
         if compact_state.warning_suppressed:
             compact_state.warning_suppressed = False
@@ -616,21 +653,7 @@ async def run_query(
             context_tokens=tokens_before_compact,
         )
         if was_compacted:
-            # 压缩成功后清除 usage 快照，防止同一循环内用压缩前的
-            # context_size 判断导致立即重复压缩
-            context.last_api_usage = None
-            context.last_api_usage_message_count = 0
-            if context.on_compacted is not None:
-                context.on_compacted()
-            # 压缩已把历史替换为新列表，之前的微压缩释放量已包含在新估算里。
-            context.microcompact_offset = 0
-            context.compacted = True
-            context.compacted_message_count = len(messages)
-            # 压缩后早期 read 注入的内容已从上下文移除（摘要替代），
-            # 工具层"已读"缓存必须同步失效，否则 read_file 去重命中
-            # 只回提示不回正文（与 apply_restore 清缓存同一语义）
-            if context.file_state_cache is not None:
-                context.file_state_cache.clear()
+            _apply_compaction_success()
             tokens_after_compact = context.current_context_tokens(messages)
             window = get_context_window()
             pct_before = round(tokens_before_compact * 100 / window) if window > 0 else 0
@@ -792,14 +815,11 @@ async def run_query(
                     strip_media=payload_too_large,
                 )
                 if was_compacted:
+                    _apply_compaction_success()
                     yield CompactionStatusEvent(
                         stage="finished",
                         message=t("compact_reactive_success"),
                     ), None
-                    # 重试当前轮次（不增加 turn_count）；压缩改变了上下文，
-                    # 工具层"已读"缓存同步失效（与自动压缩同一语义）
-                    if context.file_state_cache is not None:
-                        context.file_state_cache.clear()
                     # 重试当前轮次（不增加 turn_count）
                     turn_count -= 1
                     continue

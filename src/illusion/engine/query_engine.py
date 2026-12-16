@@ -388,6 +388,15 @@ class QueryEngine:
         self._last_api_usage = None
         self._last_api_usage_message_count = 0
 
+    def _on_conversation_compacted(self, messages: list[ConversationMessage]) -> None:
+        """压缩成功后同步引擎状态：清除真实锚点并替换消息列表。
+
+        宿主在压缩完成时会立即读取引擎状态回推 UI；若 _messages 仍是压缩前的
+        旧列表，估算会停在压缩前的高占用，与完成提示矛盾。
+        """
+        self.invalidate_last_api_usage()
+        self._messages = messages
+
     def current_context_tokens(self) -> int:
         """返回当前上下文占用（真实锚点 + 校准后的增量估算）。
 
@@ -1148,7 +1157,7 @@ class QueryEngine:
                 self._system_tools_tokens()
                 + (estimate_tokens(self._system_prompt) if self._system_prompt else 0)
             ),
-            on_compacted=self.invalidate_last_api_usage,
+            on_compacted=self._on_conversation_compacted,
             on_before_tool_execute=self.on_before_tool_execute,
             on_cwd_changed=self._on_execution_directory_changed,
             file_state_cache=self._file_state_cache,

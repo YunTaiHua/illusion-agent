@@ -16,6 +16,7 @@ BrowserManager（build_runtime 注入，仅 browser-use 插件启用时注册）
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
@@ -314,7 +315,9 @@ class BrowserScreenshotTool(BaseTool[BrowserScreenshotInput]):
                 width=shot.width,
                 height=shot.height,
             )
-            persisted = _persist_media(shot.data, shot.mime, context)
+            persisted = await asyncio.to_thread(
+                _persist_media, shot.data, shot.mime, context
+            )
             if persisted is not None:
                 metadata["media_path"] = str(persisted)
             return ToolResult(output=f"[screenshot: {tab.url}]", metadata=metadata)

@@ -337,6 +337,21 @@ export type BackendEvent = {
 	errors?: Record<string, string> | null;
 	/** 最新可用版本号（可选，update_available 事件携带） */
 	latest_version?: string | null;
+	/** 上下文压缩生命周期（web_compaction_status 事件携带） */
+	compaction_status?: {
+		stage: 'started' | 'finished' | 'failed';
+		message?: string;
+		before_tokens?: number | null;
+		after_tokens?: number | null;
+	} | null;
+	/** Toast 通知载荷（toast 事件携带） */
+	toast?: {
+		kind?: string;
+		level?: string;
+		title?: string;
+		body?: string;
+		play_sound?: boolean;
+	} | null;
 	// ---- @ 提及补全（web_file_mentions 事件携带；与 web 端协议同构） ----
 	/** @ 提及补全候选载荷（query 为规范化后的查询串；request_id 在事件顶层字段回显） */
 	web_file_mentions?: {

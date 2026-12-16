@@ -33,27 +33,37 @@ def plan_summary_messages(
     Returns:
         (用于摘要的历史, 被丢弃的轮组数)；未超预算时原样返回
     """
-    if budget <= 0 or estimate_message_tokens(older) <= budget:
+    if budget <= 0:
         return older, 0
 
     groups = _group_messages_by_turn(older)
     if len(groups) <= MIN_SUMMARY_GROUPS:
         return older, 0
 
-    head = groups[0]
-    rest = groups[1:]
+    # 按组预先估算并做前缀和，避免每丢一组就全量重估（O(n²) 会在大历史下
+    # 阻塞事件循环数秒以上）。
+    group_tokens = [estimate_message_tokens(group) for group in groups]
+    total = sum(group_tokens)
+    if total <= budget:
+        return older, 0
+
+    head_tokens = group_tokens[0]
+    remaining = total - head_tokens
+    rest_count = len(groups) - 1
+    drop_index = 1
     dropped = 0
-    while len(rest) > 1:
-        candidate = [msg for group in [head, *rest] for msg in group]
-        if estimate_message_tokens(candidate) <= budget:
-            break
-        rest = rest[1:]
+    while rest_count - dropped > 1 and head_tokens + remaining > budget:
+        remaining -= group_tokens[drop_index]
+        drop_index += 1
         dropped += 1
 
-    if dropped:
-        log.warning(
-            "Summary request trimmed %d oldest turn group(s) to fit %d tokens",
-            dropped,
-            budget,
-        )
-    return [msg for group in [head, *rest] for msg in group], dropped
+    if dropped == 0:
+        return older, 0
+
+    log.warning(
+        "Summary request trimmed %d oldest turn group(s) to fit %d tokens",
+        dropped,
+        budget,
+    )
+    kept_groups = [groups[0], *groups[drop_index:]]
+    return [msg for group in kept_groups for msg in group], dropped

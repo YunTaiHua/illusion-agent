@@ -23,6 +23,8 @@ from illusion.services.compact.constants import (
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
     MICROCOMPACT_THRESHOLD_RATIO,
     WARNING_THRESHOLD_BUFFER_TOKENS,
+    WARNING_TOAST_INTERVAL_SECONDS,
+    WARNING_TOAST_PCT_STEP,
 )
 from illusion.services.compact.media_budget import estimate_media_tokens
 from illusion.services.compact.models import AutoCompactState, TokenWarningState
@@ -169,3 +171,20 @@ def should_autocompact(
     )
     threshold = get_autocompact_threshold(model)
     return token_count >= threshold
+
+
+def should_emit_warning(state: AutoCompactState, pct: int, now: float) -> bool:
+    """接近阈值提示节流：间隔足够或用量再涨一档才返回 True。"""
+    if state.last_warning_at <= 0:
+        state.last_warning_at = now
+        state.last_warning_pct = pct
+        return True
+    if now - state.last_warning_at >= WARNING_TOAST_INTERVAL_SECONDS:
+        state.last_warning_at = now
+        state.last_warning_pct = pct
+        return True
+    if pct - state.last_warning_pct >= WARNING_TOAST_PCT_STEP:
+        state.last_warning_at = now
+        state.last_warning_pct = pct
+        return True
+    return False

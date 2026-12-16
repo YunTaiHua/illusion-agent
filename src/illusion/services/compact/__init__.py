@@ -70,6 +70,7 @@ from illusion.services.compact.token_utils import (
     get_context_window,
     get_microcompact_threshold,
     should_autocompact,
+    should_emit_warning,
 )
 
 __all__ = [
@@ -111,6 +112,7 @@ __all__ = [
     "microcompact_messages",
     "reactive_compact",
     "should_autocompact",
+    "should_emit_warning",
     "strip_images_from_messages",
     "summarize_messages",
 ]
