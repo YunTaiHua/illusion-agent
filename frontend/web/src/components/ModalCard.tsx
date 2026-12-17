@@ -9,13 +9,10 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkSuperscript from '../remarkSuperscript';
-import rehypeHighlight from 'rehype-highlight';
-import rehypeRaw from 'rehype-raw';
 import { t, type UiLanguage } from '../i18n';
 import { toolDisplayName } from '../utils/toolDisplayName';
+import { FilePreviewBody } from './FileViewerModal';
+import type { FileContentPayload } from '../types/protocol';
 
 /**
  * 问题选项接口
@@ -233,6 +230,8 @@ interface QuestionCardProps {
   onRespond: (requestId: string, answer: string) => void;
   /** 多问题切换题目时回调（ChatArea 传入其"回到底部"滚动逻辑，复用现有滚动而非自定义） */
   onTabChange?: () => void;
+  /** 点击"打开"：展开右栏并在文件预览中打开计划文件 */
+  onOpenPlan?: (plan: string, planPath?: string) => void;
 }
 
 /**
@@ -243,7 +242,7 @@ interface QuestionCardProps {
  * @param props - 组件属性
  * @returns 返回问答卡片的 JSX 元素
  */
-export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCardProps) {
+export function QuestionCard({ modal, lang, onRespond, onTabChange, onOpenPlan }: QuestionCardProps) {
   const requestId = String(modal.request_id ?? '');
   const questions: QuestionItem[] = Array.isArray(modal.questions) ? (modal.questions as QuestionItem[]) : [];
   // ---- 多问题状态 ----
@@ -305,18 +304,6 @@ export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCa
    * 提交与回车/按钮点击在同一事件序列中各触发一次。request_id 变化时重置。
    */
   const submittedRef = useRef(false);
-  /** 计划内容弹窗查看状态（与右栏文件预览的弹窗打开一致） */
-  const [planPopOut, setPlanPopOut] = useState(false);
-
-  // 计划弹窗 Esc 关闭（对齐 FileViewerModal 交互）
-  useEffect(() => {
-    if (!planPopOut) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPlanPopOut(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [planPopOut]);
 
   // 切换问题时恢复"其他"输入框的聚焦/显示状态：
   // 若该题已有"其他"输入内容（allOtherText 持久化），则显示输入框与选中态，
@@ -667,7 +654,6 @@ export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCa
   // - 单问题单选：Enter 提交；多选/多问题：Enter 仅勾选/选中，
   //   Ctrl/Cmd+Enter 统一为提交（多问题需全部题目完成）
   const handleCardKeyDown = (e: KeyboardEvent) => {
-    if (planPopOut) return;
     const target = e.target as HTMLElement | null;
     const tag = target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
@@ -792,8 +778,16 @@ export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCa
   const submitHint = !isMultiQuestion && isMultiSelect
     ? (lang === 'zh-CN' ? ' · Ctrl+Enter 提交' : ' · Ctrl+Enter to submit')
     : '';
-  /** 计划内容（类型安全提取；弹窗内渲染时无外层 typeof 守卫） */
+  /** 计划内容（类型安全提取；卡片内预览与右栏文件预览共用同一渲染体） */
   const planText = typeof modal.plan === 'string' ? modal.plan : '';
+  /** 计划文件路径（后端 modal 载荷携带，用于在右栏按文件预览打开） */
+  const planPath = typeof modal.plan_path === 'string' ? modal.plan_path : '';
+  const planPayload = useMemo<FileContentPayload>(() => ({
+    path: planPath || 'plan.md',
+    kind: 'markdown',
+    content: planText,
+    binary: false,
+  }), [planPath, planText]);
 
   /**
    * "其他"行是否处于选中高亮态：
@@ -818,16 +812,16 @@ export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCa
       }}
       className="my-3 rounded-2xl glass-surface overflow-hidden"
     >
-      {typeof modal.plan === 'string' && modal.plan && (
+      {planText && (
         <div className="px-4 pt-3">
-          <div className="border border-info/40 rounded-lg px-3 py-2.5 bg-info/5 max-h-80 overflow-y-auto">
-            <div className="text-info font-semibold text-sm mb-2 flex items-center gap-1.5">
+          {/* 与右栏文件预览同一渲染方式（Markdown 渲染 + 箭头滚动条）；
+              高度随内容自适应，内容超出时在预览区内滚动 */}
+          <div className="plan-preview border border-info/40 rounded-lg overflow-hidden max-h-80 flex flex-col bg-surface-card">
+            <div className="text-info font-semibold text-sm px-3 pt-2.5 pb-2 flex items-center gap-1.5 shrink-0">
               <span>{t(lang, 'planReview')}</span>
             </div>
-            <div className="text-sm prose prose-sm max-w-none text-content-primary select-text">
-              <ReactMarkdown remarkPlugins={[remarkGfm, remarkSuperscript]} rehypePlugins={[rehypeHighlight, rehypeRaw]}>
-                {modal.plan}
-              </ReactMarkdown>
+            <div className="min-h-0 overflow-y-auto preview-scroll">
+              <FilePreviewBody lang={lang} payload={planPayload} loading={false} />
             </div>
           </div>
         </div>
@@ -1107,17 +1101,17 @@ export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCa
           次要按钮带 border-border-medium 细线框；onMouseDown preventDefault 保持卡片持有焦点，
           键盘导航在鼠标点击按钮后依然可用 */}
       <div data-card-footer className="px-4 py-3 flex items-center justify-between">
-        {/* 左侧：计划弹窗打开（有 plan 时）+ 重置按钮（多问题时） */}
+        {/* 左侧：打开计划预览（有 plan 时）+ 重置按钮（多问题时） */}
         <div className="flex items-center gap-1.5">
-          {typeof modal.plan === 'string' && modal.plan && (
+          {planText && (
             <button
-              onClick={() => setPlanPopOut(true)}
+              onClick={() => onOpenPlan?.(planText, planPath || undefined)}
               onMouseDown={(e) => e.preventDefault()}
-              title={t(lang, 'popout_preview')}
-              aria-label={t(lang, 'popout_preview')}
+              title={t(lang, 'open_action')}
+              aria-label={t(lang, 'open_action')}
               className={FOOTER_BTN_SECONDARY + ' shrink-0'}
             >
-              {t(lang, 'popout_preview')}
+              {t(lang, 'open_action')}
             </button>
           )}
           {isMultiQuestion && Object.keys(multiAnswers).length > 0 && (
@@ -1201,46 +1195,6 @@ export function QuestionCard({ modal, lang, onRespond, onTabChange }: QuestionCa
         </div>
       </div>
     </div>
-
-    {/* 计划内容弹窗：卡片左下角"弹窗打开"触发放大形态（对齐 FileViewerModal 交互） */}
-    {planPopOut && (
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6"
-        onClick={() => setPlanPopOut(false)}
-        role="dialog"
-        aria-modal="true"
-      >
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="relative bg-surface-card border border-border-light rounded-2xl shadow-card w-full max-w-3xl h-[75vh] flex flex-col overflow-hidden modal-origin-center animate-scale-in"
-        >
-          <div className="px-5 py-3 border-b border-border-light flex items-center gap-3 shrink-0">
-            <div className="flex-1 min-w-0">
-              <div className="text-sm font-semibold text-content-primary truncate">
-                {t(lang, 'planReview')}
-              </div>
-            </div>
-            <button
-              onClick={() => setPlanPopOut(false)}
-              title={t(lang, 'image_preview_close')}
-              aria-label={t(lang, 'image_preview_close')}
-              className="w-7 h-7 flex items-center justify-center rounded-lg text-content-secondary glass-option-hover hover:text-content-primary transition-colors cursor-pointer shrink-0"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                <path d="M18 6L6 18M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-          <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 select-text">
-            <div className="text-sm prose prose-sm max-w-none text-content-primary">
-              <ReactMarkdown remarkPlugins={[remarkGfm, remarkSuperscript]} rehypePlugins={[rehypeHighlight, rehypeRaw]}>
-                {planText}
-              </ReactMarkdown>
-            </div>
-          </div>
-        </div>
-      </div>
-    )}
     </>
   );
 }

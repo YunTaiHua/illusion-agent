@@ -1197,6 +1197,26 @@ export default function App() {
     if (dockCloseTimerRef.current !== null) window.clearTimeout(dockCloseTimerRef.current);
   }, []);
 
+  /**
+   * 在右栏文件预览打开计划文件（计划审批卡片"打开"按钮）
+   *
+   * 展开右栏并打开计划文件预览：先取消进行中的收起过渡，并置位"用户已手动
+   * 调整右栏"标记，避免新预览 tab 触发的自动最大化把刚展开的右栏再次折叠。
+   */
+  const handleOpenPlanPreview = useCallback((plan: string, planPath?: string) => {
+    if (panelCloseTimerRef.current !== null) {
+      window.clearTimeout(panelCloseTimerRef.current);
+      panelCloseTimerRef.current = null;
+    }
+    rightPanelClosingRef.current = false;
+    setRightPanelClosing(false);
+    userAdjustedPanelsRef.current = true;
+    setPreviewHidden(false);
+    setPreviewPopOut(false);
+    changeRightPanel('expanded');
+    session.openPlanPreview(plan, planPath);
+  }, [changeRightPanel, session.openPlanPreview]);
+
   // 右栏数据源回调：useCallback 稳定引用，避免内联箭头导致
   // FileTreeSection / GitSection 的自动拉取 effect 每帧重跑（无效抖动）
   const handleRequestFileTree = useCallback((path?: string, force?: boolean) => {
@@ -1657,6 +1677,7 @@ export default function App() {
           terminatedTurns={session.terminatedTurns} connected={session.connected}
           modal={session.modal} onPermissionResponse={handlePermissionResponse}
           onQuestionResponse={handleQuestionResponse}
+          onOpenPlanPreview={handleOpenPlanPreview}
           bottomInset={composerOverlayHeight}
           restoringSessionId={session.restoringSessionId ?? (session.awaitingNewSession ? '__pending_new__' : null)}
           onRewindToTurn={handleRewindToTurn} onRegenerate={handleRegenerate}

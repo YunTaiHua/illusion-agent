@@ -3829,6 +3829,11 @@ class WebBackendHost:
                     }
                 ],
             }
+            # 计划文件路径：前端"打开"按钮据此在右栏文件预览中打开计划文件
+            from illusion.config.plan_file import DEFAULT_SESSION_ID, get_plan_file_path
+            plan_file = get_plan_file_path(session_id or DEFAULT_SESSION_ID)
+            if plan_file.is_file():
+                modal_payload["plan_path"] = str(plan_file)
             await self._emit(
                 BackendEvent(
                     type="modal_request",

@@ -591,6 +591,8 @@ export interface WebSocketSessionState {
   requestGitStatus: () => void;
   /** 打开文件预览（web_read_file，内容视图；已打开同键 tab 时仅激活不重读） */
   openFilePreview: (path: string) => void;
+  /** 在预览列打开计划文件（优先按 planPath 读取真实文件，缺失时合成 Markdown 预览） */
+  openPlanPreview: (plan: string, planPath?: string) => void;
   /** 在预览卡片中打开/激活内置浏览器 Tab（未运行则启动） */
   openBrowserPreview: (options?: { activateNewestBrowserTab?: boolean }) => void;
   /** 打开文件 diff 预览（web_file_diff，相对 HEAD 的变更视图） */
@@ -1578,6 +1580,33 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const openFileDiff = useCallback((path: string): void => {
     openPreviewTab(path, 'diff');
   }, [openPreviewTab]);
+
+  /**
+   * 在预览列打开计划文件（计划审批卡片"打开"按钮）
+   *
+   * planPath 存在时按真实文件读取（计划文件绝对路径）；缺失时退化为
+   * 合成预览 tab（Markdown 载荷直接注入），保证按钮始终可用。
+   */
+  const openPlanPreview = useCallback((plan: string, planPath?: string): void => {
+    if (planPath) {
+      openPreviewTab(planPath, 'content');
+      return;
+    }
+    // 合成 tab 键沿用 content| 前缀，避免与真实路径 tab 键冲突
+    const key = 'content|plan-preview';
+    const payload: FileContentPayload = {
+      path: 'plan.md', kind: 'markdown', content: plan, binary: false,
+    };
+    const tabs = previewTabsRef.current;
+    if (tabs.some((tb) => tb.key === key)) {
+      applyPreviewTabs(tabs.map((tb) => (tb.key === key ? { ...tb, payload, loading: false } : tb)));
+    } else {
+      applyPreviewTabs([...tabs, {
+        key, path: 'plan.md', kind: 'content', payload, loading: false, synthetic: true,
+      }]);
+    }
+    setActivePreviewKey(key);
+  }, [openPreviewTab, applyPreviewTabs]);
 
   /** 零 tab 时的占位标签页键（用户打开浏览器但后端尚无 tab：显示引导层） */
   const BROWSER_PLACEHOLDER_KEY = browserPreviewPlaceholderKey;
@@ -3412,7 +3441,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       activePreviewKey,
       activePreviewTab: previewTabs.find((tb) => tb.key === activePreviewKey) ?? null,
       activatePreviewTab, closePreviewTab, closeOtherPreviewTabs, closeAllPreviewTabs, switchPreviewTabKind,
-      requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
+      requestFileTree, requestGitStatus, openFilePreview, openPlanPreview, openFileDiff, openBrowserPreview, closeFilePreview,
       requestAgentTasks, stopAgentTask, viewAgentSummary, requestSessionFiles, openSessionFile, readMedia,
       ready, firstLogin, showThinking,
       swarmTeammates, swarmNotifications, connected, connectionError,
@@ -3475,7 +3504,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     taskOutputs, openTaskOutput,
     previewTabs, activePreviewKey,
     activatePreviewTab, closePreviewTab, closeOtherPreviewTabs, closeAllPreviewTabs, switchPreviewTabKind,
-    requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
+    requestFileTree, requestGitStatus, openFilePreview, openPlanPreview, openFileDiff, openBrowserPreview, closeFilePreview,
     requestAgentTasks, stopAgentTask, viewAgentSummary, requestSessionFiles, openSessionFile, readMedia,
     ready, firstLogin, showThinking, swarmTeammates, swarmNotifications,
     connected, connectionError, sessionViews, sessionList, activeSessionId,

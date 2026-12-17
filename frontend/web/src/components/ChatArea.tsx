@@ -427,6 +427,8 @@ interface ChatAreaProps {
   ) => void;
   /** 问答响应回调 */
   onQuestionResponse: (requestId: string, answer: string) => void;
+  /** 在右栏文件预览打开计划文件（plan 文本兜底 planPath 缺失场景） */
+  onOpenPlanPreview?: (plan: string, planPath?: string) => void;
   /** 底部悬浮输入区高度（px）：滚动内容底部留出同等空间，滚动条区域覆盖输入区 */
   bottomInset?: number;
   /** 正在恢复的会话 ID（可选，非空时显示居中加载卡片覆盖转录区） */
@@ -482,6 +484,7 @@ export default function ChatArea({
   modal,
   onPermissionResponse,
   onQuestionResponse,
+  onOpenPlanPreview,
   bottomInset = 0,
   restoringSessionId,
   onRewindToTurn,
@@ -1291,6 +1294,7 @@ export default function ChatArea({
                   lang={lang}
                   onRespond={onQuestionResponse}
                   onTabChange={scrollToBottom}
+                  onOpenPlan={onOpenPlanPreview}
                 />
               )}
             </div>
