@@ -305,6 +305,10 @@ interface SessionViewState {
   retryStatus: { attempt: number; max: number } | null;
   /** 上下文压缩进行中文案（web_compaction_status；null 表示未在压缩） */
   compactionMessage: string | null;
+  /** 后台代理状态文案（bg_agent_status；思考指示器展示，随行结束清空） */
+  bgAgentLabel: string | null;
+  /** 后端行任务是否在途（line_started 置位，line_complete / finishLine 清除） */
+  lineRunning: boolean;
   /** Goal 完成验证进行中（无流式输出的空白窗口，届时显示目标验证指示器） */
   goalVerifying: boolean;
   /** Goal 首轮工作开始中（尚未验证） */
@@ -709,6 +713,8 @@ function createSessionView(id: string, cwd: string = ''): SessionViewState {
     stopping: false,
     retryStatus: null,
     compactionMessage: null,
+    bgAgentLabel: null,
+    lineRunning: false,
     goalVerifying: false,
     goalStarting: false,
     terminatedTurns: [],
@@ -859,7 +865,6 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const [showThinking, setShowThinking] = useState(true);
   const [swarmTeammates, setSwarmTeammates] = useState<SwarmTeammateSnapshot[]>([]);
   const [swarmNotifications, setSwarmNotifications] = useState<SwarmNotificationSnapshot[]>([]);
-  const [bgAgentLabel, setBgAgentLabel] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   /** 遮罩层连接错误（认证失败 / 后端不可达），onopen 与探测到可达时清空 */
   const [connectionError, setConnectionError] = useState<WebConnectionError | null>(null);
@@ -1125,7 +1130,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     patchView(sid, {
       items, liveTurnStartIndex: null, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false,
       pendingToolCalls: [], turnOutline: null, firstLoadedTurn: 1, loadingHistory: false,
-      retryStatus: null, compactionMessage: null,
+      retryStatus: null, compactionMessage: null, bgAgentLabel: null,
       terminatedTurns: [],
       transcriptReplaceTick: (viewsRef.current[sid]?.transcriptReplaceTick ?? 0) + 1,
     });
@@ -1161,7 +1166,9 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     const stopped = terminated || view.stopping || lineHadErrorRef.current[sid] === true;
     lineHadErrorRef.current[sid] = false;
     let terminatedTurns = view.terminatedTurns;
-    if (stopped && view.liveTurnStartIndex !== null) {
+    // 仅当本行确实产生了转录项才归属到轮次：自动续行尚未输出即失败时
+    // liveTurnStartIndex 指向历史末尾，不得把上一已完成轮误标为终止轮
+    if (stopped && view.liveTurnStartIndex !== null && view.liveTurnStartIndex < view.items.length) {
       const start = view.liveTurnStartIndex;
       // 轮序号 = [1, start] 范围内的 user 计数（user 项在 i>0 处开新轮，
       // 首项开轮 0；start 恰为本轮 user 时计入自身）。后台续轮无新 user，
@@ -1177,7 +1184,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     }
     patchView(sid, { items, assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false,
       pendingToolCalls: [], busy: false, liveTurnStartIndex: null, stopping: false,
-      retryStatus: null, compactionMessage: null,
+      retryStatus: null, compactionMessage: null, bgAgentLabel: null, lineRunning: false,
       ...(terminatedTurns !== view.terminatedTurns ? { terminatedTurns } : {}) });
   }, [discardBuffer, patchView]);
 
@@ -2327,10 +2334,27 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
 
         // 只有实际模型/工具活动开启动态范围。命令置 busy 时，上一轮仍保持完成态。
         const beginActivity = () => {
+          const patch: Partial<SessionViewState> = {};
           if (view.liveTurnStartIndex === null || view.busy !== 'line') {
-            patchView(sid, { busy: 'line', liveTurnStartIndex: view.liveTurnStartIndex ?? view.items.length });
+            patch.busy = 'line';
+            patch.liveTurnStartIndex = view.liveTurnStartIndex ?? view.items.length;
           }
+          // 模型/工具活动已开始：后台状态文案属于等待窗口，不再继续展示
+          if (view.bgAgentLabel) patch.bgAgentLabel = null;
+          if (Object.keys(patch).length > 0) patchView(sid, patch);
         };
+        // 后端发起的新行（后台完成恢复 / goal 续跑）：没有本地提交事件，
+        // 立即进入运行态；命令查询占用 busy 对象时不覆盖其所有权，仅记录
+        // 行在途与动态起点（查询回执后由 lineRunning 决定是否保持 busy）
+        if (evt.type === 'line_started') {
+          patchView(sid, {
+            lineRunning: true,
+            phase: 'thinking',
+            liveTurnStartIndex: view.liveTurnStartIndex ?? view.items.length,
+            ...(view.busy ? {} : { busy: 'line' as const }),
+          });
+          return;
+        }
         if (evt.type === 'assistant_delta') {
           if (!evt.reasoning && !evt.message) return;
           beginActivity();
@@ -2363,8 +2387,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         // 模型请求重试进度：更新指示器状态（思考中→重连中...N/M），
         // 错误详情随 message 携带但不进转录；流式恢复时由 assistant_delta 清除
         if (evt.type === 'web_retry_status' && evt.retry_status) {
-          // 后台续轮（无新 user 消息）没有 beginActivity 入口：重试事件
-          // 本身证明行任务在途，须进入 busy 才能显示重连指示器
+          // 兜底：重试事件本身证明行任务在途（自动续轮由 line_started
+          // 进入运行态），确保重连指示器有 busy 承载
           beginActivity();
           const attempt = Math.max(1, Number(evt.retry_status.attempt) || 1);
           const max = Math.max(attempt, Number(evt.retry_status.max) || attempt);
@@ -2411,7 +2435,17 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         }
         if (evt.type === 'line_complete') {
           // 行任务均带 session_id。无归属的面板请求异常也会补发 line_complete。
-          if (!evt.session_id || typeof view.busy === 'object') return;
+          if (!evt.session_id) return;
+          if (typeof view.busy === 'object') {
+            // 命令查询仍持有 busy 所有权（如 compact）：只结束行状态，
+            // busy 留给查询回执释放，避免打断查询归属匹配
+            lineHadErrorRef.current[sid] = false;
+            patchView(sid, {
+              goalStarting: false, goalVerifying: false,
+              bgAgentLabel: null, liveTurnStartIndex: null, lineRunning: false,
+            });
+            return;
+          }
           patchView(sid, { goalStarting: false, goalVerifying: false });
           const waiting = submittedLinesRef.current[sid] ?? 0;
           if (waiting > 1) {
@@ -2833,9 +2867,9 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           return;
         }
 
-        // 后台 agent 状态提示
+        // 后台 agent 状态提示（会话级：思考指示器展示，避免多会话串台）
         if (evt.type === 'bg_agent_status') {
-          setBgAgentLabel(evt.message ?? null);
+          patchView(sid, { bgAgentLabel: evt.message ?? null });
           return;
         }
       }
@@ -3189,7 +3223,9 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           // compact 可先发文本提示再发替换快照；迟到快照不得覆盖新行。
           if (sid && (ownsQuery || !owner)) replaceTranscript(sid, stripReplayItems(payload as TranscriptItem[]));
         }
-        if (sid && ownsQuery) patchView(sid, { busy: false });
+        if (sid && ownsQuery) patchView(sid, {
+          busy: viewsRef.current[sid]?.lineRunning ? 'line' : false,
+        });
         return;
       }
 
@@ -3288,7 +3324,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           const starting = gs.kind === 'starting';
           const verifying = gs.kind === 'verifying';
           patchView(goalSid, starting || verifying
-            ? { goalStarting: starting, goalVerifying: verifying, busy: 'line', phase: 'thinking' }
+            ? { goalStarting: starting, goalVerifying: verifying }
             : { goalStarting: false, goalVerifying: false });
         }
         if (gs.kind === 'continued' && gs.iteration != null) {
@@ -3351,6 +3387,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       reasoningStreaming: view?.reasoningStreaming ?? false,
       retryStatus: view?.retryStatus ?? null,
       compactionMessage: view?.compactionMessage ?? null,
+      bgAgentLabel: view?.bgAgentLabel ?? null,
       terminatedTurns: view?.terminatedTurns ?? [],
       restoringSessionId: view?.restoring ? view.id : null,
       setRestoringSessionId: (id: string | null) => {
@@ -3378,7 +3415,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
       requestAgentTasks, stopAgentTask, viewAgentSummary, requestSessionFiles, openSessionFile, readMedia,
       ready, firstLogin, showThinking,
-      swarmTeammates, swarmNotifications, bgAgentLabel, connected, connectionError,
+      swarmTeammates, swarmNotifications, connected, connectionError,
       bootstrapping,
       awaitingNewSession,
       modelSwitching, setModelSwitching,
@@ -3441,7 +3478,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     requestFileTree, requestGitStatus, openFilePreview, openFileDiff, openBrowserPreview, closeFilePreview,
     requestAgentTasks, stopAgentTask, viewAgentSummary, requestSessionFiles, openSessionFile, readMedia,
     ready, firstLogin, showThinking, swarmTeammates, swarmNotifications,
-    bgAgentLabel, connected, connectionError, sessionViews, sessionList, activeSessionId,
+    connected, connectionError, sessionViews, sessionList, activeSessionId,
     workspaces, resourcesCwd, awaitingNewSession,
     activateSession, newSession, setInlineOptions, patchView,
     requestWorkspaces, addWorkspace, removeWorkspace, requestResources,

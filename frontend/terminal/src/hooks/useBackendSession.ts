@@ -420,6 +420,7 @@ export function useBackendSession(config: FrontendConfig, onExit: (code?: number
 	 * - state_snapshot: 状态快照更新
 	 * - tasks_snapshot: 任务列表更新
 	 * - transcript_item: 新增转录项
+	 * - line_started: 后端发起的新行开始（自动恢复/goal 续跑）
 	 * - assistant_delta: 助手流式回复增量
 	 * - assistant_complete: 助手回复完成
 	 * - line_complete: 行处理完成
@@ -494,10 +495,17 @@ export function useBackendSession(config: FrontendConfig, onExit: (code?: number
 			pushStatic(event.item as TranscriptItem);
 			return;
 		}
+		if (event.type === 'line_started') {
+			// 后端发起的新行（后台完成恢复 / goal 续跑）：无本地提交入口，
+			// 立即进入运行态，不再等到首个模型流式事件才激活
+			setBusy(true);
+			return;
+		}
 		if (event.type === 'assistant_delta') {
-			// 后台完成自动恢复等路径没有前置 submit_line，需在首个 delta 时
-			// 进入 busy（与 web 端一致），否则 LLM 已在响应但输入框仍可用
+			// 兜底：模型开始响应时确保进入 busy（正常由 line_started 或
+			// 本地提交置位），否则 LLM 已在响应但输入框仍可用
 			assistantFlushedForToolRef.current = false;
+			setBgAgentLabel(null);
 			setBusy(true);
 			if (event.reasoning) {
 				reasoningBufferRef.current += event.reasoning;
@@ -530,6 +538,7 @@ export function useBackendSession(config: FrontendConfig, onExit: (code?: number
 				assistantFlushTimerRef.current = null;
 			}
 			flushAssistantDelta();
+			setBgAgentLabel(null);
 
 			// 如果 tool_started 已经将文本提交到静态列表，则跳过
 			if (!assistantFlushedForToolRef.current) {
@@ -582,6 +591,7 @@ export function useBackendSession(config: FrontendConfig, onExit: (code?: number
 					assistantFlushedForToolRef.current = true;
 				}
 				setBusy(true);
+				setBgAgentLabel(null);
 				// 工具调用全过程保持在 pendingToolCalls 状态（非 Static），
 				// 以便对 ● 做闪烁动画，直到 tool_completed 才推入 staticItems
 				const toolInput = event.item.tool_input ?? event.tool_input;

@@ -1264,23 +1264,39 @@ class QueryEngine:
         checker = getattr(self, "_permission_checker", None)
         return getattr(checker, "effective_mode", None) == PermissionMode.PLAN
 
+    def can_prepare_goal_continuation(self) -> bool:
+        """同步判断当前是否具备 goal 自动续跑条件（不触发完成验证）。
+
+        与 prepare_goal_continuation 的前置检查共用同一判定；供会话
+        驱动器在可能耗时的验证前预判自动工作类型。
+        """
+        service = self._goal_service
+        if service is None or service.record is None:
+            return False
+        record = service.record
+        if record.status != "active":
+            return False
+        if self._is_plan_mode():
+            return False
+        tracker = self._background_tracker
+        return not (
+            tracker is not None
+            and (tracker.has_pending() or tracker.has_completions())
+        )
+
     async def prepare_goal_continuation(self) -> GoalDecision | None:
         """检查 active goal 并准备下一轮自动续跑。
 
         返回 GoalDecision：prompt 非空表示存在续跑回合；prompt 为空时
         event 可能携带完成/暂停/超预算状态事件；无目标或需推迟时返回 None。
         """
+        if not self.can_prepare_goal_continuation():
+            return None
         service = self._goal_service
-        if service is None or service.record is None:
-            return None
+        assert service is not None
         record = service.record
-        if record.status != "active":
-            return None
-        if self._is_plan_mode():
-            return None
+        assert record is not None
         tracker = self._background_tracker
-        if tracker is not None and (tracker.has_pending() or tracker.has_completions()):
-            return None
         block_reason = service.continuation_block_reason()
         if block_reason == "budget":
             service.mark_budget_limited()
@@ -1294,7 +1310,7 @@ class QueryEngine:
         # 避免目标刚创建就必然失败一次验证，也缩短启动等待。
         if record.continuations == 0 and record.last_verification is None:
             iteration = service.admit_continuation()
-            prompt = render_goal_continuation_prompt(service.record)
+            prompt = render_goal_continuation_prompt(record)
             await self._flush_goal_state(force=True)
             return GoalDecision(
                 prompt=prompt,
@@ -1334,7 +1350,7 @@ class QueryEngine:
                 )
             )
         iteration = service.admit_continuation()
-        prompt = render_goal_continuation_prompt(service.record, verification)
+        prompt = render_goal_continuation_prompt(record, verification)
         await self._flush_goal_state(force=True)
         return GoalDecision(
             prompt=prompt,

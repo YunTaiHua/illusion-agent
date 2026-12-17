@@ -410,6 +410,8 @@ interface ChatAreaProps {
   retryStatus?: { attempt: number; max: number } | null;
   /** 上下文压缩进行中文案（非空时思考指示器显示该文案） */
   compactionMessage?: string | null;
+  /** 后台代理状态文案（非空时思考指示器显示该文案） */
+  bgAgentLabel?: string | null;
   /** 非正常完成的轮次（绝对轮号）：思考块与工具流保持展开不自动折叠 */
   terminatedTurns?: number[];
   /** 是否已连接 */
@@ -472,6 +474,7 @@ export default function ChatArea({
   goalStarting,
   retryStatus,
   compactionMessage,
+  bgAgentLabel,
   terminatedTurns,
   connected,
   modal,
@@ -577,7 +580,12 @@ export default function ChatArea({
   const toolInputMap = useStableToolInputMap(staticItems);
 
   // 此判断只用于等待指示器；模型的一次 assistant_complete 可以接着调用工具或继续输出。
-  const lastReplyDone = staticItems[staticItems.length - 1]?.role === "assistant";
+  // 上一行结尾的 assistant 不属于当前行（后端发起的自动续行由 line_started
+  // 把 liveTurnStartIndex 置为历史末尾），不得抑制本行的等待指示器。
+  const lastIndex = staticItems.length - 1;
+  const lastReplyDone = lastIndex >= 0
+    && staticItems[lastIndex]?.role === "assistant"
+    && (liveTurnStartIndex === null || lastIndex >= liveTurnStartIndex);
   const waitingForModel = busy && !assistantBuffer && !streamingReasoning
     && pendingToolCalls.length === 0 && !lastReplyDone;
   // 模型请求重连中：指示器在等待与流式两种状态下都显示重连进度
@@ -1255,7 +1263,7 @@ export default function ChatArea({
                           ? t(lang, "goal_verifying")
                           : goalStarting
                             ? t(lang, "goal_starting")
-                            : undefined
+                            : (bgAgentLabel ?? undefined)
                     }
                   />
                 </div>

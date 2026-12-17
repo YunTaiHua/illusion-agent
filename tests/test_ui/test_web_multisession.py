@@ -12,15 +12,16 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from illusion.runtime.session_driver import SessionWork
 from illusion.ui.protocol import BackendEvent, FrontendRequest
 from illusion.ui.web.session_runtime import SessionRuntime
-from illusion.ui.web.ws_host import WebBackendHost, _WorkspaceState, _cwd_key
-from illusion.runtime.session_driver import SessionWork
+from illusion.ui.web.ws_host import WebBackendHost, _cwd_key, _WorkspaceState
 from illusion.ui.web.ws_web_api import WebApiDispatcher
 from illusion.utils.aioqueue import Queue
 
@@ -687,6 +688,9 @@ async def test_auto_work_does_not_clobber_user_turn(monkeypatch):
         def __init__(self, engine: Any) -> None:
             del engine
 
+        def pending_kind(self) -> str:
+            return "background"
+
         async def next_work(self) -> SessionWork:
             return SessionWork(kind="background")
 
@@ -708,3 +712,197 @@ async def test_auto_work_does_not_clobber_user_turn(monkeypatch):
     assert session.busy is True
     holders[0].cancel()
     await asyncio.gather(holders[0], return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_auto_work_emits_line_started_for_background(monkeypatch):
+    """后台完成恢复未出模型输出前先下发 line_started，前端立即进入运行态。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    session.engine._background_tracker.has_completions.return_value = True
+    emitted: list[BackendEvent] = []
+    before_process: list[list[str]] = []
+
+    async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+        if kwargs.get("session_id"):
+            event.session_id = kwargs["session_id"]
+        emitted.append(event)
+
+    async def fake_process(sess: SessionRuntime) -> bool:
+        del sess
+        before_process.append([e.type for e in emitted])
+        return True
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_process_bg_completions", fake_process)
+    monkeypatch.setattr(host, "_schedule_followup", MagicMock())
+
+    await host._auto_work(session)
+
+    assert [e.type for e in emitted] == ["line_started"]
+    assert emitted[0].session_id == "a"
+    assert before_process == [["line_started"]]
+    assert session.phase == "thinking"
+
+
+@pytest.mark.asyncio
+async def test_auto_work_announces_goal_before_preparing_work(monkeypatch):
+    """goal 续跑在准备阶段（含验证）前即下发 line_started 与等待类型。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    emitted: list[BackendEvent] = []
+
+    async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+        if kwargs.get("session_id"):
+            event.session_id = kwargs["session_id"]
+        emitted.append(event)
+
+    seen_at_prepare: list[list[str]] = []
+
+    class _Driver:
+        def __init__(self, engine: Any) -> None:
+            del engine
+
+        def pending_kind(self) -> str:
+            return "goal"
+
+        async def next_work(self) -> SessionWork:
+            seen_at_prepare.append([e.type for e in emitted])
+            return SessionWork(kind="goal", prompt="goal prompt")
+
+    async def fake_process(sess: SessionRuntime, work: SessionWork) -> None:
+        del sess, work
+        seen_at_prepare.append([e.type for e in emitted])
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_schedule_followup", MagicMock())
+    monkeypatch.setattr("illusion.ui.web.ws_host.SessionDriver", _Driver)
+    monkeypatch.setattr(host, "_process_goal_work", fake_process)
+    session.engine.goal_service = SimpleNamespace(
+        record=SimpleNamespace(status="active", continuations=0, last_verification=None)
+    )
+
+    await host._auto_work(session)
+
+    assert [e.type for e in emitted] == ["line_started", "goal_status"]
+    assert emitted[1].goal_status is not None
+    assert emitted[1].goal_status["kind"] == "starting"
+    assert seen_at_prepare == [["line_started", "goal_status"]] * 2
+
+
+@pytest.mark.asyncio
+async def test_auto_work_releases_line_when_announced_work_vanishes(monkeypatch):
+    """宣告运行态后工作未成立（验证期间目标被清除等）：清指示并收尾释放 busy。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    emitted: list[BackendEvent] = []
+
+    async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+        if kwargs.get("session_id"):
+            event.session_id = kwargs["session_id"]
+        emitted.append(event)
+
+    finish = AsyncMock()
+
+    class _Driver:
+        def __init__(self, engine: Any) -> None:
+            del engine
+
+        def pending_kind(self) -> str:
+            return "goal"
+
+        async def next_work(self) -> None:
+            return None
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_finish_session_line", finish)
+    monkeypatch.setattr("illusion.ui.web.ws_host.SessionDriver", _Driver)
+    session.engine.goal_service = SimpleNamespace(
+        record=SimpleNamespace(status="active", continuations=0, last_verification=None)
+    )
+
+    await host._auto_work(session)
+
+    assert [e.type for e in emitted] == ["line_started", "goal_status", "goal_status"]
+    assert emitted[2].goal_status == {"kind": "idle"}
+    finish.assert_awaited_once_with(session)
+    assert session.busy is False
+
+
+@pytest.mark.asyncio
+async def test_auto_work_announces_when_pending_kind_missed(monkeypatch):
+    """pending_kind 预判为空但 next_work 返回工作时补发 line_started。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    emitted: list[BackendEvent] = []
+    before_process: list[list[str]] = []
+
+    async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+        if kwargs.get("session_id"):
+            event.session_id = kwargs["session_id"]
+        emitted.append(event)
+
+    async def fake_process(sess: SessionRuntime) -> bool:
+        del sess
+        before_process.append([e.type for e in emitted])
+        return True
+
+    class _Driver:
+        def __init__(self, engine: Any) -> None:
+            del engine
+
+        def pending_kind(self) -> None:
+            return None
+
+        async def next_work(self) -> SessionWork:
+            return SessionWork(kind="background")
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_process_bg_completions", fake_process)
+    monkeypatch.setattr(host, "_schedule_followup", MagicMock())
+    monkeypatch.setattr("illusion.ui.web.ws_host.SessionDriver", _Driver)
+
+    await host._auto_work(session)
+
+    assert [e.type for e in emitted] == ["line_started"]
+    assert before_process == [["line_started"]]
+
+
+@pytest.mark.asyncio
+async def test_auto_work_reschedules_when_completion_arrives_while_preparing(monkeypatch):
+    """goal 验证准备期间到达的后台完成通知：不丢失，收尾后继续调度。"""
+    host = _make_host()
+    session = _make_session(host, "a")
+    emitted: list[BackendEvent] = []
+    finish = AsyncMock()
+    schedule = MagicMock()
+
+    async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+        if kwargs.get("session_id"):
+            event.session_id = kwargs["session_id"]
+        emitted.append(event)
+
+    class _Driver:
+        def __init__(self, engine: Any) -> None:
+            del engine
+
+        def pending_kind(self) -> str:
+            return "goal"
+
+        async def next_work(self) -> None:
+            # 模拟 goal 验证等待期间后台任务完成（完成通知入队）
+            session.engine._background_tracker.has_completions.return_value = True
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_finish_session_line", finish)
+    monkeypatch.setattr(host, "_schedule_followup", schedule)
+    monkeypatch.setattr("illusion.ui.web.ws_host.SessionDriver", _Driver)
+    session.engine.goal_service = SimpleNamespace(
+        record=SimpleNamespace(status="active", continuations=0, last_verification=None)
+    )
+
+    await host._auto_work(session)
+
+    assert [e.type for e in emitted] == ["line_started", "goal_status", "goal_status"]
+    finish.assert_awaited_once_with(session)
+    schedule.assert_called_once_with(session)

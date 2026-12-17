@@ -330,6 +330,7 @@ class BackendEvent(BaseModel):
         "transcript_item",
         "assistant_delta",
         "assistant_complete",
+        "line_started",
         "line_complete",
         "tool_started",
         "tool_input_updated",

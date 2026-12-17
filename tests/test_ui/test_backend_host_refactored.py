@@ -44,6 +44,8 @@ def _make_host(**fields: Any) -> ReactBackendHost:
         "_question_requests": {},
         "_session_allowed_tools": set(),
         "_busy": False,
+        "_auto_busy": False,
+        "_pending_lines": [],
         "_running": True,
         "_active_line_task": None,
         "_last_tool_inputs": {},
@@ -544,3 +546,77 @@ async def test_handle_file_mentions_emits_candidates(tmp_path):
     paths = [c["path"] for c in payload["candidates"]]
     assert any(p.endswith("main.py") for p in paths)
     assert all(c["kind"] in ("dir", "file") for c in payload["candidates"])
+
+
+@pytest.mark.asyncio
+async def test_auto_work_emits_line_started_for_background(monkeypatch):
+    """终端宿主后台完成恢复：模型输出前先下发 line_started 进入运行态。"""
+    from unittest.mock import MagicMock
+
+    host = _make_host()
+    bundle = MagicMock()
+    host._bundle = bundle
+    bundle.engine._background_tracker.has_completions.return_value = True
+    emitted: list[BackendEvent] = []
+    before_process: list[list[str]] = []
+
+    async def fake_emit(event: BackendEvent) -> None:
+        emitted.append(event)
+
+    async def fake_process() -> bool:
+        before_process.append([e.type for e in emitted])
+        return True
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_process_bg_completions", fake_process)
+    monkeypatch.setattr(host, "_schedule_followup", MagicMock())
+
+    await host._auto_work()
+
+    assert [e.type for e in emitted] == ["line_started"]
+    assert before_process == [["line_started"]]
+    assert bundle.app_state.set.call_args_list[-1].kwargs == {"phase": "thinking"}
+
+
+@pytest.mark.asyncio
+async def test_auto_work_finishes_line_and_reschedules_when_goal_work_vanishes(monkeypatch):
+    """终端宿主：宣告后工作未成立时收尾释放运行态，且不丢失等待期完成通知。"""
+    import illusion.ui.backend_host as backend_host_mod
+
+    host = _make_host()
+    bundle = MagicMock()
+    host._bundle = bundle
+    host._status_snapshot = MagicMock(return_value=BackendEvent(type="state_snapshot"))
+    emitted: list[BackendEvent] = []
+    schedule = MagicMock()
+
+    async def fake_emit(event: BackendEvent) -> None:
+        emitted.append(event)
+
+    class _Driver:
+        def __init__(self, engine: Any) -> None:
+            del engine
+
+        def pending_kind(self) -> str:
+            return "goal"
+
+        async def next_work(self) -> None:
+            bundle.engine._background_tracker.has_completions.return_value = True
+
+    monkeypatch.setattr(host, "_emit", fake_emit)
+    monkeypatch.setattr(host, "_schedule_followup", schedule)
+    monkeypatch.setattr(backend_host_mod, "SessionDriver", _Driver)
+    monkeypatch.setattr(
+        backend_host_mod, "get_task_manager",
+        lambda: MagicMock(list_tasks=list),
+    )
+
+    await host._auto_work()
+
+    assert [e.type for e in emitted] == [
+        "line_started", "state_snapshot", "tasks_snapshot", "line_complete",
+    ]
+    schedule.assert_called_once_with()
+    assert host._busy is False
+    phases = [call.kwargs.get("phase") for call in bundle.app_state.set.call_args_list]
+    assert phases == ["thinking", "idle"]

@@ -37,7 +37,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -1280,17 +1280,26 @@ class WebBackendHost:
         cancelled = False
         did_work = False
         try:
-            announced_pending = await self._emit_goal_pending(session)
             driver = SessionDriver(session.engine)
+            announced_kind = driver.pending_kind()
+            if announced_kind is not None:
+                await self._emit_auto_line_started(session, announced_kind)
             work = await driver.next_work()
-            if work is None and announced_pending:
-                # 无续跑工作（目标被暂停/清除/推迟）：清除等待指示器
-                await self._emit(
-                    BackendEvent(type="goal_status", goal_status={"kind": "idle"}),
-                    session_id=session.session_id,
-                )
-            did_work = work is not None
-            if work is not None:
+            if work is None:
+                if announced_kind is not None:
+                    # 宣告后工作未成立（如 goal 验证期间目标被暂停/清除）：
+                    # 清理等待指示并收尾，避免前端运行态悬空。
+                    if announced_kind == "goal":
+                        await self._emit(
+                            BackendEvent(type="goal_status", goal_status={"kind": "idle"}),
+                            session_id=session.session_id,
+                        )
+                    await self._finish_session_line(session)
+            else:
+                did_work = True
+                if announced_kind is None:
+                    # 预判与准备之间的竞态（如准备期间出现完成通知）补发信号
+                    await self._emit_auto_line_started(session, work.kind)
                 if work.kind == "background":
                     await self._process_bg_completions(session)
                 else:
@@ -1315,45 +1324,58 @@ class WebBackendHost:
                 session.auto_busy = False
                 session.active_line_task = None
                 session.busy = False
+            tracker = getattr(session.engine, "_background_tracker", None)
+            has_completions = bool(tracker is not None and tracker.has_completions())
             if (
                 owns_session
-                and (did_work or session.pending_inputs)
+                and (did_work or session.pending_inputs or has_completions)
                 and not cancelled
                 and not session.stopping
             ):
                 self._schedule_followup(session)
 
-    async def _emit_goal_pending(self, session: SessionRuntime) -> bool:
-        """Goal 自动工作开始前先标记 thinking，填补无流式输出的空白窗口。"""
-        service = session.engine.goal_service
+    async def _emit_auto_line_started(
+        self, session: SessionRuntime, kind: Literal["background", "goal"]
+    ) -> None:
+        """下发后端发起行的运行态信号（line_started + goal 等待文案）。
+
+        自动工作（后台完成恢复 / goal 续跑）没有用户提交事件可驱动
+        前端进入运行态；在工作准备（goal 验证）与模型请求等待前先
+        下发 line_started，与收尾的 line_complete 成对。
+
+        Args:
+            session: 目标会话运行时
+            kind: 自动工作类型（background / goal）
+        """
+        await self._update_phase(session, "thinking")
+        await self._emit(
+            BackendEvent(type="line_started"),
+            session_id=session.session_id,
+        )
+        if kind != "goal":
+            return
+        service = getattr(session.engine, "goal_service", None)
         record = service.record if service is not None else None
-        tracker = session.engine._background_tracker
-        if record is None or record.status != "active":
-            return False
-        if session.engine._is_plan_mode():
-            return False
-        if tracker is not None and (tracker.has_pending() or tracker.has_completions()):
-            return False
-        kind = (
+        if record is None:
+            return
+        status_kind = (
             "starting"
             if record.continuations == 0 and record.last_verification is None
             else "verifying"
         )
-        await self._update_phase(session, "thinking")
         await self._emit(
             BackendEvent(
                 type="goal_status",
                 goal_status={
-                    "kind": kind,
-                    "message": _goal_status_message(GoalStatusEvent(kind=kind)),
+                    "kind": status_kind,
+                    "message": _goal_status_message(GoalStatusEvent(kind=status_kind)),
                 },
             ),
             session_id=session.session_id,
         )
-        return True
 
     async def _process_bg_completions(self, session: SessionRuntime) -> bool:
-        """处理积压的后台完成通知（自动进入 busy），不新增用户输入。
+        """处理积压的后台完成通知，不新增用户输入。
 
         Args:
             session: 目标会话运行时
@@ -1363,7 +1385,6 @@ class WebBackendHost:
         assert self._bundle is not None
         session.emitted_tool_started_ids.clear()
         session.execution_tool_ids.clear()
-        await self._update_phase(session, "thinking")
 
         async def _print_system(message: str) -> None:
             """打印系统消息。"""
@@ -1387,7 +1408,6 @@ class WebBackendHost:
         session.current_line_is_command = False
         session.emitted_tool_started_ids.clear()
         session.execution_tool_ids.clear()
-        await self._update_phase(session, "thinking")
 
         async def _print_system(message: str) -> None:
             await self._emit(

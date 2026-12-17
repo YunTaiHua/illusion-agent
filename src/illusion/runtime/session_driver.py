@@ -50,6 +50,20 @@ class SessionDriver:
         tracker = self._tracker()
         return bool(tracker is not None and tracker.has_completions())
 
+    def pending_kind(self) -> Literal["background", "goal"] | None:
+        """同步预判下一次自动工作的类型（不触发 goal 验证）。
+
+        后台完成通知优先；否则由引擎判定是否具备 goal 续跑条件。
+        宿主在可能耗时的工作准备（如 goal 完成验证）前据此先行宣告
+        运行态，避免长等待期间界面显示空闲。
+        """
+        if self.has_background_completions():
+            return "background"
+        can_prepare = getattr(self._engine, "can_prepare_goal_continuation", None)
+        if callable(can_prepare) and can_prepare():
+            return "goal"
+        return None
+
     async def next_work(self) -> SessionWork | None:
         """返回下一项自动工作；无工作时返回 None。"""
         if self.has_background_completions():

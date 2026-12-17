@@ -257,3 +257,29 @@ async def test_fresh_goal_skips_initial_verification() -> None:
     assert service.record is not None
     assert service.record.last_verification is None
     assert service.record.continuations == 1
+
+
+def test_can_prepare_goal_continuation_mirrors_prepare_preconditions() -> None:
+    service = GoalService(GoalSettings())
+    service.create("ship it")
+    engine = _make_engine(service, [])
+    assert engine.can_prepare_goal_continuation() is True
+
+    engine._permission_checker.effective_mode = PermissionMode.PLAN
+    assert engine.can_prepare_goal_continuation() is False
+    engine._permission_checker.effective_mode = PermissionMode.DEFAULT
+
+    engine._background_tracker.register("a1")
+    assert engine.can_prepare_goal_continuation() is False
+    engine._background_tracker.notify_completed("a1", "<task-notification/>")
+    assert engine.can_prepare_goal_continuation() is False
+
+    engine._background_tracker = BackgroundWorkTracker()
+    assert engine.can_prepare_goal_continuation() is True
+    service.pause("user")
+    assert engine.can_prepare_goal_continuation() is False
+
+    engine._goal_service = GoalService(GoalSettings())
+    assert engine.can_prepare_goal_continuation() is False
+    engine._goal_service = None
+    assert engine.can_prepare_goal_continuation() is False

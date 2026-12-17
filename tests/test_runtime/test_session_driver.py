@@ -52,6 +52,33 @@ async def test_no_work_returns_none() -> None:
     assert await SessionDriver(engine).next_work() is None
 
 
+class _PendingEngine:
+    """pending_kind 测试用引擎：由 can_prepare_goal_continuation 决定 goal 可续跑性。"""
+
+    def __init__(self, *, can_goal: bool = True) -> None:
+        self._background_tracker = BackgroundWorkTracker()
+        self._can_goal = can_goal
+
+    def can_prepare_goal_continuation(self) -> bool:
+        return self._can_goal
+
+
+def test_pending_kind_background_takes_priority_over_goal() -> None:
+    engine = _PendingEngine(can_goal=True)
+    engine._background_tracker.register("a1")
+    engine._background_tracker.notify_completed("a1", "<task-notification/>")
+    assert SessionDriver(engine).pending_kind() == "background"
+
+
+def test_pending_kind_returns_goal_when_engine_allows() -> None:
+    assert SessionDriver(_PendingEngine(can_goal=True)).pending_kind() == "goal"
+
+
+def test_pending_kind_returns_none_when_goal_disallowed_or_predicate_absent() -> None:
+    assert SessionDriver(_PendingEngine(can_goal=False)).pending_kind() is None
+    assert SessionDriver(_FakeEngine(None)).pending_kind() is None
+
+
 @pytest.mark.asyncio
 async def test_drive_until_idle_loops_until_none() -> None:
     engine = _FakeEngine(None)
@@ -104,7 +131,7 @@ async def test_stop_session_work_pauses_active_goal_without_tasks(monkeypatch) -
     bundle = SimpleNamespace(engine=engine)
     monkeypatch.setattr(
         "illusion.tasks.manager.get_task_manager",
-        lambda: SimpleNamespace(list_tasks=lambda: []),
+        lambda: SimpleNamespace(list_tasks=list),
     )
 
     assert await stop_session_work(engine, bundle, None) is True

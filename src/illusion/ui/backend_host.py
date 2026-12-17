@@ -947,9 +947,20 @@ class ReactBackendHost:
         did_work = False
         try:
             driver = SessionDriver(self._bundle.engine)
+            announced_kind = driver.pending_kind()
+            if announced_kind is not None:
+                await self._emit_auto_line_started()
             work = await driver.next_work()
-            did_work = work is not None
-            if work is not None:
+            if work is None:
+                if announced_kind is not None:
+                    # 宣告后工作未成立（如 goal 验证期间目标被暂停/清除）：
+                    # 收尾释放前端运行态，避免悬空。
+                    await self._finish_auto_line()
+            else:
+                did_work = True
+                if announced_kind is None:
+                    # 预判与准备之间的竞态补发运行态信号
+                    await self._emit_auto_line_started()
                 if work.kind == "background":
                     await self._process_bg_completions()
                 else:
@@ -966,14 +977,40 @@ class ReactBackendHost:
             self._auto_busy = False
             self._active_line_task = None
             self._busy = False
-            if (did_work or self._pending_lines) and not cancelled and self._running:
+            tracker = (
+                getattr(self._bundle.engine, "_background_tracker", None)
+                if self._bundle is not None
+                else None
+            )
+            has_completions = bool(tracker is not None and tracker.has_completions())
+            if (
+                (did_work or self._pending_lines or has_completions)
+                and not cancelled
+                and self._running
+            ):
                 self._schedule_followup()
 
+    async def _emit_auto_line_started(self) -> None:
+        """下发后端发起行的运行态信号（与收尾的 line_complete 成对）。
+
+        自动工作（后台完成恢复 / goal 续跑）没有前端提交入口；在工作
+        准备（goal 验证）与模型请求等待前先下发 line_started，避免长
+        等待期间界面显示空闲。
+        """
+        await self._update_phase("thinking")
+        await self._emit(BackendEvent(type="line_started"))
+
+    async def _finish_auto_line(self) -> None:
+        """自动工作行收尾：阶段回落 + 快照 + line_complete。"""
+        await self._update_phase("idle")
+        await self._emit(self._status_snapshot())
+        await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
+        await self._emit(BackendEvent(type="line_complete"))
+
     async def _process_bg_completions(self) -> bool:
-        """处理积压的后台完成通知（自动进入 busy），不新增用户输入。"""
+        """处理积压的后台完成通知，不新增用户输入。"""
         assert self._bundle is not None
         self._emitted_tool_started_ids.clear()
-        await self._update_phase("thinking")
 
         async def _print_system(message: str) -> None:
             await self._emit(
@@ -986,17 +1023,13 @@ class ReactBackendHost:
             print_system=_print_system,
             render_event=_render_event,
         )
-        await self._update_phase("idle")
-        await self._emit(self._status_snapshot())
-        await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
-        await self._emit(BackendEvent(type="line_complete"))
+        await self._finish_auto_line()
         return should_continue
 
     async def _process_goal_work(self, work: SessionWork) -> None:
         """执行一次 goal 续跑工作并完成宿主收尾。"""
         assert self._bundle is not None
         self._emitted_tool_started_ids.clear()
-        await self._update_phase("thinking")
 
         async def _print_system(message: str) -> None:
             await self._emit(
@@ -1010,10 +1043,7 @@ class ReactBackendHost:
             print_system=_print_system,
             render_event=_render_event,
         )
-        await self._update_phase("idle")
-        await self._emit(self._status_snapshot())
-        await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
-        await self._emit(BackendEvent(type="line_complete"))
+        await self._finish_auto_line()
 
     async def _handle_goal_action(self, req: FrontendRequest) -> None:
         """处理 goal 快捷键操作（pause/resume/edit/clear）。"""

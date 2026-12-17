@@ -1549,6 +1549,7 @@ export default function App() {
           reasoningStreaming={session.reasoningStreaming}
           busy={session.busy} goalVerifying={session.goalVerifying} goalStarting={session.goalStarting}
           retryStatus={session.retryStatus} compactionMessage={session.compactionMessage}
+          bgAgentLabel={session.bgAgentLabel}
           terminatedTurns={session.terminatedTurns} connected={session.connected}
           modal={session.modal} onPermissionResponse={handlePermissionResponse}
           onQuestionResponse={handleQuestionResponse}
