@@ -135,7 +135,8 @@ JSON 密度、中文比例带来的偏差由实测比例吸收。
 （`context_trigger`、`context_confidence`、`context_breakdown`、
 `context_media_count`/`context_media_bytes`）。压缩后真实锚点失效，占用回退为
 "消息 + 系统提示 + 工具定义"的估算，置信度标记为 `estimated`；下一次 API 调用返回
-真实值后自动校正。
+真实值后自动校正。没有任何对话内容的新会话不做估算，占用为 0（不把尚未发送的系统
+提示与工具定义计入）。
 
 ---
 

@@ -96,3 +96,24 @@ def test_update_estimate_ratio_smoothing_and_bounds():
     assert update_estimate_ratio(1.0, 2000, 1000) == 1.5
     assert update_estimate_ratio(DEFAULT_ESTIMATE_RATIO, 0, 1000) == DEFAULT_ESTIMATE_RATIO
     assert update_estimate_ratio(DEFAULT_ESTIMATE_RATIO, 100_000, 1) == DEFAULT_ESTIMATE_RATIO
+
+
+def test_usage_is_zero_before_any_conversation():
+    """新会话没有对话内容：不估算尚未发送的系统提示与工具定义，占用为 0。"""
+    result = build_context_usage(
+        [],
+        system_prompt="x" * 4000,
+        tools_tokens=1000,
+        context_window=200_000,
+        trigger_tokens=167_000,
+        ratio=1.25,
+    )
+
+    assert result.total_tokens == 0
+    assert result.estimated_tokens == 0
+    assert result.system_tokens == 0
+    assert result.tools_tokens == 0
+    assert result.message_tokens == 0
+    assert result.confidence == "estimated"
+    assert result.context_window == 200_000
+    assert result.trigger_tokens == 167_000

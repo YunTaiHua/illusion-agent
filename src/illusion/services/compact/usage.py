@@ -110,8 +110,19 @@ def build_context_usage(
         ratio: 本地估算到 provider 用量的校准比例
     """
     message_tokens = estimate_message_tokens(messages)
-    system_tokens = estimate_tokens(system_prompt) if system_prompt else 0
     media = collect_media_usage(messages)
+
+    if last_usage is None and message_tokens <= 0:
+        # 没有任何对话内容（新会话）：不估算尚未发送的系统提示与工具定义，
+        # 上下文占用保持为 0，浮层只展示窗口汇总。
+        return ContextUsage(
+            confidence="estimated",
+            trigger_tokens=trigger_tokens,
+            context_window=context_window,
+            estimate_ratio=ratio,
+        )
+
+    system_tokens = estimate_tokens(system_prompt) if system_prompt else 0
 
     if last_usage is not None:
         new_messages = messages[anchor_count:]

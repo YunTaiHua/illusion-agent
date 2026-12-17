@@ -45,24 +45,27 @@ function formatBytes(bytes: number): string {
  * @param props.input - 未缓存的输入 token 数
  * @param props.output - 输出 token 数
  * @param props.cacheRead - 最近一次调用的缓存读取量；累积用量不传此项
+ * @param props.title - 区块标题；未传时累积用量使用默认标题，最近一次调用使用传入标题
  * @returns 最近一次调用或累积用量的明细，无分项数据时不占位
  */
-function TokenBreakdown({ lang, cached, input, output, cacheRead }: {
+function TokenBreakdown({ lang, cached, input, output, cacheRead, title }: {
   lang: UiLanguage;
   cached: number;
   input: number;
   output: number;
   cacheRead?: number;
+  title?: string;
 }) {
   if (!cached && !input && !output) return null;
   const cumulative = cacheRead === undefined;
   // 命中率的分母包含缓存写入和未缓存输入，不含输出。
   const totalInput = cached + input;
   const hitRate = !cumulative && totalInput > 0 ? Math.round(cacheRead * 1000 / totalInput) / 10 : 0;
+  const heading = title ?? (cumulative ? t(lang, 'cumulativeApiUsage') : null);
 
   return (
     <div className="border-t border-border-light mt-3 pt-3">
-      {cumulative && <h3 className="font-semibold text-content-primary mb-2">{t(lang, 'cumulativeApiUsage')}</h3>}
+      {heading && <h3 className="font-semibold text-content-primary mb-2">{heading}</h3>}
       <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 [&>dd]:text-right [&>dd]:text-content-primary">
         <dt>{t(lang, 'inputCachedLabel')}</dt>
         <dd>{formatTokens(cached)}{cumulative && ' ↓'}</dd>
@@ -104,13 +107,18 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
   const summary = `${formatTokens(used)} / ${formatTokens(capacity)}`;
   // 有真实用量时只展示实测分项；压缩后锚点失效，才展示本地估算组成
   const hasMeasured = (status.context_confidence ?? 'measured') !== 'estimated';
-  // 估算态在百分比与总量前加 ~，与终端状态栏语义一致
-  const estimated = !hasMeasured;
+  // 估算态在百分比与总量前加 ~，与终端状态栏语义一致；占用为 0（新会话）时不加
+  const estimated = !hasMeasured && used > 0;
   const percentText = `${estimated ? '~' : ''}${percent.toFixed(1)}%`;
   const title = capacity > 0 ? `${windowLabel}: ${percentText} (${estimated ? '~' : ''}${summary})` : windowLabel;
   const cacheRead = Number(status.context_cache_read ?? 0);
   const trigger = Number(status.context_trigger ?? 0);
   const breakdown = status.context_breakdown;
+  // 没有任何组成数据（新会话）时不渲染估算面板，与最初行为保持一致
+  const breakdownTotal = breakdown
+    ? Number(breakdown.system ?? 0) + Number(breakdown.tools ?? 0) + Number(breakdown.messages ?? 0)
+    : 0;
+  const hasBreakdown = !hasMeasured && breakdownTotal > 0;
   const mediaCount = Number(status.context_media_count ?? 0);
   const mediaBytes = Number(status.context_media_bytes ?? 0);
   const triggerPct = capacity > 0 && trigger > 0 ? Math.round(trigger * 1000 / capacity) / 10 : 0;
@@ -207,7 +215,7 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
             <p className="mt-2">{t(lang, 'usage_unavailable')}</p>
           )}
           {/* 最近一次 API 调用与会话累积量互不替代，首次调用前只显示窗口汇总 */}
-          {capacity > 0 && triggerPct > 0 && (
+          {capacity > 0 && used > 0 && triggerPct > 0 && (
             <div className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-content-disabled">
               <span>{t(lang, 'contextCompactionTrigger')}</span>
               <span>{triggerPct.toFixed(1)}%</span>
@@ -215,9 +223,10 @@ export default function ContextUsage({ lang, status, open, onMenuOpen, toolbarRe
           )}
           {hasMeasured ? (
             /* 有实测数据：只展示真实输入/输出/缓存分项 */
-            <TokenBreakdown lang={lang} cached={cacheRead + Number(status.context_cache_creation ?? 0)}
+            <TokenBreakdown lang={lang} title={t(lang, 'lastApiUsage')}
+              cached={cacheRead + Number(status.context_cache_creation ?? 0)}
               input={Number(status.context_input ?? 0)} output={Number(status.context_output ?? 0)} cacheRead={cacheRead} />
-          ) : breakdown ? (
+          ) : hasBreakdown && breakdown ? (
             /* 压缩后或无实测数据：展示本地估算的上下文组成 */
             <div className="mt-2 border-t border-border-light pt-3">
               <h3 className="font-semibold text-content-primary mb-2">{t(lang, 'contextBreakdown')}</h3>

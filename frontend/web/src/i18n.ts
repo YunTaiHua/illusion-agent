@@ -234,6 +234,7 @@ const ZH: Record<string, string> = {
   confirm: '确定',
   // token 计量相关
   cumulativeApiUsage: '累积 API 用量',
+  lastApiUsage: '最近一次 API 调用',
   remaining: '剩余',
   contextCompactionTrigger: '压缩触发线',
   contextBreakdown: '上下文组成',
@@ -974,6 +975,7 @@ const EN: Record<string, string> = {
   confirm: 'Confirm',
   // token metering
   cumulativeApiUsage: 'Cumulative API Usage',
+  lastApiUsage: 'Last API Call',
   remaining: 'Remaining',
   contextCompactionTrigger: 'Compaction trigger',
   contextBreakdown: 'Context composition',

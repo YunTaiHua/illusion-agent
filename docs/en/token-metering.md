@@ -136,7 +136,9 @@ The snapshot also tracks the system prompt, tool definitions, media count, and m
 ships them in the state payload (`context_trigger`, `context_confidence`, `context_breakdown`,
 `context_media_count`/`context_media_bytes`). After compaction the real anchor is invalidated
 and occupancy falls back to "messages + system prompt + tool definitions", marked as
-`estimated`; the next API call corrects it automatically.
+`estimated`; the next API call corrects it automatically. A new session with no conversation
+content is not estimated at all — occupancy stays at 0 (the system prompt and tool definitions
+that have not been sent yet are excluded).
 
 ---
 
