@@ -211,14 +211,8 @@ html {
 body {
   font-family: 'Inter', 'Inter Fallback', system-ui, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
   font-feature-settings: 'cv01', 'ss01', 'ss03';
-  /* 简约高级：冷灰底 + 左上→右下轻微线性渐变（单层渐变，无 radial 双层交叠的断层感）。
-     浅色高光用微亮灰白而非纯白，与玻璃边栏（半透明白）保持可辨对比 */
+  /* 主聊天区纯色底：去掉早期冷灰渐变，纯色与顶栏、卡片形成干净层次 */
   background-color: var(--body-bg, #e9ecf2);
-  background-image: linear-gradient(135deg,
-    var(--body-bg-highlight, #f5f6f9) 0%,
-    var(--body-bg, #e9ecf2) 45%,
-    var(--body-bg-shadow, #cbd1dc) 100%);
-  background-attachment: fixed;
   color: var(--text-primary);
   min-height: 100vh;
   overflow: hidden;
@@ -797,14 +791,9 @@ pre code.hljs,
   -webkit-app-region: no-drag;
 }
 
-/* 顶栏：与页面主体同源渐变（fixed 附着，坐标对齐 body），视觉融为一体；无分隔线 */
+/* 顶栏：与页面主体同色纯色底（桌面壳/网页同源），视觉融为一体；无分隔线 */
 .app-titlebar {
-  background-color: var(--body-bg, #e9ecf2);
-  background-image: linear-gradient(135deg,
-    var(--body-bg-highlight, #f5f6f9) 0%,
-    var(--body-bg, #e9ecf2) 45%,
-    var(--body-bg-shadow, #cbd1dc) 100%);
-  background-attachment: fixed;
+  background: var(--body-bg, #e9ecf2);
 }
 
 /* ========== 三栏卡片（左栏/右栏/文件预览） ========== */
