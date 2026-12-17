@@ -174,7 +174,7 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
 
   if (editing) {
     return (
-      <div data-goal-bar className="glass-surface rounded-xl flex items-center gap-2.5 min-w-0 h-9 px-3 py-1 overflow-hidden">
+      <div data-goal-bar className="pointer-events-auto glass-surface rounded-xl flex items-center gap-2.5 min-w-0 h-9 px-3 py-1 overflow-hidden">
         <input
           type="text"
           aria-label={t(lang, 'goal:objective.aria')}
@@ -220,7 +220,7 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
 
   const objectiveTooltip = goal.objective.replace(/\n/g, ' ');
   return (
-    <div data-goal-bar title={objectiveTooltip} className="glass-surface rounded-xl flex items-center gap-2.5 min-w-0 h-9 px-3 py-1 overflow-hidden cursor-default">
+    <div data-goal-bar title={objectiveTooltip} className="pointer-events-auto glass-surface rounded-xl flex items-center gap-2.5 min-w-0 h-9 px-3 py-1 overflow-hidden cursor-default">
       <span className="inline-flex shrink-0 text-content-disabled">
         <GoalGlyph />
       </span>

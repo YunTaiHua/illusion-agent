@@ -769,7 +769,7 @@ export function SetupForm({ lang, initialTab, workspaces, onAddWorkspace, onRemo
           </div>
 
           {/* 内容区：cron/目录空间 Tab 独立加载数据，不依赖 settings/envs/channels 主加载流程 */}
-          <div className="flex-1 min-w-0 overflow-y-auto px-6 py-4 [scrollbar-gutter:stable]">
+          <div className="flex-1 min-w-0 overflow-y-auto px-6 py-4 [scrollbar-gutter:stable] scrollbar-arrows">
           {/* 统一 Tab 标题：层级为「左侧导航 → 内容区大标题 → 字段标签 → 正文」；
               子智能体 Tab 附刷新按钮（资源随工作区联动；创建按钮内嵌于子智能体子标签底部） */}
           <TabHeader

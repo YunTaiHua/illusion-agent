@@ -571,7 +571,7 @@ export default function Sidebar({
               <NewChatIcon className="w-4 h-4 shrink-0" />
             </button>
             {deleteButton}
-            <ThemeButton lang={lang} variant="icon" />
+            <ThemeButton lang={lang} />
             {/* 语言切换：在中文与英文之间互切，标题附带即将切换到的语言 */}
             <button
               onClick={() => onSetLanguage(lang === 'zh-CN' ? 'en-US' : 'zh-CN')}

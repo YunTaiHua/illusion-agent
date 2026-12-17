@@ -427,6 +427,8 @@ interface ChatAreaProps {
   ) => void;
   /** 问答响应回调 */
   onQuestionResponse: (requestId: string, answer: string) => void;
+  /** 底部悬浮输入区高度（px）：滚动内容底部留出同等空间，滚动条区域覆盖输入区 */
+  bottomInset?: number;
   /** 正在恢复的会话 ID（可选，非空时显示居中加载卡片覆盖转录区） */
   restoringSessionId?: string | null;
   /** 撤销到指定轮次回调（参数为待回退轮次数） */
@@ -480,6 +482,7 @@ export default function ChatArea({
   modal,
   onPermissionResponse,
   onQuestionResponse,
+  bottomInset = 0,
   restoringSessionId,
   onRewindToTurn,
   onRegenerate,
@@ -1171,6 +1174,7 @@ export default function ChatArea({
         busyTurn={busyJumpTurn}
         loading={loadingHistory}
         onNavigate={handleNavigate}
+        bottomInset={bottomInset}
       />
       <div className="flex-1 min-w-0 min-h-0 relative flex flex-col">
         {/* 右侧预留与左侧轮次导航等宽的位置（sm+ 下导航条恒占 40px）：内容列
@@ -1178,11 +1182,11 @@ export default function ChatArea({
             圆角宽度，--composer-card-max-width = 内容宽 + 34px）的错位设计依赖
             两列同轴居中；此前右侧仅留 ~14px，导航条插入后内容轴右偏 ~13px 无法
             与输入框对齐。40px 预留拆为 4px 外边距（滚动条贴列缘、留一点空隙）
-            + 8px 滚动条槽 + 28px 右内边距，内容盒与 32px 外边距方案完全一致。
+            + 10px 滚动条槽 + 26px 右内边距，内容盒与 32px 外边距方案完全一致。
             px 任意值取整（rem 受 15px 根字号影响产生小数像素），sm 断点与导航条
             显隐保持一致 */}
         <div
-          className="flex-1 min-w-0 min-h-0 overflow-y-auto mr-1.5 sm:mr-[4px] sm:pr-[28px] chat-scroll-cap [overflow-anchor:none]"
+          className="flex-1 min-w-0 min-h-0 overflow-y-auto mr-1.5 sm:mr-[4px] sm:pr-[26px] scrollbar-arrows"
           ref={scrollRef}
           onScroll={handleScroll}
           style={{ scrollbarGutter: "stable" }}
@@ -1197,7 +1201,10 @@ export default function ChatArea({
           )}
 
           {(hasContent || busy) && (
-            <div className="mx-auto max-w-[var(--chat-content-width)] px-6 md:px-10 lg:px-16 pt-6 pb-8">
+            <div
+              className="mx-auto max-w-[var(--chat-content-width)] px-6 md:px-10 lg:px-16 pt-6"
+              style={{ paddingBottom: 32 + bottomInset }}
+            >
               {/* "加载更多"统一入口：服务端未载入轮次优先（每次 5 轮），
             本地折叠轮次其次（每次 5 轮）；点击后按高度锚点补偿滚动，
             新内容在上方展开而用户当前视口不跳动 */}
@@ -1297,7 +1304,8 @@ export default function ChatArea({
         {showScrollDown && (
           <button
             onClick={scrollToBottom}
-            className="absolute left-[calc(50%-7px)] sm:left-[calc(50%-20px)] -translate-x-1/2 bottom-3 z-30 w-9 h-9 flex items-center justify-center rounded-full glass-surface text-content-secondary hover:text-content-primary shadow-lg transition-all duration-200 hover:scale-110 active:scale-95 cursor-pointer animate-fade-in-up"
+            style={{ bottom: bottomInset + 12 }}
+            className="absolute left-[calc(50%-7px)] sm:left-[calc(50%-20px)] -translate-x-1/2 z-30 w-9 h-9 flex items-center justify-center rounded-full glass-surface text-content-secondary hover:text-content-primary shadow-lg transition-all duration-200 hover:scale-110 active:scale-95 cursor-pointer animate-fade-in-up"
             title={t(lang, "scroll_to_bottom")}
           >
             <svg

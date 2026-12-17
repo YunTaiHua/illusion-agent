@@ -13,7 +13,7 @@
  * @module App
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normalizeLanguage, t, type UiLanguage } from './i18n';
 import { settingsApi } from './api';
 import { useWebSocketSession } from './hooks/useWebSocketSession';
@@ -100,6 +100,18 @@ const MIN_RIGHT_PANEL = 260;
 const MIN_PREVIEW_PANEL = 280;
 /** 右栏整体（区块栏 + 预览列）宽度上限占屏宽比例（50%） */
 const MAX_RIGHT_STACK_RATIO = 0.5;
+/** 右栏 ↔ 折叠窄条放大/缩小过渡时长（与 index.css 的 zoom-out 动画一致） */
+const RIGHT_PANEL_TRANSITION_MS = 160;
+
+/** 右栏过渡延迟：减弱动效偏好下立即切换，避免面板空白滞留 */
+function rightPanelTransitionDelay(): number {
+  if (typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return 0;
+  }
+  return RIGHT_PANEL_TRANSITION_MS;
+}
 
 /**
  * 应用主组件
@@ -282,6 +294,13 @@ export default function App() {
   // 区块栏与后台任务预览独立，查看运行列表不改变右栏布局
   const [rightPanelState, setRightPanelState] = useState<RightPanelState>('collapsed');
   const rightPanelCollapsed = rightPanelState === 'collapsed';
+  // 右栏 ↔ 折叠窄条切换过渡：先播放缩小动画，动画结束后再切换状态
+  const [rightPanelClosing, setRightPanelClosing] = useState(false);
+  const [dockClosing, setDockClosing] = useState(false);
+  const rightPanelClosingRef = useRef(false);
+  const dockClosingRef = useRef(false);
+  const panelCloseTimerRef = useRef<number | null>(null);
+  const dockCloseTimerRef = useRef<number | null>(null);
   const isDesktopShell = typeof window !== 'undefined' && !!window.illusionDesktop;
   // 内置浏览器预览卡片只由显式用户动作打开（+ 面板/URL 栏/右栏浏览器区块），
   // 浏览器启动（agent 首次操作或新 tab）不自动弹出、不抢占前台。
@@ -925,6 +944,24 @@ export default function App() {
   // 没有可展示的预览归属，避免空白欢迎屏上浮出孤立入口
   const showPreviewRestore = previewHidden && session.previewTabs.length > 0 && !hideRightPanelForWelcome;
 
+  // 输入框悬浮在聊天滚动区之上（滚动条区域覆盖输入区）：测量高度供 ChatArea
+  // 生成底部留白并定位回到底部按钮
+  const showComposerOverlay = !welcomeVisible || !!session.restoringSessionId;
+  const composerOverlayRef = useRef<HTMLDivElement>(null);
+  const [composerOverlayHeight, setComposerOverlayHeight] = useState(0);
+  useLayoutEffect(() => {
+    const el = composerOverlayRef.current;
+    if (!el) {
+      setComposerOverlayHeight(0);
+      return undefined;
+    }
+    const measure = () => setComposerOverlayHeight(el.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [showComposerOverlay, session.activeSessionId]);
+
   // 首次登录：后端 ready 且 first_login=true 时自动弹出配置表单（仅触发一次）
   const setupShownRef = useRef(false);
   useEffect(() => {
@@ -1092,6 +1129,73 @@ export default function App() {
     }
     setRightPanelState(next);
   }, [session.requestResources, session.requestAgentTasks, session.previewTabs, previewPopOut, previewPanelWidth, rightPanelWidth]);
+
+  /** 收起右栏：先播放缩小动画，结束后真正折叠并浮出窄条 */
+  const handleCollapseRightPanel = useCallback(() => {
+    if (rightPanelClosingRef.current) return;
+    rightPanelClosingRef.current = true;
+    setRightPanelClosing(true);
+    panelCloseTimerRef.current = window.setTimeout(() => {
+      panelCloseTimerRef.current = null;
+      rightPanelClosingRef.current = false;
+      setRightPanelClosing(false);
+      changeRightPanel('collapsed');
+    }, rightPanelTransitionDelay());
+  }, [changeRightPanel]);
+
+  /** 展开右栏：窄条先播放缩小动画，结束后展开并以放大动画出现 */
+  const handleExpandRightPanel = useCallback(() => {
+    if (dockClosingRef.current) return;
+    dockClosingRef.current = true;
+    setDockClosing(true);
+    dockCloseTimerRef.current = window.setTimeout(() => {
+      dockCloseTimerRef.current = null;
+      dockClosingRef.current = false;
+      setDockClosing(false);
+      changeRightPanel('expanded');
+    }, rightPanelTransitionDelay());
+  }, [changeRightPanel]);
+
+  // 其他路径直接切换右栏状态时（会话切换 / 预览最大化）取消进行中的过渡计时
+  useEffect(() => {
+    if (!rightPanelCollapsed) return;
+    if (panelCloseTimerRef.current !== null) {
+      window.clearTimeout(panelCloseTimerRef.current);
+      panelCloseTimerRef.current = null;
+    }
+    rightPanelClosingRef.current = false;
+    setRightPanelClosing(false);
+  }, [rightPanelCollapsed]);
+  useEffect(() => {
+    if (rightPanelCollapsed) return;
+    if (dockCloseTimerRef.current !== null) {
+      window.clearTimeout(dockCloseTimerRef.current);
+      dockCloseTimerRef.current = null;
+    }
+    dockClosingRef.current = false;
+    setDockClosing(false);
+  }, [rightPanelCollapsed]);
+  // 会话切换 / 欢迎屏隐藏窄条或进入恢复态时取消进行中的过渡：
+  // 窄条展开不改变 rightPanelCollapsed（仍为 collapsed），仅靠上述 effect 不会重跑，
+  // 否则迟到回调会在新会话里意外展开右栏
+  useEffect(() => {
+    if (panelCloseTimerRef.current !== null) {
+      window.clearTimeout(panelCloseTimerRef.current);
+      panelCloseTimerRef.current = null;
+    }
+    rightPanelClosingRef.current = false;
+    setRightPanelClosing(false);
+    if (dockCloseTimerRef.current !== null) {
+      window.clearTimeout(dockCloseTimerRef.current);
+      dockCloseTimerRef.current = null;
+    }
+    dockClosingRef.current = false;
+    setDockClosing(false);
+  }, [session.activeSessionId, hideRightPanelForWelcome, session.restoringSessionId]);
+  useEffect(() => () => {
+    if (panelCloseTimerRef.current !== null) window.clearTimeout(panelCloseTimerRef.current);
+    if (dockCloseTimerRef.current !== null) window.clearTimeout(dockCloseTimerRef.current);
+  }, []);
 
   // 右栏数据源回调：useCallback 稳定引用，避免内联箭头导致
   // FileTreeSection / GitSection 的自动拉取 effect 每帧重跑（无效抖动）
@@ -1488,7 +1592,7 @@ export default function App() {
 
   /** 输入框 + 工具栏合并为单卡片（欢迎态注入标题下方，非欢迎态置于底部） */
   const composer = (
-    <div className="glass-surface rounded-3xl focus-within:shadow-glow">
+    <div className="pointer-events-auto glass-surface rounded-3xl focus-within:shadow-glow">
       <PromptInput ref={promptInputRef} lang={lang} status={session.status} busy={session.busy} connected={session.connected}
         images={imageAttachments.images} imagesReading={imageAttachments.reading} imageError={imageAttachments.error}
         onImageFiles={imageAttachments.addFiles} onRemoveImage={imageAttachments.remove}
@@ -1553,6 +1657,7 @@ export default function App() {
           terminatedTurns={session.terminatedTurns} connected={session.connected}
           modal={session.modal} onPermissionResponse={handlePermissionResponse}
           onQuestionResponse={handleQuestionResponse}
+          bottomInset={composerOverlayHeight}
           restoringSessionId={session.restoringSessionId ?? (session.awaitingNewSession ? '__pending_new__' : null)}
           onRewindToTurn={handleRewindToTurn} onRegenerate={handleRegenerate}
           onForkTurn={handleForkTurn}
@@ -1564,51 +1669,64 @@ export default function App() {
           {/* 欢迎态：输入框 + 工具栏注入到标题/副标题下方（ChatArea 内渲染） */}
           {welcomeVisible && composer}
         </ChatArea>
-        {/* 非欢迎态或会话恢复中：输入框 + 工具栏恢复到底部；宽度比主聊天区每边宽 17px（--composer-card-max-width）。
-            恢复中 ChatArea 提前返回加载卡不渲染欢迎态 composer，故不会重复渲染。
-            GoalBar 停靠在输入框卡片上方 */}
-        {(!welcomeVisible || session.restoringSessionId) && (
-          <div className="mx-auto max-w-[var(--composer-card-max-width)] w-full min-w-0 px-6 md:px-10 lg:px-16 pt-0 pb-4 shrink-0 flex flex-col gap-1.5">
-            <GoalBar lang={lang}
-              goal={(session.status?.goal as GoalStatus | null | undefined) ?? null}
-              actionError={session.goalActionError}
-              onEdit={(objective) => session.sendGoalAction('edit', objective)}
-              onPause={() => session.sendGoalAction('pause')}
-              onResume={() => session.sendGoalAction('resume')}
-              onClear={() => session.sendGoalAction('clear')}
-              onDismissError={session.clearGoalActionError} />
-            {composer}
+        {/* 非欢迎态或会话恢复中：输入框 + 工具栏悬浮在聊天滚动区底部；宽度比主聊天区
+            每边宽 17px（--composer-card-max-width）。恢复中 ChatArea 提前返回加载卡不渲染
+            欢迎态 composer，故不会重复渲染。GoalBar 停靠在输入框卡片上方。
+            遮挡层铺满输入区（右侧留出滚动条槽），消息在输入区上方裁切，滚动条贯穿整列 */}
+        {showComposerOverlay && (
+          <div
+            ref={composerOverlayRef}
+            className="absolute inset-x-0 bottom-0 z-20 pointer-events-none"
+          >
+            <div
+              aria-hidden="true"
+              className="absolute inset-y-0 left-0 right-[16px] sm:right-[14px] bg-[var(--body-bg)] pointer-events-auto"
+            />
+            <div className="relative mx-auto max-w-[var(--composer-card-max-width)] w-full min-w-0 px-6 md:px-10 lg:px-16 pt-0 pb-4 flex flex-col gap-1.5 pointer-events-none">
+              <GoalBar lang={lang}
+                goal={(session.status?.goal as GoalStatus | null | undefined) ?? null}
+                actionError={session.goalActionError}
+                onEdit={(objective) => session.sendGoalAction('edit', objective)}
+                onPause={() => session.sendGoalAction('pause')}
+                onResume={() => session.sendGoalAction('resume')}
+                onClear={() => session.sendGoalAction('clear')}
+                onDismissError={session.clearGoalActionError} />
+              {composer}
+            </div>
           </div>
         )}
-        {/* 区块栏折叠后浮出窄条按钮组：不占布局列，高度随按钮数量收缩 */}
+        {/* 区块栏折叠后浮出窄条按钮组：顶部与右栏高度对齐，右移让出滚动条与间隙 */}
         {!session.restoringSessionId && (showRightControls || showPreviewRestore) && (
-          <div className="panel-dock absolute top-3 right-3 z-20 select-none">
-            {showRightControls ? (
-              <RightPanelControls
-                sessionId={session.activeSessionId}
-                lang={lang}
-                {...agentTaskProps}
-                onExpand={() => changeRightPanel('expanded')}
-                showPreviewRestore={showPreviewRestore}
-                onRestorePreview={() => setPreviewHidden(false)}
-              />
-            ) : showPreviewRestore && (
-              /* 区块栏已展开时窄条不渲染，单独保留预览恢复入口 */
-              <button onClick={() => setPreviewHidden(false)}
-                title={t(lang, 'preview_restore')} aria-label={t(lang, 'preview_restore')}
-                className="w-8 h-8 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary transition-colors cursor-pointer">
-                <MaximizeIcon className="w-[15px] h-[15px]" />
-              </button>
-            )}
+          <div className="absolute top-3 right-6 z-20 select-none">
+            <div className={`panel-dock ${dockClosing ? 'dock-zoom-out pointer-events-none' : 'dock-zoom-in'}`}>
+              {showRightControls ? (
+                <RightPanelControls
+                  sessionId={session.activeSessionId}
+                  lang={lang}
+                  {...agentTaskProps}
+                  todoItems={session.todoItems}
+                  onExpand={handleExpandRightPanel}
+                  showPreviewRestore={showPreviewRestore}
+                  onRestorePreview={() => setPreviewHidden(false)}
+                />
+              ) : showPreviewRestore && (
+                /* 区块栏已展开时窄条不渲染，单独保留预览恢复入口 */
+                <button onClick={() => setPreviewHidden(false)}
+                  title={t(lang, 'preview_restore')} aria-label={t(lang, 'preview_restore')}
+                  className="w-8 h-8 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary transition-colors cursor-pointer">
+                  <MaximizeIcon className="w-[15px] h-[15px]" />
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
       {!rightPanelCollapsed && !hideRightPanelForWelcome && (
-      <div className="relative shrink-0">
+      <div className={`relative shrink-0 ${rightPanelClosing ? 'panel-zoom-out pointer-events-none' : 'panel-zoom-in'}`}>
         {/* 右侧（聊天区|右栏）拉伸热区：透明、不占布局、无视觉条（置于卡片外避免裁剪） */}
         <div className="absolute inset-y-0 -left-2 w-4 cursor-col-resize z-10"
           onPointerDown={(e) => handleResizeStart('right', e)} />
-        <RightPanel lang={lang} onToggle={() => changeRightPanel('collapsed')}
+        <RightPanel lang={lang} onToggle={handleCollapseRightPanel}
           onRefreshResources={handleRefreshResources}
           todoItems={session.todoItems}
           {...agentTaskProps}

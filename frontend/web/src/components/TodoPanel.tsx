@@ -17,7 +17,14 @@
 
 import { useMemo, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
+import { TodoIcon } from './icons';
 import type { TodoItemSnapshot } from '../types/protocol';
+
+/** 排序：进行中 > 待处理 > 已完成（TodoPanel 与右栏折叠窄条待办浮窗共用） */
+export function sortTodoItems(items: TodoItemSnapshot[]): TodoItemSnapshot[] {
+  const order: Record<string, number> = { in_progress: 0, pending: 1, completed: 2 };
+  return [...items].sort((a, b) => (order[a.status] ?? 3) - (order[b.status] ?? 3));
+}
 
 /**
  * TodoPanel 组件属性接口
@@ -41,11 +48,7 @@ export default function TodoPanel({ items, lang = 'zh-CN' }: TodoPanelProps) {
   // 默认折叠；面板始终显示，不随任务完成自动隐藏
   const [collapsed, setCollapsed] = useState(true);
 
-  // 排序：in_progress > pending > completed
-  const sorted = useMemo(() => {
-    const order: Record<string, number> = { in_progress: 0, pending: 1, completed: 2 };
-    return [...items].sort((a, b) => (order[a.status] ?? 3) - (order[b.status] ?? 3));
-  }, [items]);
+  const sorted = useMemo(() => sortTodoItems(items), [items]);
 
   const done = sorted.filter((i) => i.status === 'completed').length;
   const total = sorted.length;
@@ -73,17 +76,7 @@ export default function TodoPanel({ items, lang = 'zh-CN' }: TodoPanelProps) {
         className="w-full px-3 py-2.5 flex items-center gap-2.5 cursor-pointer"
       >
         {/* 清单图标 */}
-        <svg
-          className="w-4 h-4 text-content-disabled shrink-0"
-          viewBox="0 0 16 16" fill="currentColor"
-        >
-          <circle cx="3.5" cy="3.5" r="1.4" />
-          <rect x="6.5" y="2.75" width="8" height="1.5" rx="0.75" />
-          <circle cx="3.5" cy="8" r="1.4" />
-          <rect x="6.5" y="7.25" width="8" height="1.5" rx="0.75" />
-          <circle cx="3.5" cy="12.5" r="1.4" />
-          <rect x="6.5" y="11.75" width="8" height="1.5" rx="0.75" />
-        </svg>
+        <TodoIcon className="w-4 h-4 text-content-disabled shrink-0" />
 
         {/* 折叠态：显示活跃任务预览，或空列表提示（leading-4 与 16px 图标垂直居中对齐；
             title 悬浮显示完整文本，避免 truncate 截断看不到全貌） */}
@@ -128,18 +121,44 @@ export default function TodoPanel({ items, lang = 'zh-CN' }: TodoPanelProps) {
       {/* 任务列表（行内 px-3 与头部 px-3 对齐，列表项图标/文字缩进与折叠态预览一致） */}
       {!collapsed && (
         <div className="pb-3 flex flex-col gap-0.5 max-h-40 overflow-y-auto scrollbar-hidden">
-          {isEmpty ? (
-            <div className="flex items-center gap-2.5 px-3 py-2 min-w-0">
-              {/* 图标位占位空格，保持与有 todo 列表项的文字列缩进对齐 */}
-              <div className="shrink-0 w-4 h-4" />
-              <span className="text-[13px] text-content-disabled">{t(lang, 'no_todos')}</span>
-            </div>
-          ) : sorted.map((item, idx) => (
-            <TodoRow key={`${item.content}-${idx}`} item={item} />
-          ))}
+          <TodoList items={items} lang={lang} />
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * 待办事项列表（排序 + 空态占位）
+ *
+ * 右栏待办面板与折叠窄条待办浮窗共用；preview 为浮窗紧凑内边距。
+ *
+ * @param props.items - 待办事项列表
+ * @param props.lang - 当前 UI 语言
+ * @param props.preview - 浮窗紧凑布局
+ * @returns 排序后的待办行列表
+ */
+export function TodoList({ items, lang = 'zh-CN', preview = false }: {
+  items: TodoItemSnapshot[];
+  lang?: UiLanguage;
+  preview?: boolean;
+}) {
+  const sorted = useMemo(() => sortTodoItems(items), [items]);
+  if (sorted.length === 0) {
+    return (
+      <div className="flex items-center gap-2.5 px-3 py-2 min-w-0">
+        {/* 图标位占位空格，保持与有 todo 列表项的文字列缩进对齐 */}
+        <div className="shrink-0 w-4 h-4" />
+        <span className="text-[13px] text-content-disabled">{t(lang, 'no_todos')}</span>
+      </div>
+    );
+  }
+  return (
+    <>
+      {sorted.map((item, idx) => (
+        <TodoRow key={`${item.content}-${idx}`} item={item} preview={preview} />
+      ))}
+    </>
   );
 }
 
@@ -191,12 +210,12 @@ function StatusGlyph({ status }: { status: TodoItemSnapshot['status'] }) {
   );
 }
 
-function TodoRow({ item }: { item: TodoItemSnapshot }) {
+function TodoRow({ item, preview = false }: { item: TodoItemSnapshot; preview?: boolean }) {
   const status = item.status;
 
   // 行内 px-3 与头部 px-3 对齐：16px 字形容器与头部清单图标同起点，文字与头部预览同起点
   return (
-    <div className="flex items-start gap-2.5 px-3 py-1.5 rounded-md min-w-0">
+    <div className={`flex items-start gap-2.5 ${preview ? 'px-2' : 'px-3'} py-1.5 rounded-md min-w-0`}>
       {/* 状态字形 */}
       <div className="shrink-0 w-4 h-4 mt-0.5 flex items-center justify-center">
         <StatusGlyph status={status} />

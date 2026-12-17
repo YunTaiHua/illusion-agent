@@ -67,6 +67,8 @@ interface TurnNavigatorProps {
   loading: boolean;
   /** 点击刻度：已载入 → 滚动跳转；未载入 → 加载后跳转（ChatArea 编排） */
   onNavigate: (item: TurnNavItem) => void;
+  /** 底部悬浮输入区高度（px）：导航轨道只在输入区上方的可见滚动区内居中 */
+  bottomInset?: number;
 }
 
 /**
@@ -75,7 +77,7 @@ interface TurnNavigatorProps {
  * @param props - 组件属性
  * @returns 返回导航轨道 JSX（条目少于 2 时返回 null）
  */
-const TurnNavigator = memo(function TurnNavigator({ lang, items, activeTurn, busyTurn, loading, onNavigate }: TurnNavigatorProps) {
+const TurnNavigator = memo(function TurnNavigator({ lang, items, activeTurn, busyTurn, loading, onNavigate, bottomInset = 0 }: TurnNavigatorProps) {
   const railRef = useRef<HTMLDivElement>(null);
   // 外层定位容器（tooltip 的 offsetParent）：rail 居中于其内，tooltip
   // 的纵向位置必须叠加 rail 在容器内的偏移才贴近悬停刻度
@@ -121,10 +123,10 @@ const TurnNavigator = memo(function TurnNavigator({ lang, items, activeTurn, bus
   }
 
   return (
-    <div ref={wrapperRef} className="relative shrink-0 self-stretch hidden sm:flex">
-      {/* 固定高度刻度带：my-auto 在整列内垂直居中，h-[420px] 保证导航条
-          高度恒定（不随轮数/列高变化），max-h-full 兜底矮视口；
-          内部滚动被限制在该带内，而非整个聊天列高度 */}
+    <div ref={wrapperRef} className="relative shrink-0 self-stretch hidden sm:flex" style={{ marginBottom: bottomInset }}>
+      {/* 固定高度刻度带：my-auto 在输入区上方的可见滚动区内垂直居中，
+          h-[420px] 保证导航条高度恒定（不随轮数/列高变化），max-h-full
+          兜底矮视口；内部滚动被限制在该带内，而非整个聊天列高度 */}
       <div
         ref={railRef}
         className="relative my-auto h-[420px] max-h-full w-[40px] overflow-y-auto scrollbar-hidden flex flex-col py-[12px] pr-[4px] pl-[4px]"

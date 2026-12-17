@@ -49,6 +49,7 @@
   --info-color: #3b82f6;
 
   /* 背景色 - 清新白 */
+  --body-bg: #e9ecf2;
   --bg-main: #ffffff;
   --bg-card: #ffffff;
   --bg-card-alt: #f7f8fa;
@@ -420,19 +421,6 @@ pre code.hljs,
 }
 .preview-scroll::-webkit-scrollbar-thumb:hover { background-color: var(--text-secondary, #999); background-clip: border-box; }
 .preview-scroll::-webkit-scrollbar-corner { background: var(--bg-card, transparent); }
-
-/* 主聊天区滚动条：顶部避让右栏折叠后的窄条按钮组。窄条最多四行
-   （预览恢复 + 展开 + 主题 + 后台运行）：4 × 32px + 3 × 4px 间距 + 8px 内边距
-   + 12px 顶距 = 160px，再留 8px 缓冲。::-webkit-scrollbar-track 仅 Chromium 生效 */
-.chat-scroll-cap::-webkit-scrollbar-track {
-  margin-top: 168px;
-}
-
-/* 纵向/横向滚动条交叉角块：默认继承页面白底，窄容器下两根滚动条同时
-   出现时显示为突兀的白色矩形；置为透明与卡片背景融为一体 */
-.chat-scroll-cap::-webkit-scrollbar-corner {
-  background: transparent;
-}
 
 /* ========== 悬浮单向循环滚动（AutoScrollText）==========
    悬浮时内容持续向左移动，尾部走完后从起点重新进入（跑马灯式单向，
@@ -880,6 +868,40 @@ pre code.hljs,
   border: none;
 }
 
+/* 右栏 ↔ 折叠窄条切换：放大 / 缩小过渡（origin 靠右，贴合右侧停靠位置） */
+@keyframes panel-zoom-in {
+  from { opacity: 0; transform: scale(0.92) translateX(12px); }
+  to { opacity: 1; transform: scale(1) translateX(0); }
+}
+@keyframes panel-zoom-out {
+  from { opacity: 1; transform: scale(1) translateX(0); }
+  to { opacity: 0; transform: scale(0.92) translateX(12px); }
+}
+.panel-zoom-in {
+  animation: panel-zoom-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: right center;
+}
+.panel-zoom-out {
+  animation: panel-zoom-out 160ms ease-in both;
+  transform-origin: right center;
+}
+@keyframes dock-zoom-in {
+  from { opacity: 0; transform: scale(0.78); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes dock-zoom-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.78); }
+}
+.dock-zoom-in {
+  animation: dock-zoom-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: right center;
+}
+.dock-zoom-out {
+  animation: dock-zoom-out 160ms ease-in both;
+  transform-origin: right center;
+}
+
 /* ========== 动画 ========== */
 @keyframes pulse-scale {
   0%, 100% { transform: scale(1); opacity: 1; }
@@ -1044,18 +1066,31 @@ pre code.hljs,
   margin: 0.9em 0;
 }
 
-/* ========== Agent 执行详情滚动条 ==========
-   细滑块 + 透明轨道；配合容器上的 scrollbar-gutter: stable 恒定预留槽位，
-   运行中自动跟随最新内容时滚动条不出现/消失，避免轨道宽度变化造成的抖动。
-   Chromium 用 ::-webkit-scrollbar 的 6px 细滑块（标准 scrollbar-width: thin
-   在 Windows 上是 10px，比应用默认 8px 更粗）；Firefox 才启用标准属性。 */
-.agent-detail-scroll {
+/* ========== 统一箭头滚动条（执行详情 / 主聊天 / 设置表单 / 计划预览） ==========
+   细滑块 + 透明轨道；上下两端保留三角箭头指示器（透明底），轨道背景透明
+   透出容器自身底色。Chromium 用 ::-webkit-scrollbar 的 6px 细滑块（标准
+   scrollbar-width: thin 在 Windows 上是 10px，比应用默认 8px 更粗）；
+   Firefox 才启用标准属性。
+   配合容器上的 scrollbar-gutter: stable 恒定预留槽位，运行中自动跟随最新
+   内容时滚动条不出现/消失，避免轨道宽度变化造成的抖动。 */
+.agent-detail-scroll,
+.scrollbar-arrows {
   overflow-anchor: none;
 }
 
-/* 轨道与卡片同色：一律透明，透出 agent 卡片自身底色，不再单独上色 */
+/* 计划预览复用 .preview-scroll（其标准滚动条属性在 Chromium 下会压过
+   ::-webkit-scrollbar 自定义样式）；重置为 auto 让下方箭头滚动条生效，
+   不支持 webkit 伪元素的浏览器再由 @supports 分支启用细滚动条 */
+.plan-preview .preview-scroll {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+/* 轨道与卡片同色：一律透明，透出容器自身底色，不再单独上色 */
 @supports not selector(::-webkit-scrollbar) {
-  .agent-detail-scroll {
+  .agent-detail-scroll,
+  .scrollbar-arrows,
+  .plan-preview .preview-scroll {
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar-thumb, var(--border-medium)) transparent;
   }
@@ -1064,21 +1099,29 @@ pre code.hljs,
 /* 细滑块（可视 6px）：车道宽 10px，滑块左右各留 2px 透明边框形成
    与内容/卡片边缘的间隙；轨道/箭头区透明。
    上下保留三角箭头按钮，与工具结果卡片的原生按钮观感对齐 */
-.agent-detail-scroll::-webkit-scrollbar {
+.agent-detail-scroll::-webkit-scrollbar,
+.scrollbar-arrows::-webkit-scrollbar,
+.plan-preview .preview-scroll::-webkit-scrollbar {
   width: 10px;
   height: 10px;
   background: transparent;
 }
 
-.agent-detail-scroll::-webkit-scrollbar-track {
+.agent-detail-scroll::-webkit-scrollbar-track,
+.scrollbar-arrows::-webkit-scrollbar-track,
+.plan-preview .preview-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.agent-detail-scroll::-webkit-scrollbar-track-piece {
+.agent-detail-scroll::-webkit-scrollbar-track-piece,
+.scrollbar-arrows::-webkit-scrollbar-track-piece,
+.plan-preview .preview-scroll::-webkit-scrollbar-track-piece {
   background: transparent;
 }
 
-.agent-detail-scroll::-webkit-scrollbar-button:single-button {
+.agent-detail-scroll::-webkit-scrollbar-button:single-button,
+.scrollbar-arrows::-webkit-scrollbar-button:single-button,
+.plan-preview .preview-scroll::-webkit-scrollbar-button:single-button {
   display: block;
   height: 12px;
   background-color: transparent;
@@ -1087,15 +1130,33 @@ pre code.hljs,
   background-size: 7px 4px;
 }
 
-.agent-detail-scroll::-webkit-scrollbar-button:single-button:vertical:decrement {
+.agent-detail-scroll::-webkit-scrollbar-button:single-button:vertical:decrement,
+.scrollbar-arrows::-webkit-scrollbar-button:single-button:vertical:decrement,
+.plan-preview .preview-scroll::-webkit-scrollbar-button:single-button:vertical:decrement {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='4'%3E%3Cpath d='M3.5 0 7 4H0z' fill='%238b92a8'/%3E%3C/svg%3E");
 }
 
-.agent-detail-scroll::-webkit-scrollbar-button:single-button:vertical:increment {
+.agent-detail-scroll::-webkit-scrollbar-button:single-button:vertical:increment,
+.scrollbar-arrows::-webkit-scrollbar-button:single-button:vertical:increment,
+.plan-preview .preview-scroll::-webkit-scrollbar-button:single-button:vertical:increment {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='4'%3E%3Cpath d='M3.5 4 0 0h7z' fill='%238b92a8'/%3E%3C/svg%3E");
 }
 
-.agent-detail-scroll::-webkit-scrollbar-thumb {
+:root.dark .agent-detail-scroll::-webkit-scrollbar-button:single-button:vertical:decrement,
+:root.dark .scrollbar-arrows::-webkit-scrollbar-button:single-button:vertical:decrement,
+:root.dark .plan-preview .preview-scroll::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='4'%3E%3Cpath d='M3.5 0 7 4H0z' fill='%238a8a8a'/%3E%3C/svg%3E");
+}
+
+:root.dark .agent-detail-scroll::-webkit-scrollbar-button:single-button:vertical:increment,
+:root.dark .scrollbar-arrows::-webkit-scrollbar-button:single-button:vertical:increment,
+:root.dark .plan-preview .preview-scroll::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='4'%3E%3Cpath d='M3.5 4 0 0h7z' fill='%238a8a8a'/%3E%3C/svg%3E");
+}
+
+.agent-detail-scroll::-webkit-scrollbar-thumb,
+.scrollbar-arrows::-webkit-scrollbar-thumb,
+.plan-preview .preview-scroll::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb, var(--border-medium));
   border-radius: 3px;
   /* 左右 2px 透明边框 + padding-box 裁切：可视滑块保持 6px 宽，
@@ -1105,12 +1166,16 @@ pre code.hljs,
   background-clip: padding-box;
 }
 
-.agent-detail-scroll::-webkit-scrollbar-thumb:hover {
+.agent-detail-scroll::-webkit-scrollbar-thumb:hover,
+.scrollbar-arrows::-webkit-scrollbar-thumb:hover,
+.plan-preview .preview-scroll::-webkit-scrollbar-thumb:hover {
   background-color: var(--text-secondary, #999);
   background-clip: padding-box;
 }
 
-.agent-detail-scroll::-webkit-scrollbar-corner {
+.agent-detail-scroll::-webkit-scrollbar-corner,
+.scrollbar-arrows::-webkit-scrollbar-corner,
+.plan-preview .preview-scroll::-webkit-scrollbar-corner {
   background: transparent;
 }
 

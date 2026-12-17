@@ -10,7 +10,7 @@
  * - MCP 服务器列表
  * - 插件列表
  * - 规则列表
- * - 主题切换与折叠窄条上的后台运行预览
+ * - 顶部主题切换与折叠窄条上的待办/后台运行预览
  *
  * @module RightPanel
  */
@@ -18,7 +18,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import AutoScrollText from './AutoScrollText';
-import TodoPanel from './TodoPanel';
+import TodoPanel, { TodoList } from './TodoPanel';
 import FileTreeSection from './FileTreeSection';
 import GitSection from './GitSection';
 import SessionFilesSection from './SessionFilesSection';
@@ -27,7 +27,7 @@ import ThemeButton from './ThemeButton';
 import ToggleSwitch from './ToggleSwitch';
 import {
   AgentTypeIcon, ChevronRightIcon, CpuIcon, MaximizeIcon, McpIcon, PanelRightIcon,
-  PluginsIcon, RefreshIcon, RulesIcon, SparkleIcon, SpinnerIcon, StopIcon, TerminalIcon,
+  PluginsIcon, RefreshIcon, RulesIcon, SparkleIcon, SpinnerIcon, StopIcon, TerminalIcon, TodoIcon,
 } from './icons';
 import type {
   AgentTaskItem,
@@ -142,16 +142,19 @@ export default function RightPanel({
 
   return (
     <aside className="panel-card panel-card-right-stack flex flex-col h-full shrink-0 select-none" style={{ width: `${width}px` }}>
-      {/* 标题居中，收起按钮独立占据右侧网格 */}
+      {/* 标题居中，左侧主题切换、右侧收起按钮对称占据两侧网格 */}
       <div className="grid grid-cols-[1fr_auto_1fr] items-center px-5 pt-4 pb-3 shrink-0">
+        <div className="justify-self-start">
+          <ThemeButton lang={lang} />
+        </div>
         <span className="col-start-2 font-body font-bold text-content-primary text-sm tracking-wider">{t(lang, 'management_title')}</span>
         <button onClick={onToggle} title={t(lang, 'collapse_panel')} aria-label={t(lang, 'collapse_panel')}
-          className="justify-self-end w-8 h-8 shrink-0 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-primary transition-colors cursor-pointer">
+          className="col-start-3 justify-self-end w-8 h-8 shrink-0 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-primary transition-colors cursor-pointer">
           <PanelRightIcon className="w-4 h-4" />
         </button>
       </div>
 
-      {/* 待办与资源区块共享滚动区，标题和底部主题按钮固定 */}
+      {/* 待办与资源区块共享滚动区 */}
       <div className="flex-1 min-h-0 overflow-y-auto scrollbar-hidden">
       <div className="px-4 py-3">
         <TodoPanel items={todoItems} lang={lang} />
@@ -338,11 +341,6 @@ export default function RightPanel({
           />
         ))}
       </CollapsibleSection>
-      </div>
-
-      {/* 底部：主题切换按钮（图标与文字对齐左栏设置按钮） */}
-      <div className="px-4 py-3 shrink-0">
-        <ThemeButton lang={lang} />
       </div>
     </aside>
   );
@@ -649,43 +647,24 @@ function AgentTaskRow({ lang, task, onView, onStop, stopping, preview = false }:
  */
 const DOCK_BUTTON = 'relative w-8 h-8 shrink-0 flex items-center justify-center rounded-lg text-content-secondary hover:bg-surface-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-primary transition-colors cursor-pointer';
 
+/** 折叠窄条浮层（待办 / 后台运行共用）：对齐窄条上沿，不占布局宽度 */
+const DOCK_POPOVER = 'absolute right-full top-0 mr-2 w-[260px] max-w-[calc(100vw-72px)] rounded-2xl border border-border-medium bg-surface-card-alt shadow-card animate-fade';
+const DOCK_POPOVER_HEADING = 'flex items-center gap-2 px-4 py-3 text-[13px] font-semibold text-content-primary border-b border-border-light';
+/** 浮层列表区：高度上限不超过半屏且封顶 420px；统一箭头滚动条并预留滚动条槽防抖动 */
+const DOCK_POPOVER_BODY = 'max-h-[min(50vh,420px)] overflow-y-auto overscroll-contain p-1.5 scrollbar-arrows [scrollbar-gutter:stable]';
+
 /**
- * 后台运行入口与任务预览
+ * 折叠窄条浮层的点击外部 / Esc 关闭
  *
- * 打开时刷新当前会话快照，后续沿用会话的任务推送与轮询。查看过程时关闭浮层，
- * 终止任务则保留浮层，等待回执更新列表，最后一项结束后显示空态。
+ * 按钮与浮层同属 wrapRef 容器，点击浮层内条目不会触发外部关闭。
  *
- * @param props - 当前会话的任务快照、终止状态与操作回调
- * @returns 常驻按钮和锚定在折叠窄条旁的任务列表
+ * @param open - 浮层是否展开
+ * @param setOpen - 关闭浮层回调
+ * @returns wrapRef（容器）与 triggerRef（触发按钮，Esc 后恢复焦点）
  */
-function BackgroundTaskPreview({
-  lang, agentTasks, onRequestAgentTasks, onViewAgentTask, onStopAgentTask, stoppingTaskIds,
-}: AgentTaskProps) {
-  const [open, setOpen] = useState(false);
-  // 打开后等待本会话的新快照：切换会话时缓存为空，不能把「尚未返回」当成「没有任务」
-  const [refreshing, setRefreshing] = useState(false);
-  const panelId = useId();
+function useDockPopover(open: boolean, setOpen: (value: boolean) => void) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const snapshotRef = useRef(agentTasks);
-  const refreshTimerRef = useRef(0);
-  // can_stop 也包含等待中的任务；徽标和列表仅统计已开始执行的后台任务。
-  const running = agentTasks.filter((task) =>
-    task.execution === 'background' && task.status === 'running' && task.can_stop === true,
-  );
-  const label = t(lang, 'background_running');
-  const title = running.length ? `${label} (${running.length})` : label;
-
-  // 新快照到达（引用变化）或超时兜底后结束加载态，避免断连时一直转圈
-  useEffect(() => {
-    if (agentTasks === snapshotRef.current) return;
-    snapshotRef.current = agentTasks;
-    setRefreshing(false);
-    window.clearTimeout(refreshTimerRef.current);
-  }, [agentTasks]);
-  useEffect(() => () => window.clearTimeout(refreshTimerRef.current), []);
-
-  // 按钮与浮层同属一个容器，点击任务行和终止按钮不会触发外部关闭。
   useEffect(() => {
     if (!open) return;
     const onOutside = (event: Event) => {
@@ -704,7 +683,44 @@ function BackgroundTaskPreview({
       document.removeEventListener('focusin', onOutside);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [open, setOpen]);
+  return { wrapRef, triggerRef };
+}
+
+/**
+ * 后台运行入口与任务预览
+ *
+ * 打开时刷新当前会话快照，后续沿用会话的任务推送与轮询。查看过程时关闭浮层，
+ * 终止任务则保留浮层，等待回执更新列表，最后一项结束后显示空态。
+ *
+ * @param props - 当前会话的任务快照、终止状态与操作回调
+ * @returns 常驻按钮和锚定在折叠窄条旁的任务列表
+ */
+function BackgroundTaskPreview({
+  lang, agentTasks, onRequestAgentTasks, onViewAgentTask, onStopAgentTask, stoppingTaskIds,
+}: AgentTaskProps) {
+  const [open, setOpen] = useState(false);
+  // 打开后等待本会话的新快照：切换会话时缓存为空，不能把「尚未返回」当成「没有任务」
+  const [refreshing, setRefreshing] = useState(false);
+  const panelId = useId();
+  const { wrapRef, triggerRef } = useDockPopover(open, setOpen);
+  const snapshotRef = useRef(agentTasks);
+  const refreshTimerRef = useRef(0);
+  // can_stop 也包含等待中的任务；徽标和列表仅统计已开始执行的后台任务。
+  const running = agentTasks.filter((task) =>
+    task.execution === 'background' && task.status === 'running' && task.can_stop === true,
+  );
+  const label = t(lang, 'background_running');
+  const title = running.length ? `${label} (${running.length})` : label;
+
+  // 新快照到达（引用变化）或超时兜底后结束加载态，避免断连时一直转圈
+  useEffect(() => {
+    if (agentTasks === snapshotRef.current) return;
+    snapshotRef.current = agentTasks;
+    setRefreshing(false);
+    window.clearTimeout(refreshTimerRef.current);
+  }, [agentTasks]);
+  useEffect(() => () => window.clearTimeout(refreshTimerRef.current), []);
 
   return (
     <div ref={wrapRef}>
@@ -732,9 +748,8 @@ function BackgroundTaskPreview({
       </button>
       {/* 窄条位于聊天滚动区外，浮层对齐窄条上沿，不占布局宽度 */}
       {open && (
-        <section id={panelId} aria-label={label}
-          className="absolute right-full top-0 mr-2 w-[260px] max-w-[calc(100vw-72px)] rounded-2xl border border-border-medium bg-surface-card-alt shadow-card animate-fade">
-          <h3 className="flex items-center gap-2 px-4 py-3 text-[13px] font-semibold text-content-primary border-b border-border-light">
+        <section id={panelId} aria-label={label} className={DOCK_POPOVER}>
+          <h3 className={DOCK_POPOVER_HEADING}>
             {label}
             {running.length > 0 && <span className="text-xs text-primary tabular-nums">{running.length}</span>}
           </h3>
@@ -744,7 +759,7 @@ function BackgroundTaskPreview({
               {refreshing ? t(lang, 'loading') : t(lang, 'no_running_background_tasks')}
             </p>
           ) : (
-            <div className="max-h-[50vh] overflow-y-auto overscroll-contain p-1.5">
+            <div className={DOCK_POPOVER_BODY}>
               {running.map((task) => (
                 <AgentTaskRow key={task.id} lang={lang} task={task} preview
                   onView={(item) => { setOpen(false); onViewAgentTask(item); }}
@@ -759,16 +774,68 @@ function BackgroundTaskPreview({
 }
 
 /**
+ * 待办事项入口与预览浮窗（折叠窄条）
+ *
+ * 点击打开浮窗查看当前会话待办（排序与右栏 TodoPanel 一致），风格与
+ * 后台运行预览一致；未完成条数作为按钮徽标，浮窗标题显示完成进度。
+ *
+ * @param props - 当前会话待办列表与 UI 语言
+ * @returns 常驻按钮和锚定在折叠窄条旁的待办列表浮窗
+ */
+function TodoDockPreview({ lang, todoItems }: { lang: UiLanguage; todoItems: TodoItemSnapshot[] }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const { wrapRef, triggerRef } = useDockPopover(open, setOpen);
+  const total = todoItems.length;
+  const done = todoItems.filter((item) => item.status === 'completed').length;
+  const active = total - done;
+  const label = t(lang, 'todo_title');
+
+  return (
+    <div ref={wrapRef}>
+      <button ref={triggerRef} type="button" title={label} aria-label={label}
+        aria-expanded={open} aria-controls={open ? panelId : undefined}
+        onClick={() => setOpen((v) => !v)}
+        className={`${DOCK_BUTTON} ${open ? 'bg-surface-hover text-primary' : ''}`}>
+        <TodoIcon className="w-[15px] h-[15px]" />
+        {active > 0 && (
+          <span className="absolute right-0 top-0 z-10 min-w-[14px] h-[14px] px-0.5 rounded-full bg-surface-card-alt border border-border-medium text-content-primary text-[9px] font-bold flex items-center justify-center tabular-nums">
+            {active}
+          </span>
+        )}
+      </button>
+      {open && (
+        <section id={panelId} aria-label={label} className={DOCK_POPOVER}>
+          <h3 className={DOCK_POPOVER_HEADING}>
+            {label}
+            {total > 0 && <span className="text-xs text-primary tabular-nums">{done}/{total}</span>}
+          </h3>
+          {total === 0 ? (
+            <p role="status" className="px-4 py-4 text-xs text-content-secondary">{t(lang, 'no_todos')}</p>
+          ) : (
+            <div className={DOCK_POPOVER_BODY}>
+              <TodoList items={todoItems} lang={lang} preview />
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+/**
  * 右栏折叠窄条按钮组
  *
- * @param props - 区块栏展开、主题、后台任务与可选的预览恢复操作
- * @param props.sessionId - 会话切换时仅重置任务浮层，不重挂主题按钮
+ * @param props - 区块栏展开、待办、后台任务与可选的预览恢复操作
+ * @param props.sessionId - 会话切换时仅重置任务浮层
  * @returns 竖排的图标按钮组
  */
 export function RightPanelControls({
-  sessionId, onExpand, showPreviewRestore, onRestorePreview, ...taskProps
+  sessionId, todoItems, onExpand, showPreviewRestore, onRestorePreview, ...taskProps
 }: AgentTaskProps & {
   sessionId: string | null;
+  /** 当前会话待办事项（待办浮窗数据） */
+  todoItems: TodoItemSnapshot[];
   onExpand: () => void;
   showPreviewRestore?: boolean;
   onRestorePreview?: () => void;
@@ -787,7 +854,7 @@ export function RightPanelControls({
         className={DOCK_BUTTON}>
         <PanelRightIcon className="w-[15px] h-[15px]" />
       </button>
-      <ThemeButton lang={lang} variant="icon" />
+      <TodoDockPreview lang={lang} todoItems={todoItems} />
       <BackgroundTaskPreview key={sessionId} {...taskProps} />
     </>
   );

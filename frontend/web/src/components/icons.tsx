@@ -274,6 +274,20 @@ export function ListChecksIcon({ className }: { className?: string }) {
   );
 }
 
+/** 待办清单图标（圆点 + 横线列表，TodoPanel 头部与右栏折叠窄条共用） */
+export function TodoIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 16 16" fill="currentColor">
+      <circle cx="3.5" cy="3.5" r="1.4" />
+      <rect x="6.5" y="2.75" width="8" height="1.5" rx="0.75" />
+      <circle cx="3.5" cy="8" r="1.4" />
+      <rect x="6.5" y="7.25" width="8" height="1.5" rx="0.75" />
+      <circle cx="3.5" cy="12.5" r="1.4" />
+      <rect x="6.5" y="11.75" width="8" height="1.5" rx="0.75" />
+    </svg>
+  );
+}
+
 /** MCP 服务器（链路/连接）图标 */
 export function McpIcon({ className }: { className?: string }) {
   return (
