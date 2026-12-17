@@ -131,29 +131,29 @@
   --error: #e87474;
   --info-color: #60a5fa;
 
-  /* 背景色 - 深色基底（中性灰黑，不偏蓝） */
-  --bg-main: #1b1b1f;
-  --bg-card: #222227;
-  --bg-card-alt: #28282e;
-  --bg-hover: #303036;
-  --bg-input: #1b1b1f;
+  /* 背景色 - 深色基底（中性灰黑，层次由深到浅） */
+  --bg-main: #161616;
+  --bg-card: #202020;
+  --bg-card-alt: #2b2b2b;
+  --bg-hover: #363636;
+  --bg-input: #2b2b2b;
 
-  /* 边框色 */
-  --border-light: #303036;
-  --border-medium: #3c3c44;
+  /* 边框色 - 半透明白叠加在各层表面上，保持柔和一致 */
+  --border-light: rgba(255, 255, 255, 0.1);
+  --border-medium: rgba(255, 255, 255, 0.18);
 
   /* 文本色 - 浅色 */
-  --text-primary: #eaeaea;
-  --text-secondary: #a3a3ab;
-  --text-disabled: #5d5d66;
+  --text-primary: #f2f2f2;
+  --text-secondary: #a3a3a3;
+  --text-disabled: #666666;
 
-  /* 滚动条滑块：深色下保持与边框相近但略亮，清晰可辨 */
-  --scrollbar-thumb: #3c3c44;
-  --scrollbar-thumb-hover: #4c4c55;
+  /* 滚动条滑块：略亮于表面，清晰可辨 */
+  --scrollbar-thumb: #484848;
+  --scrollbar-thumb-hover: #606060;
 
   /* 轮次导航刻度：深色下已载入比未载入亮一档，保持可见性 */
-  --nav-tick-loaded: #56565f;
-  --nav-tick-unloaded: #3a3a43;
+  --nav-tick-loaded: #6b6b6b;
+  --nav-tick-unloaded: #3f3f3f;
 
   /* 粉彩色块（深色模式下降低饱和度、提高亮度以适配深底） */
   --pastel-mint: #2a4a3a;
@@ -164,16 +164,16 @@
   --pastel-coral: #3d2e25;
 
   /* 玻璃拟态 token（深色版：半透明中性深灰底 + 更强模糊） */
-  --glass-bg:         rgba(34, 34, 39, 0.62);
-  --glass-bg-panel:   rgba(27, 27, 31, 0.55);
-  --glass-bg-overlay: rgba(40, 40, 46, 0.78);
+  --glass-bg:         rgba(43, 43, 43, 0.72);
+  --glass-bg-panel:   rgba(32, 32, 32, 0.72);
+  --glass-bg-overlay: rgba(43, 43, 43, 0.88);
   --glass-blur:         22px;
   --glass-blur-panel:   18px;
   --glass-blur-overlay: 30px;
   --glass-saturate:     1.6;
-  --glass-border:        rgba(255, 255, 255, 0.08);
+  --glass-border:        rgba(255, 255, 255, 0.1);
   --glass-border-strong: rgba(61, 186, 181, 0.22);
-  --glass-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --glass-shadow: 0 8px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.35);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
   /* 会话项状态样式（深色版） */
@@ -220,20 +220,17 @@ body {
 
 /* 深色模式 body 背景（合并到上方 :root.dark 块的补充变量） */
 :root.dark {
-  --body-bg: #161618;
-  /* 色差拉开（左上 #26262c / 右下 #0e0e11），单层线性渐变平滑无断层 */
-  --body-bg-highlight: #26262c;
-  --body-bg-shadow: #0e0e11;
-  --code-header-bg: #28282e;
-  --code-block-bg: #18181c;
+  --body-bg: #161616;
+  --code-header-bg: #262626;
+  --code-block-bg: #171717;
   /* 玻璃交互态（深色版：浅色半透明叠加在深底上） */
-  --glass-option-hover-bg: rgba(255, 255, 255, 0.06);
-  --glass-option-active-bg: rgba(255, 255, 255, 0.09);
-  --glass-option-active-border: rgba(255, 255, 255, 0.12);
+  --glass-option-hover-bg: rgba(255, 255, 255, 0.07);
+  --glass-option-active-bg: rgba(255, 255, 255, 0.1);
+  --glass-option-active-border: rgba(255, 255, 255, 0.14);
   /* 已选中项悬浮时的底色：比选中底色更亮一档，保证悬浮反馈可见 */
-  --glass-option-active-hover-bg: rgba(255, 255, 255, 0.13);
+  --glass-option-active-hover-bg: rgba(255, 255, 255, 0.14);
   --glass-highlight-color: rgba(255, 255, 255, 0.06);
-  --glass-shadow-soft: rgba(0, 0, 0, 0.25);
+  --glass-shadow-soft: rgba(0, 0, 0, 0.3);
   --pill-bg: rgba(255, 255, 255, 0.06);
   --pill-border: rgba(255, 255, 255, 0.1);
   --pill-hover-bg: rgba(255, 255, 255, 0.1);
@@ -1456,6 +1453,15 @@ pre code.hljs,
   -webkit-text-fill-color: transparent;
   background-clip: text;
 }
+:root.dark .shiny-text {
+  /* 深色下边框 token 为半透明，亮带改用次级文字色，保持可见的扫光 */
+  background-image: linear-gradient(120deg,
+    var(--text-disabled) 0%,
+    var(--text-disabled) 55%,
+    var(--text-secondary) 60%,
+    var(--text-disabled) 65%,
+    var(--text-disabled) 100%);
+}
 
 /* 点击触发的一次性闪光扫描：background-position 从 200% 平移到 0%，
    恰好平移一个渐变周期（background-repeat 平铺下 200% 与 0% 视觉一致），
@@ -1548,7 +1554,7 @@ pre code.hljs,
   --rich-canvas-bg: #e8e9ec;
 }
 :root.dark {
-  --rich-canvas-bg: #191a1d;
+  --rich-canvas-bg: #121212;
 }
 .rich-canvas {
   background: var(--rich-canvas-bg);
