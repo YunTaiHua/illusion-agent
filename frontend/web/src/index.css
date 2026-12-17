@@ -1176,6 +1176,12 @@ pre code.hljs,
   box-shadow: var(--glass-shadow), var(--glass-highlight);
 }
 
+/* 无阴影玻璃表面：用于浮在内容上的小按钮（回到底部），
+   仅保留底色/模糊/描边，避免按钮周围出现一圈光晕与阴影 */
+.glass-surface.glass-flat {
+  box-shadow: none;
+}
+
 /* 大面板：左右侧栏 / 底部工具栏容器 */
 .glass-panel {
   background: var(--glass-bg-panel);

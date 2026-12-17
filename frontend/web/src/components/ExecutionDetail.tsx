@@ -358,6 +358,9 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     el.scrollTop = el.scrollHeight;
     if (el.scrollTop !== prevTop) programmaticScrollRef.current = true;
   };
+  // RO 回调仅挂载时建立，用 ref 读取最新运行态（避免闭包捕获旧值）
+  const runningRef = useRef(running);
+  runningRef.current = running;
   useLayoutEffect(() => {
     if (followRef.current) scrollToBottom(false);
     // 仅挂载时初始化：标签页切换由外层 key 重置整个详情组件
@@ -368,13 +371,41 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     const content = contentRef.current;
     const el = scrollRef.current;
     if (!content || !el) return;
+    let prevScrollHeight = el.scrollHeight;
+    let prevClientWidth = el.clientWidth;
     const observer = new ResizeObserver(() => {
-      if (!followRef.current) return;
-      // RO 回调运行于重排后、绘制前：直接贴底，消除「先绘制旧位置、
-      // 下一帧经 rAF 再吸附」的一帧滞后——流式逐帧增高时表现为视口
-      // 上下抖动。贴底只改 scrollTop，不改变被观察元素尺寸，不会
-      // 引发观察循环。
-      scrollToBottom(false);
+      const scrollHeight = el.scrollHeight;
+      const clientWidth = el.clientWidth;
+      const shrank = scrollHeight < prevScrollHeight;
+      const widthChanged = clientWidth !== prevClientWidth;
+      prevScrollHeight = scrollHeight;
+      prevClientWidth = clientWidth;
+      const distance = scrollHeight - el.scrollTop - el.clientHeight;
+      if (distance <= 80) {
+        // 触底（含内容折叠/视口钳制回落）：恢复跟随并隐藏按钮
+        followRef.current = true;
+        setShowJump(false);
+        return;
+      }
+      if (!followRef.current) {
+        // 未跟随态内容展开/折叠（点击「任务完成」、工具行开合）不一定
+        // 派生 scroll 事件：远离底部即显示按钮
+        setShowJump(true);
+        return;
+      }
+      if (runningRef.current || shrank || widthChanged) {
+        // RO 回调运行于重排后、绘制前：直接贴底，消除「先绘制旧位置、
+        // 下一帧经 rAF 再吸附」的一帧滞后——流式逐帧增高时表现为视口
+        // 上下抖动。贴底只改 scrollTop，不改变被观察元素尺寸，不会
+        // 引发观察循环。
+        scrollToBottom(false);
+        setShowJump(false);
+        return;
+      }
+      // 已结束态内容增高来自用户展开过程块：不强行贴底，停止跟随并显示
+      // 按钮，避免把正在阅读的展开内容顶出视口
+      followRef.current = false;
+      setShowJump(true);
     });
     observer.observe(content);
     observer.observe(el);
@@ -517,7 +548,7 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
             onClick={jumpToBottom}
             title={t(lang, 'scroll_to_bottom')}
             aria-label={t(lang, 'scroll_to_bottom')}
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-9 h-9 flex items-center justify-center rounded-full glass-surface text-content-secondary hover:text-content-primary shadow-lg transition-all duration-200 hover:scale-110 active:scale-95 cursor-pointer"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-9 h-9 flex items-center justify-center rounded-full glass-surface glass-flat text-content-secondary hover:text-primary transition-colors duration-200 cursor-pointer"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M12 4v16m-6-6 6 6 6-6" />

@@ -500,6 +500,7 @@ export default function ChatArea({
   children,
 }: ChatAreaProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
   // 本地折叠：除最新 COLLAPSE_TURN_THRESHOLD 轮外，点"加载更多"每次多显示
   // LOCAL_REVEAL_TURNS 轮；与服务端分页（加载更多）共用同一个按钮
@@ -955,11 +956,10 @@ export default function ChatArea({
       // 用户向上滚动：停止跟随，显示回到底部按钮
       followingRef.current = false;
       setShowScrollDown(true);
-    } else if (
-      dist <= BOTTOM_THRESHOLD_PX &&
-      top > lastScrollTopRef.current + 1
-    ) {
-      // 用户向下滚动回底部附近：恢复跟随
+    } else if (dist <= BOTTOM_THRESHOLD_PX) {
+      // 回到触底附近（向下滚动，或内容收起/容器变矮导致 scrollTop 钳制回落）：
+      // 恢复跟随。不能要求 top 增大——内容折叠时 scrollTop 变小，方向条件
+      // 会让按钮在已经触底后残留
       followingRef.current = true;
       setShowScrollDown(false);
     }
@@ -1128,6 +1128,57 @@ export default function ChatArea({
     pendingToolCalls.length > 0 ||
     !!modal;
 
+  // 内容尺寸变化（工具块/思考块展开折叠、历史前插等）不一定派生 scroll 事件：
+  // 按与底部的距离同步按钮与跟随状态——内容收起回到触底时隐藏按钮并恢复
+  // 跟随；跟随态内容增高时继续贴底（沿用 followBottom 的平滑滚动保护）；非
+  // 跟随态远离底部时显示按钮
+  useEffect(() => {
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    let prevScrollHeight = el.scrollHeight;
+    let prevClientWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const scrollHeight = el.scrollHeight;
+      const clientWidth = el.clientWidth;
+      // 内容收起（折叠工具块/思考块）会减少 scrollHeight 并可能把视口
+      // 钳制回触底；内容增高则不改变用户当前阅读位置
+      const shrank = scrollHeight < prevScrollHeight;
+      const widthChanged = clientWidth !== prevClientWidth;
+      prevScrollHeight = scrollHeight;
+      prevClientWidth = clientWidth;
+      // 宽度变化引起的重排由容器尺寸观察器负责（底部跟随重贴底 /
+      // 阅读态锚点恢复），这里不重复干预
+      if (widthChanged) return;
+      const dist = scrollHeight - el.scrollTop - el.clientHeight;
+      if (dist <= BOTTOM_THRESHOLD_PX) {
+        // 已触底，或内容收起后回到触底：隐藏按钮并恢复跟随。
+        // 未跟随时只在内容收起路径恢复，避免把"仅上滑一小段（小于阈值）"
+        // 的阅读态在内容增高时误拉回跟随
+        if (followingRef.current || shrank) {
+          followingRef.current = true;
+          setShowScrollDown(false);
+        }
+        return;
+      }
+      if (!followingRef.current) {
+        setShowScrollDown(true);
+        return;
+      }
+      if (busy) {
+        // 运行中内容增高（流式揭示）：继续贴底（沿用平滑滚动保护）
+        followBottom();
+      } else {
+        // 空闲态内容增高来自用户展开过程块（任务完成 / 工具行）：不强行
+        // 贴底，停止跟随并显示按钮，避免把正在阅读的展开内容顶出视口
+        followingRef.current = false;
+        setShowScrollDown(true);
+      }
+    });
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, [hasContent, busy, restoringSessionId, followBottom]);
+
   // 会话恢复中 / 新建会话等待中：显示居中加载卡片，覆盖正常转录区
   // （'__pending_new__' 为新建会话等待态的哨兵值，文案区分创建/恢复）
   // 此条件返回在所有 hooks 之后，不违反 React Rules of Hooks
@@ -1205,6 +1256,7 @@ export default function ChatArea({
 
           {(hasContent || busy) && (
             <div
+              ref={contentRef}
               className="mx-auto max-w-[var(--chat-content-width)] px-6 md:px-10 lg:px-16 pt-6"
               style={{ paddingBottom: 32 + bottomInset }}
             >
@@ -1309,7 +1361,7 @@ export default function ChatArea({
           <button
             onClick={scrollToBottom}
             style={{ bottom: bottomInset + 12 }}
-            className="absolute left-[calc(50%-7px)] sm:left-[calc(50%-20px)] -translate-x-1/2 z-30 w-9 h-9 flex items-center justify-center rounded-full glass-surface text-content-secondary hover:text-content-primary shadow-lg transition-all duration-200 hover:scale-110 active:scale-95 cursor-pointer animate-fade-in-up"
+            className="absolute left-[calc(50%-7px)] sm:left-[calc(50%-20px)] -translate-x-1/2 z-30 w-9 h-9 flex items-center justify-center rounded-full glass-surface glass-flat text-content-secondary hover:text-primary transition-colors duration-200 cursor-pointer animate-fade-in-up"
             title={t(lang, "scroll_to_bottom")}
           >
             <svg
