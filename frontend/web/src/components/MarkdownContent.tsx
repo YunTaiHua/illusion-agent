@@ -14,10 +14,14 @@ import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema, type Options as SanitizeOptions } from 'rehype-sanitize';
-import type { PluggableList } from 'unified';
+import type { Plugin, PluggableList } from 'unified';
 import 'highlight.js/styles/github.css';
 import { t, type UiLanguage } from '../i18n';
 import { openImagePreview } from '../utils/imagePreview';
+import {
+  MARKDOWN_FILE_HREF_PREFIX, classifyMarkdownHref, decodeMarkdownFileHref,
+  encodeMarkdownFileHref, resolveMarkdownFileHref,
+} from '../utils/markdownLinks';
 
 /** HTML 消毒 schema：过滤脚本/事件属性，允许高亮类名与内联图片协议 */
 export const sanitizeSchema: SanitizeOptions = {
@@ -32,14 +36,42 @@ export const sanitizeSchema: SanitizeOptions = {
   },
   protocols: {
     ...defaultSchema.protocols,
+    href: [...(defaultSchema.protocols?.href ?? []), 'illusion-file'],
     src: [...(defaultSchema.protocols?.src ?? []), 'data'],
   },
 };
 
-/** 共用的 rehype 插件链：代码高亮 → 原始 HTML → 消毒 */
+/**
+ * 本地文件链接改写插件（必须位于 rehypeRaw 之后、消毒之前）
+ *
+ * 把本地文件链接改写成内部 `illusion-file:` 协议，避免 Windows 盘符
+ * （`C:/...`）与 `file://` 地址被消毒协议的 href 白名单剥离；渲染层
+ * 再解码并按文档目录解析为预览列可打开的路径。
+ */
+const rehypeFileLinks: Plugin = () => (tree) => {
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const element = node as {
+      tagName?: unknown;
+      properties?: Record<string, unknown>;
+      children?: unknown[];
+    };
+    if (element.tagName === 'a' && element.properties && typeof element.properties.href === 'string') {
+      const { href } = element.properties;
+      if (classifyMarkdownHref(href) === 'file') {
+        element.properties.href = encodeMarkdownFileHref(href);
+      }
+    }
+    element.children?.forEach(visit);
+  };
+  visit(tree);
+};
+
+/** 共用的 rehype 插件链：代码高亮 → 原始 HTML → 文件链接改写 → 消毒 */
 export const rehypePlugins: PluggableList = [
   rehypeHighlight,
   rehypeRaw,
+  rehypeFileLinks,
   [rehypeSanitize, sanitizeSchema],
 ];
 
@@ -53,6 +85,19 @@ export interface ResolvedMedia {
 export type MediaResolver = (path: string, docDir?: string) => Promise<ResolvedMedia | null>;
 
 export const MediaResolveContext = createContext<MediaResolver | null>(null);
+
+/** Markdown 链接动作（由宿主注入；缺省时外部链接退回浏览器新标签行为） */
+export interface MarkdownLinkActions {
+  /** 在预览列（右栏）打开本地文件；path 已按当前文档目录解析 */
+  openFile: (path: string) => void;
+  /** 在内置浏览器中打开外部网址 */
+  openExternal: (url: string) => void;
+}
+
+export const MarkdownLinkContext = createContext<MarkdownLinkActions | null>(null);
+
+/** 图片被 Markdown 链接包裹时为 true：点击应跟随链接，不再打开图片灯箱 */
+const LinkedImageContext = createContext(false);
 
 const URL_PATTERN = /^https?:\/\/[^\s<>()`"']+$/;
 const IMAGE_URL_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)(\?.*)?(#.*)?$/i;
@@ -115,6 +160,8 @@ function trimCodeTrailingLines(children: React.ReactNode): React.ReactNode {
 
 const urlTransform = (url: string, key: string): string => {
   if (key === 'src' && url.startsWith('data:')) return url;
+  // 本地文件链接已由 rehypeFileLinks 改写为内部协议，须原样保留
+  if (url.startsWith(MARKDOWN_FILE_HREF_PREFIX)) return url;
   return defaultUrlTransform(url);
 };
 
@@ -197,6 +244,7 @@ function MediaImage({ src, alt, docDir, lang }: {
   src?: string; alt?: string; docDir?: string; lang: UiLanguage;
 }) {
   const resolver = useContext(MediaResolveContext);
+  const linked = useContext(LinkedImageContext);
   const [resolved, setResolved] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const remote = !!src && REMOTE_URL_RE.test(src);
@@ -233,6 +281,19 @@ function MediaImage({ src, alt, docDir, lang }: {
       <span className="text-content-disabled" title={src}>
         {t(lang, 'image_blocked').replace('{name}', name)}
       </span>
+    );
+  }
+  if (linked) {
+    // 链接内的图片（如 shields.io 徽章）：点击交给外层链接，不弹图片预览
+    return (
+      <img
+        src={display}
+        alt={alt ?? ''}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        title={alt || src}
+        className="my-1 inline-block h-auto max-w-full align-middle rounded"
+      />
     );
   }
   return (
@@ -302,7 +363,11 @@ function MediaLinkCard({ href, label, docDir, lang }: {
   );
 }
 
-function buildComponents(lang: UiLanguage, docDir?: string) {
+function buildComponents(lang: UiLanguage, docDir: string | undefined, actions: MarkdownLinkActions | null) {
+  // 宿主未注入动作（如独立渲染）时，外部链接维持新标签页打开；rel 始终保留
+  const externalLinkFallback = actions
+    ? { rel: 'noopener noreferrer' }
+    : { target: '_blank', rel: 'noopener noreferrer' };
   return {
     p: ({ children, ...rest }: React.ComponentPropsWithoutRef<'p'>) => <p {...rest}>{children}</p>,
     table: ({ children, ...rest }: React.ComponentPropsWithoutRef<'table'>) => (
@@ -322,20 +387,58 @@ function buildComponents(lang: UiLanguage, docDir?: string) {
       <MediaImage src={src} alt={alt} docDir={docDir} lang={lang} />
     ),
     a: ({ href, children, ...rest }: React.ComponentPropsWithoutRef<'a'>) => {
-      if (href && (VIDEO_URL_RE.test(href) || AUDIO_URL_RE.test(href))) {
-        return <MediaLinkCard href={href} label={extractText(children)} docDir={docDir} lang={lang} />;
+      // 本地文件链接已被改写为内部协议：先还原原始地址，媒体链接仍走内联渲染
+      const decodedFileHref = href ? decodeMarkdownFileHref(href) : null;
+      const mediaHref = decodedFileHref ?? href;
+      if (mediaHref && (VIDEO_URL_RE.test(mediaHref) || AUDIO_URL_RE.test(mediaHref))) {
+        return <MediaLinkCard href={mediaHref} label={extractText(children)} docDir={docDir} lang={lang} />;
       }
-      if (href && IMAGE_URL_RE.test(href)) {
-        return <MediaImage src={href} alt={extractText(children)} docDir={docDir} lang={lang} />;
+      if (mediaHref && IMAGE_URL_RE.test(mediaHref)) {
+        return <MediaImage src={mediaHref} alt={extractText(children)} docDir={docDir} lang={lang} />;
       }
-      const external = !!href && /^https?:\/\//i.test(href);
+      // 链接内嵌图片（如 [![badge](img)](url)）：点击只跟随链接，不弹图片预览
+      const linkedChildren = (
+        <LinkedImageContext.Provider value={true}>{children}</LinkedImageContext.Provider>
+      );
+      // 本地文件链接：按文档目录解析后在预览列打开
+      if (decodedFileHref !== null) {
+        const filePath = resolveMarkdownFileHref(decodedFileHref, docDir);
+        if (filePath) {
+          return (
+            <a
+              {...rest}
+              href={decodedFileHref}
+              onClick={(event) => {
+                event.preventDefault();
+                actions?.openFile(filePath);
+              }}
+            >
+              {linkedChildren}
+            </a>
+          );
+        }
+      }
+      // 外部链接：在内置浏览器打开
+      if (href && classifyMarkdownHref(href) === 'external') {
+        const url = href.startsWith('//') ? `https:${href}` : href;
+        return (
+          <a
+            {...rest}
+            href={url}
+            {...externalLinkFallback}
+            onClick={(event) => {
+              if (!actions) return;
+              event.preventDefault();
+              actions.openExternal(url);
+            }}
+          >
+            {linkedChildren}
+          </a>
+        );
+      }
       return (
-        <a
-          {...rest}
-          href={href}
-          {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : { onClick: (e) => e.preventDefault() })}
-        >
-          {children}
+        <a {...rest} href={href} onClick={(event) => event.preventDefault()}>
+          {linkedChildren}
         </a>
       );
     },
@@ -343,7 +446,20 @@ function buildComponents(lang: UiLanguage, docDir?: string) {
       if (!className?.includes('language-')) {
         const url = codeUrl(extractText(children));
         if (url) {
-          return <a href={url} target="_blank" rel="noopener noreferrer" className="break-all">{children}</a>;
+          return (
+            <a
+              href={url}
+              {...externalLinkFallback}
+              onClick={(event) => {
+                if (!actions) return;
+                event.preventDefault();
+                actions.openExternal(url);
+              }}
+              className="break-all"
+            >
+              {children}
+            </a>
+          );
         }
       }
       return <code className={className} {...rest}>{children}</code>;
@@ -372,7 +488,11 @@ export default function MarkdownContent({
   className?: string;
   remarkPlugins?: PluggableList;
 }) {
-  const components = useMemo(() => buildComponents(lang, docDir), [docDir, lang]);
+  const linkActions = useContext(MarkdownLinkContext);
+  const components = useMemo(
+    () => buildComponents(lang, docDir, linkActions),
+    [docDir, lang, linkActions],
+  );
   const plugins = useMemo<PluggableList>(
     () => (remarkPlugins?.includes(remarkGfm) ? remarkPlugins : [remarkGfm, ...(remarkPlugins ?? [])]),
     [remarkPlugins],

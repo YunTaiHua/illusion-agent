@@ -40,7 +40,7 @@ import { QueuePanel } from './components/QueuePanel';
 import { ToastMarkdown } from './components/ToastMarkdown';
 import type { AgentTaskItem, GoalStatus, PluginSnapshot, UserSubmission } from './types/protocol';
 import { useImageAttachments } from './hooks/useImageAttachments';
-import { MediaResolveContext } from './components/MarkdownContent';
+import { MarkdownLinkContext, MediaResolveContext } from './components/MarkdownContent';
 import { PICK_ELEMENT_SCRIPT } from './lib/webElementPickerScript';
 import {
   buildPromptWithWebElementContexts,
@@ -1281,6 +1281,20 @@ export default function App() {
     session.openExecutionTab(toolUseId, title, toolName);
   }, [session.openExecutionTab]);
 
+  /** Markdown 链接动作：本地文件在预览列打开，外部链接在内置浏览器打开 */
+  const markdownLinkActions = useMemo(() => ({
+    openFile: (path: string) => {
+      setPreviewHidden(false);
+      // 弹窗查看态下点击文件链接：关闭弹窗，让新标签页回到停靠列可见
+      setPreviewPopOut(false);
+      session.openFilePreview(path);
+    },
+    openExternal: (url: string) => {
+      expandForBrowser({ activateNewestBrowserTab: true });
+      session.sendRequest({ type: 'web_browser_tabs', browser_action: 'new', url });
+    },
+  }), [expandForBrowser, session.openFilePreview, session.sendRequest]);
+
   /**
    * 在预览列查看任务，区块栏与后台运行浮层共用同一条路径。
    *
@@ -1658,6 +1672,7 @@ export default function App() {
 
   return (
     <MediaResolveContext.Provider value={session.readMedia}>
+    <MarkdownLinkContext.Provider value={markdownLinkActions}>
     <SlashCatalogContext.Provider value={slashCatalog}>
     <div className="flex flex-col h-screen">
       {/* 桌面壳自定义顶部栏：与主内容同门控——遮罩期不渲染，避免品牌图标/字体
@@ -2110,6 +2125,7 @@ export default function App() {
         onClose={() => setPreviewPopOut(false)} />
     </div>
     </SlashCatalogContext.Provider>
+    </MarkdownLinkContext.Provider>
     </MediaResolveContext.Provider>
   );
 }
