@@ -181,6 +181,22 @@ class TestWebRestoreSession:
         dispatcher_restore._host._set_active_session.assert_called_once_with("restored-sid")
 
     @pytest.mark.asyncio
+    async def test_restore_carries_pending_queue_payload(self, dispatcher_restore):
+        """恢复流程的 web_restore_completed 携带待发送队列快照。"""
+        from illusion.ui.protocol import FrontendRequest
+
+        host = dispatcher_restore._host
+        queue = [{"id": "q-1", "text": "next", "images": []}]
+        host._queue_payload = MagicMock(return_value=queue)
+        await dispatcher_restore.handle(
+            FrontendRequest(type="web_restore_session", session_id="s1")
+        )
+        calls = host._emit.call_args_list
+        completed = next(c.args[0] for c in calls if c.args[0].type == "web_restore_completed")
+        assert completed.web_queue == queue
+        host._queue_payload.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_restore_no_select_request_or_command_result(self, dispatcher_restore):
         """测试恢复流程不产生 select_request/command_result（零 suppress 保证）"""
         from illusion.ui.protocol import FrontendRequest

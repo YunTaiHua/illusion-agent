@@ -1575,8 +1575,17 @@ async def stop_session_work(
     task: asyncio.Task[Any] | None,
     *,
     session_ids: list[str] | None = None,
+    pause_goal: bool = True,
 ) -> bool:
-    """暂停 active goal，并取消当前回合或空闲时的后台任务。
+    """暂停 active goal（可选），并取消当前回合或空闲时的后台任务。
+
+    Args:
+        engine: 会话引擎
+        bundle: 运行时 bundle
+        task: 要取消的当前行任务
+        session_ids: 仅停止归属这些会话的后台任务
+        pause_goal: 是否同时暂停 active goal；立即发送抢占当前回合时传 False，
+            以保留目标继续自动续跑的语义
 
     Returns:
         bool: 是否执行了停止（无任何活动目标/任务时返回 False）
@@ -1586,7 +1595,8 @@ async def stop_session_work(
     stopped = False
     service = getattr(engine, "goal_service", None)
     if (
-        service is not None
+        pause_goal
+        and service is not None
         and service.record is not None
         and service.record.status == "active"
     ):

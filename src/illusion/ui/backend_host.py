@@ -1048,6 +1048,7 @@ class ReactBackendHost:
     async def _handle_goal_action(self, req: FrontendRequest) -> None:
         """处理 goal 快捷键操作（pause/resume/edit/clear）。"""
         from illusion.config.i18n import t as _t
+        from illusion.config.i18n import translate_command_message
 
         _RESULT_KEYS = {
             "pause": "goal_action_paused",
@@ -1062,21 +1063,26 @@ class ReactBackendHost:
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": "goal-disabled", "message": "goal feature is disabled"},
+                goal_error={"code": "goal-disabled", "message": _t("goal_error_disabled")},
             ))
             return
         ok, error = await apply_goal_ui_action(bundle.engine, action, req.objective or "")
         if not ok:
+            locale = str(
+                bundle.app_state.get().ui_language
+                or bundle.current_settings().ui_language
+            )
+            localized_error = translate_command_message(error, locale=locale)
             await self._emit(BackendEvent(
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": "goal-error", "message": error},
+                goal_error={"code": "goal-error", "message": localized_error},
             ))
             await self._emit(BackendEvent(
                 type="command_result",
                 command_result_data={
-                    "message": _t("goal_action_failed", message=error),
+                    "message": _t("goal_action_failed", message=localized_error),
                     "type": "error",
                 },
             ))

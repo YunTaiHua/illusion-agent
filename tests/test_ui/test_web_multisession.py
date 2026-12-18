@@ -2,7 +2,7 @@
 
 覆盖多会话架构的核心保证：
     - 会话行任务并发执行，互不阻塞（fire-and-forget 分发）
-    - 同会话 busy 互斥，不同会话可同时提交
+    - 同会话运行中提交进入待发送队列，不同会话可同时提交
     - stop 只作用于目标会话
     - _push_sessions 合并内存会话（含空会话）与磁盘快照
     - 新建会话创建独立引擎，不影响既有会话
@@ -132,7 +132,7 @@ class TestConcurrentDispatch:
 
     @pytest.mark.asyncio
     async def test_busy_gate_is_per_session(self, monkeypatch):
-        """同会话重复提交被拒绝；不同会话可同时提交。"""
+        """同会话运行中提交进入待发送队列；不同会话可同时提交。"""
         host = _make_host()
         session_a = _make_session(host, "a")
         _make_session(host, "b")
@@ -153,20 +153,419 @@ class TestConcurrentDispatch:
 
         session_a.busy = True  # 模拟 A 正在运行
 
-        # 会话 A 再次提交 → 拒绝
+        # 会话 A 再次提交 → 进入待发送队列
         await host._dispatch_request(
             FrontendRequest(type="submit_line", line="again", session_id="a")
         )
-        errors = [e for e in emitted if e.type == "error"]
-        assert errors
-        assert "busy" in errors[0].message.lower()
-        assert errors[0].session_id == "a"
+        assert [item.line for item in session_a.pending_inputs] == ["again"]
+        queue_events = [e for e in emitted if e.type == "web_queue"]
+        assert queue_events and queue_events[-1].session_id == "a"
+        assert [item["text"] for item in queue_events[-1].web_queue] == ["again"]
+        assert not [e for e in emitted if e.type == "error"]
 
         # 会话 B 提交 → 正常接受
         await host._dispatch_request(
             FrontendRequest(type="submit_line", line="from B", session_id="b")
         )
         assert host._sessions["b"].busy is True
+
+    @pytest.mark.asyncio
+    async def test_queue_action_remove_drops_item(self, monkeypatch):
+        """web_queue_action remove 移除指定队列项并回执。"""
+        host = _make_host()
+        host._web_api = WebApiDispatcher(host)
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr(host, "_process_line", AsyncMock(return_value=True))
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        session.busy = True
+
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="one", session_id="a"))
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="two", session_id="a"))
+        first_id = session.pending_inputs[0].id
+
+        await host._dispatch_request(
+            FrontendRequest(type="web_queue_action", queue_action="remove", queue_item_id=first_id, session_id="a")
+        )
+        assert [item.line for item in session.pending_inputs] == ["two"]
+        results = [e for e in emitted if e.type == "web_queue_action_result"]
+        assert results and results[-1].success is True
+        assert results[-1].queue_action == "remove"
+        assert results[-1].queue_item_id == first_id
+
+    @pytest.mark.asyncio
+    async def test_queue_action_send_now_promotes_and_preempts(self, monkeypatch):
+        """web_queue_action send_now 将队列项移到队首并触发中断。"""
+        host = _make_host()
+        host._web_api = WebApiDispatcher(host)
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        preempt = AsyncMock()
+        monkeypatch.setattr(host, "_preempt_active_line", preempt)
+        monkeypatch.setattr(host, "_process_line", AsyncMock(return_value=True))
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        session.busy = True
+
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="one", session_id="a"))
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="two", session_id="a"))
+        second_id = session.pending_inputs[1].id
+
+        await host._dispatch_request(
+            FrontendRequest(type="web_queue_action", queue_action="send_now", queue_item_id=second_id, session_id="a")
+        )
+        await asyncio.sleep(0)
+        assert [item.line for item in session.pending_inputs] == ["two", "one"]
+        assert [item.immediate for item in session.pending_inputs] == [True, False]
+        assert [item["text"] for item in host._queue_payload(session)] == ["one"]
+        assert preempt.await_count == 1
+        results = [e for e in emitted if e.type == "web_queue_action_result"]
+        assert results and results[-1].success is True
+
+    @pytest.mark.asyncio
+    async def test_submit_delivery_now_inserts_front_and_preempts(self, monkeypatch):
+        """delivery=now 的提交插入队首并触发中断。"""
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        preempt = AsyncMock()
+        monkeypatch.setattr(host, "_preempt_active_line", preempt)
+        monkeypatch.setattr(host, "_process_line", AsyncMock(return_value=True))
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        session.busy = True
+
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="queued", session_id="a"))
+        await host._dispatch_request(
+            FrontendRequest(type="submit_line", line="urgent", delivery="now", session_id="a")
+        )
+        await asyncio.sleep(0)
+        assert [item.line for item in session.pending_inputs] == ["urgent", "queued"]
+        assert [item.immediate for item in session.pending_inputs] == [True, False]
+        assert [item["text"] for item in host._queue_payload(session)] == ["queued"]
+        assert preempt.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_immediate_inputs_stay_fifo_and_hidden_from_queue_payload(self, monkeypatch):
+        """连续立即发送保持到达顺序，且不出现在待发送队列载荷中。"""
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr(host, "_preempt_active_line", AsyncMock())
+        monkeypatch.setattr(host, "_process_line", AsyncMock(return_value=True))
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        session.busy = True
+
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="queued", session_id="a"))
+        await host._dispatch_request(
+            FrontendRequest(type="submit_line", line="first", delivery="now", session_id="a")
+        )
+        await host._dispatch_request(
+            FrontendRequest(type="submit_line", line="second", delivery="now", session_id="a")
+        )
+        await asyncio.sleep(0)
+        assert [item.line for item in session.pending_inputs] == ["first", "second", "queued"]
+        assert [item.immediate for item in session.pending_inputs] == [True, True, False]
+        assert [item["text"] for item in host._queue_payload(session)] == ["queued"]
+
+    @pytest.mark.asyncio
+    async def test_stopping_session_queues_submit_without_starting_line(self, monkeypatch):
+        """停止/抢占收尾窗口内提交进入队列，不抢跑启动新行。"""
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        process_line = AsyncMock(return_value=True)
+        monkeypatch.setattr(host, "_process_line", process_line)
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        session.busy = False
+        session.stopping = True
+
+        await host._dispatch_request(
+            FrontendRequest(type="submit_line", line="later", delivery="now", session_id="a")
+        )
+        assert [item.line for item in session.pending_inputs] == ["later"]
+        assert session.pending_inputs[0].immediate is True
+        assert session.active_line_task is None
+        process_line.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_preempt_skips_when_no_active_line_task(self, monkeypatch):
+        """无独立行任务的占用（如 cron 委托回合）不抢占，避免并发操作引擎。"""
+        from illusion.ui.web.session_runtime import QueuedInput
+
+        host = _make_host()
+        session = _make_session(host, "a")
+        session.busy = True
+        session.active_line_task = None
+        session.pending_inputs.append(QueuedInput(id="q-1", line="next", immediate=True))
+        stop = AsyncMock(return_value=True)
+        monkeypatch.setattr("illusion.ui.runtime.stop_session_work", stop)
+
+        await host._preempt_active_line(session)
+        stop.assert_not_awaited()
+        assert session.busy is True
+        assert [item.line for item in session.pending_inputs] == ["next"]
+
+    @pytest.mark.asyncio
+    async def test_queued_input_preserves_images_and_treat_as_text(self, monkeypatch):
+        """入队保留图片附件，并转为文本通道提交语义。"""
+        import base64
+
+        from illusion.engine.messages import ImageAttachment
+
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr(host, "_process_line", AsyncMock(return_value=True))
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        session.busy = True
+        image = ImageAttachment(
+            id="img-1",
+            filename="a.png",
+            mime="image/png",
+            data=base64.b64encode(b"\x89PNG\r\n\x1a\npayload").decode(),
+        )
+
+        await host._dispatch_request(
+            FrontendRequest(
+                type="submit_line", line="看这张图", images=[image], request_id="req-1", session_id="a"
+            )
+        )
+        assert len(session.pending_inputs) == 1
+        queued = session.pending_inputs[0]
+        assert queued.images[0].id == "img-1"
+        assert queued.treat_as_text is True
+        payload = host._queue_payload(session)
+        assert payload[0]["request_id"] == "req-1"
+
+    @pytest.mark.asyncio
+    async def test_queue_action_remove_missing_item_reports_error(self, monkeypatch):
+        """移除不存在的队列项返回失败回执并重发队列快照。"""
+        host = _make_host()
+        host._web_api = WebApiDispatcher(host)
+        _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        await host._dispatch_request(
+            FrontendRequest(
+                type="web_queue_action", queue_action="remove", queue_item_id="missing", session_id="a"
+            )
+        )
+        results = [e for e in emitted if e.type == "web_queue_action_result"]
+        assert results and results[-1].success is False
+        assert results[-1].error
+        assert any(e.type == "web_queue" for e in emitted)
+
+    @pytest.mark.asyncio
+    async def test_queue_full_rejects_new_submit(self, monkeypatch):
+        """队列达到上限后新提交被拒绝并返回错误反馈，不无限占用内存。"""
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr("illusion.ui.web.ws_host.MAX_PENDING_INPUTS", 1)
+        session.busy = True
+
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="first", session_id="a"))
+        await host._dispatch_request(FrontendRequest(type="submit_line", line="second", session_id="a"))
+        assert [item.line for item in session.pending_inputs] == ["first"]
+        results = [e for e in emitted if e.type == "command_result"]
+        assert results and results[-1].command_result_data
+        assert results[-1].command_result_data["type"] == "error"
+        assert "队列" in results[-1].command_result_data["message"]
+
+    @pytest.mark.asyncio
+    async def test_goal_action_disabled_error_is_localized(self, monkeypatch):
+        """GoalBar 失败回执使用本地化文案，不返回裸英文错误。"""
+        host = _make_host()
+        session = _make_session(host, "a")
+        session.engine.goal_service = None
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr(
+            "illusion.config.i18n.t",
+            lambda key, **_: "目标功能已禁用" if key == "goal_error_disabled" else key,
+        )
+        await host._dispatch_request(
+            FrontendRequest(type="goal_action", goal_action="pause", session_id="a")
+        )
+        results = [e for e in emitted if e.type == "goal_action_result"]
+        assert results and results[-1].success is False
+        assert results[-1].goal_error == {
+            "code": "goal-disabled",
+            "message": "目标功能已禁用",
+        }
+
+    @pytest.mark.asyncio
+    async def test_stop_no_active_task_still_drains_pending_queue(self, monkeypatch):
+        """无活动任务时停止仍调度待发送队列，不因提前返回遗留消息。"""
+        from illusion.ui.web.session_runtime import QueuedInput
+
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        session.pending_inputs.append(QueuedInput(id="q-1", line="next"))
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr(
+            "illusion.ui.runtime.stop_session_work", AsyncMock(return_value=False)
+        )
+        schedule = MagicMock()
+        monkeypatch.setattr(host, "_schedule_followup", schedule)
+
+        await host._stop_active_line("a")
+        schedule.assert_called_once_with(session)
+        assert any(e.type == "command_result" for e in emitted)
+
+    @pytest.mark.asyncio
+    async def test_preempt_active_line_stops_current_and_starts_queued(self, monkeypatch):
+        """抢占中断当前任务后立即消费队首输入。"""
+        from illusion.ui.web.session_runtime import QueuedInput
+
+        host = _make_host()
+        session = _make_session(host, "a")
+        host._active_session_id = "a"
+        emitted: list[BackendEvent] = []
+
+        async def fake_emit(event: BackendEvent, **kwargs: Any) -> None:
+            sid = kwargs.get("session_id")
+            if sid:
+                event.session_id = sid
+            emitted.append(event)
+
+        async def fake_process_line(sess: SessionRuntime, line: str, **kwargs: Any) -> bool:
+            del sess, kwargs
+            processed.append(line)
+            return True
+
+        async def fake_auto_work(sess: SessionRuntime) -> None:
+            del sess
+
+        async def fake_stop(
+            engine: Any, bundle: Any, task: Any, *, session_ids: Any = None, pause_goal: bool = True
+        ) -> bool:
+            del engine, bundle, session_ids
+            pause_goal_seen.append(pause_goal)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            return True
+
+        processed: list[str] = []
+        pause_goal_seen: list[bool] = []
+        host._emit = fake_emit  # type: ignore[assignment]
+        monkeypatch.setattr(host, "_process_line", fake_process_line)
+        monkeypatch.setattr(host, "_auto_work", fake_auto_work)
+        monkeypatch.setattr(host, "_update_phase", AsyncMock())
+        monkeypatch.setattr(host, "_push_sessions", AsyncMock())
+        monkeypatch.setattr(host, "_session_state_payload", MagicMock(return_value={}))
+        monkeypatch.setattr(
+            host, "_status_snapshot", MagicMock(return_value=BackendEvent(type="state_snapshot", state={}))
+        )
+        monkeypatch.setattr("illusion.ui.runtime.stop_session_work", fake_stop)
+
+        async def long_task() -> None:
+            await asyncio.sleep(10)
+
+        active = asyncio.create_task(long_task())
+        session.active_line_task = active
+        session.busy = True
+        session.pending_inputs.append(QueuedInput(id="q-1", line="next", treat_as_text=True))
+
+        await host._preempt_active_line(session, expected_task=active)
+        next_task = session.active_line_task
+        assert next_task is not None and next_task is not active
+        await next_task
+        assert processed == ["next"]
+        assert session.pending_inputs == []
+        assert pause_goal_seen == [False]
+        assert "line_complete" in [event.type for event in emitted]
 
     @pytest.mark.asyncio
     async def test_stop_targets_only_requested_session(self, monkeypatch):
@@ -659,7 +1058,6 @@ async def test_submit_while_auto_busy_is_queued_and_runs_before_auto_work(monkey
     monkeypatch.setattr(host, "_status_snapshot", MagicMock(return_value=MagicMock()))
 
     session.busy = True
-    session.auto_busy = True
     await host._dispatch_request(
         FrontendRequest(type="submit_line", line="queued message", session_id="a")
     )
@@ -667,7 +1065,6 @@ async def test_submit_while_auto_busy_is_queued_and_runs_before_auto_work(monkey
     assert not [event for event in emitted if event.type == "error"]
 
     session.busy = False
-    session.auto_busy = False
     host._schedule_followup(session)
     task = session.active_line_task
     assert task is not None
@@ -681,7 +1078,6 @@ async def test_auto_work_does_not_clobber_user_turn(monkeypatch):
     host = _make_host()
     session = _make_session(host, "a")
     session.busy = False
-    session.auto_busy = False
     holders: list[asyncio.Task[None]] = []
 
     class _Driver:
@@ -700,7 +1096,6 @@ async def test_auto_work_does_not_clobber_user_turn(monkeypatch):
         sentinel = asyncio.create_task(asyncio.sleep(30))
         holders.append(sentinel)
         sess.active_line_task = sentinel
-        sess.auto_busy = False
         sess.busy = True
         return True
 

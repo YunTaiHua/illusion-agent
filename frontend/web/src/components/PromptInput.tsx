@@ -32,7 +32,7 @@ import ContextUsage from "./ContextUsage";
 import { CompactToolsContext } from "../hooks/useCompactTools";
 import { highlightMentions, SlashCatalogContext } from "../utils/mention";
 import {
-  builtinForLine, filterSlashChoices, insertSlashChoice, scanPromptTokens,
+  filterSlashChoices, insertSlashChoice, scanPromptTokens,
   slashAtCaret, slashSection, standaloneToken, type SlashChoice,
 } from "../utils/slashTokens";
 import type { WebElementContextComposerAttachment } from "../lib/webElementContext";
@@ -187,8 +187,8 @@ interface PromptInputProps {
   onRemoveImage?: (id: string) => void;
   /** 是否已连接 */
   connected: boolean;
-  /** 提交回调 */
-  onSubmit: (line: string) => void;
+  /** 提交回调；options.immediate 为真时中断当前任务并立即发送 */
+  onSubmit: (line: string, options?: { immediate?: boolean }) => void;
   /** 停止回调 */
   onStop: () => void;
   /** 内联选项配置（可选） */
@@ -764,8 +764,9 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
 
         // 普通输入模式
         if (e.key === "Enter") {
-          // Ctrl/Shift+Enter 换行（Shift 为常见聊天习惯；两者都不触发发送/补全采纳）
-          if (e.ctrlKey || e.metaKey || e.shiftKey) {
+          const modified = e.ctrlKey || e.metaKey;
+          // Shift+Enter 换行；空闲时 Ctrl/⌘+Enter 保持换行；忙碌时 Ctrl/⌘+Enter 用于立即发送
+          if (e.shiftKey || (modified && !busy)) {
             e.preventDefault();
             const target = e.currentTarget;
             const start = target.selectionStart ?? value.length;
@@ -780,14 +781,12 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
             return;
           }
           e.preventDefault();
-          if (!connected) return;
-          // 忙碌时仅放行"已识别指令"（交由 App 判定：阻塞→toast，非阻塞→放行），
-          // 未知斜杠（如 /resume）与普通文本仍禁止，避免向忙碌中的会话注入正文
-          if (busy && !builtinForLine(value, catalog)) return;
+          if (!connected || stopping) return;
           const line = value.trim();
           if ((!line && !hasAttachments) || imagesReading) return;
           if (noWorkspaceOnWelcome) return; // 欢迎界面未选目录时禁止发送
-          onSubmit(line);
+          // 忙碌时普通输入进入待发送队列；Ctrl/⌘+Enter 直接中断当前任务并发送
+          onSubmit(line, busy ? { immediate: modified } : undefined);
           // 始终清空输入框（包括 B 指令触发 inline popup 的情况）
           setValue("");
           setCaret(0);
@@ -799,6 +798,7 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         value,
         busy,
         connected,
+        stopping,
         onSubmit,
         showMenu,
         showInline,
@@ -816,42 +816,28 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
         mentionCandidates,
         mentionIndex,
         applyMention,
-        catalog,
         composing,
         hasAttachments,
         imagesReading,
       ],
     );
 
-    const handleSend = () => {
-      // 忙碌时：已识别指令转发给 App 判定（阻塞→toast/非阻塞→放行，不停止任务）；
-      // 未知斜杠（如 /resume）与普通文本/空白按停止处理，避免向忙碌中的会话注入正文
-      if (busy) {
-        const line = value.trim();
-        if (builtinForLine(line, catalog)) {
-          onSubmit(line);
-          setValue("");
-          setCaret(0);
-          setSlashDismissed(true);
-          onMenuOpen(null);
-          return;
-        }
-        onStop();
-        return;
-      }
-      if (!connected || imagesReading) return;
+    const handleSend = (immediate = false) => {
+      if (!connected || imagesReading || stopping) return;
       const line = value.trim();
       if (!line && !hasAttachments) return;
       if (noWorkspaceOnWelcome) return; // 欢迎界面未选目录时禁止发送
-      onSubmit(line);
+      // 忙碌时普通输入进入待发送队列；按住 Ctrl/⌘ 点击发送按钮立即发送
+      onSubmit(line, busy ? { immediate } : undefined);
       setValue("");
       setCaret(0);
       setSlashDismissed(true);
       onMenuOpen(null);
     };
 
-    const isStopState = busy;
-    const isIdleEmpty = !value.trim() && !hasAttachments && !busy && !stopping;
+    const hasDraft = value.trim().length > 0 || hasAttachments;
+    const queueDisabled = !connected || stopping || imagesReading || noWorkspaceOnWelcome;
+    const isIdleEmpty = !hasDraft && !busy && !stopping;
 
     return (
       <div className={`relative px-3 pt-3 rounded-3xl ${draggingImages ? 'ring-2 ring-primary/40' : ''}`} ref={containerRef}
@@ -1098,60 +1084,58 @@ const PromptInput = forwardRef<PromptInputHandle, PromptInputProps>(
           </div>
           <div className="ml-auto flex items-center gap-1 shrink-0">
             <ContextUsage lang={lang} status={status} open={usageOpen} onMenuOpen={onMenuOpen} toolbarRef={toolbarRef} />
-            <button
-              onClick={handleSend}
-              disabled={
-                (!connected && !busy) || stopping || noWorkspaceOnWelcome || (!busy && (imagesReading || isIdleEmpty))
-              }
-              className={`shrink-0 w-8 h-8 flex items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                stopping
-                  ? "bg-danger/10 text-danger hover:bg-danger/20"
-                  : noWorkspaceOnWelcome
+            {busy && (
+              <button
+                type="button"
+                onClick={onStop}
+                disabled={stopping}
+                aria-label={stopping ? t(lang, "task_stopping") : t(lang, "task_stop")}
+                title={stopping ? t(lang, "task_stopping") : t(lang, "task_stop")}
+                className={`shrink-0 w-8 h-8 flex items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  stopping
+                    ? "bg-danger/10 text-danger hover:bg-danger/20"
+                    : "bg-danger/10 text-danger hover:bg-danger/20 animate-pulse"
+                }`}
+              >
+                {stopping ? (
+                  // 停止请求已发出、等待后端确认：旋转圆圈缓冲动画（终止可能延迟 1-2s）
+                  <svg className="w-4 h-4 animate-spin" viewBox="0 0 16 16" fill="none">
+                    <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="2" strokeOpacity="0.25" />
+                    <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                  </svg>
+                ) : (
+                  <StopIcon className="w-[10px] h-[10px]" />
+                )}
+              </button>
+            )}
+            {(!busy || hasDraft) && (
+              <button
+                type="button"
+                onClick={(e) => handleSend(e.ctrlKey || e.metaKey)}
+                disabled={
+                  busy
+                    ? queueDisabled
+                    : (!connected || stopping || noWorkspaceOnWelcome || imagesReading || isIdleEmpty)
+                }
+                className={`shrink-0 w-8 h-8 flex items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  noWorkspaceOnWelcome || !connected
                     ? "bg-black/10 text-content-disabled cursor-not-allowed pointer-events-none"
-                    : isStopState
-                      ? "bg-danger/10 text-danger hover:bg-danger/20 animate-pulse"
-                      : isIdleEmpty
-                        ? "bg-black/10 text-content-disabled cursor-not-allowed pointer-events-none"
-                        : "bg-primary text-white hover:bg-primary-hover hover:shadow-glow"
-              }`}
-              title={
-                stopping
-                  ? t(lang, "task_stopping")
-                  : noWorkspaceOnWelcome
-                    ? t(lang, "welcome_need_workspace")
-                    : isStopState
-                      ? t(lang, "task_stopped")
+                    : (busy ? queueDisabled : isIdleEmpty)
+                      ? "bg-black/10 text-content-disabled cursor-not-allowed pointer-events-none"
+                      : "bg-primary text-white hover:bg-primary-hover hover:shadow-glow"
+                }`}
+                title={
+                  busy
+                    ? t(lang, "queue_send_title")
+                    : noWorkspaceOnWelcome
+                      ? t(lang, "welcome_need_workspace")
                       : t(lang, "send")
-              }
-            >
-              {stopping ? (
-                // 停止请求已发出、等待后端确认：旋转圆圈缓冲动画（终止可能延迟 1-2s）
-                <svg
-                  className="w-4 h-4 animate-spin"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                >
-                  <circle
-                    cx="8"
-                    cy="8"
-                    r="6"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeOpacity="0.25"
-                  />
-                  <path
-                    d="M14 8a6 6 0 0 0-6-6"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              ) : isStopState ? (
-                <StopIcon className="w-[10px] h-[10px]" />
-              ) : (
-                "↑"
-              )}
-            </button>
+                }
+                aria-label={busy ? t(lang, "queue_send_title") : t(lang, "send")}
+              >
+                ↑
+              </button>
+            )}
           </div>
         </div>
       </div>

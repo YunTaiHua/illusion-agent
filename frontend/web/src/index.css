@@ -1052,15 +1052,17 @@ pre code.hljs,
   margin: 0.9em 0;
 }
 
-/* ========== 统一箭头滚动条（执行详情 / 主聊天 / 设置表单 / 计划预览） ==========
-   细滑块 + 透明轨道；上下两端保留三角箭头指示器（透明底），轨道背景透明
-   透出容器自身底色。Chromium 用 ::-webkit-scrollbar 的 6px 细滑块（标准
-   scrollbar-width: thin 在 Windows 上是 10px，比应用默认 8px 更粗）；
-   Firefox 才启用标准属性。
+/* ========== 细滑块滚动条（执行详情 / 主聊天 / 设置表单 / 计划预览） ==========
+   细滑块 + 透明轨道，轨道背景透明透出容器自身底色。Chromium 用
+   ::-webkit-scrollbar 的 6px 细滑块（标准 scrollbar-width: thin 在 Windows 上是
+   10px，比应用默认 8px 更粗）；Firefox 才启用标准属性。
+   主聊天区域使用 .scrollbar-chat，不显示轨道两端的三角按钮；其余区域
+   ({ .agent-detail-scroll, .scrollbar-arrows, 计划预览 }) 保留三角箭头指示器。
    配合容器上的 scrollbar-gutter: stable 恒定预留槽位，运行中自动跟随最新
    内容时滚动条不出现/消失，避免轨道宽度变化造成的抖动。 */
 .agent-detail-scroll,
-.scrollbar-arrows {
+.scrollbar-arrows,
+.scrollbar-chat {
   overflow-anchor: none;
 }
 
@@ -1076,6 +1078,7 @@ pre code.hljs,
 @supports not selector(::-webkit-scrollbar) {
   .agent-detail-scroll,
   .scrollbar-arrows,
+  .scrollbar-chat,
   .plan-preview .preview-scroll {
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar-thumb, var(--border-medium)) transparent;
@@ -1084,9 +1087,10 @@ pre code.hljs,
 
 /* 细滑块（可视 6px）：车道宽 10px，滑块左右各留 2px 透明边框形成
    与内容/卡片边缘的间隙；轨道/箭头区透明。
-   上下保留三角箭头按钮，与工具结果卡片的原生按钮观感对齐 */
+   其余区域保留上下三角箭头按钮 */
 .agent-detail-scroll::-webkit-scrollbar,
 .scrollbar-arrows::-webkit-scrollbar,
+.scrollbar-chat::-webkit-scrollbar,
 .plan-preview .preview-scroll::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -1095,13 +1099,29 @@ pre code.hljs,
 
 .agent-detail-scroll::-webkit-scrollbar-track,
 .scrollbar-arrows::-webkit-scrollbar-track,
+.scrollbar-chat::-webkit-scrollbar-track,
 .plan-preview .preview-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
 
 .agent-detail-scroll::-webkit-scrollbar-track-piece,
 .scrollbar-arrows::-webkit-scrollbar-track-piece,
+.scrollbar-chat::-webkit-scrollbar-track-piece,
 .plan-preview .preview-scroll::-webkit-scrollbar-track-piece {
+  background: transparent;
+}
+
+/* 主聊天区域：轨道上下各留 4px 间隙，配合圆角滑块形成顶隙与底隙 */
+.scrollbar-chat::-webkit-scrollbar-track {
+  margin: 4px 0;
+}
+
+/* 主聊天区域：隐藏轨道两端的三角按钮，滑块占满整条轨道 */
+.scrollbar-chat::-webkit-scrollbar-button,
+.scrollbar-chat::-webkit-scrollbar-button:single-button {
+  display: none;
+  width: 0;
+  height: 0;
   background: transparent;
 }
 
@@ -1142,9 +1162,11 @@ pre code.hljs,
 
 .agent-detail-scroll::-webkit-scrollbar-thumb,
 .scrollbar-arrows::-webkit-scrollbar-thumb,
+.scrollbar-chat::-webkit-scrollbar-thumb,
 .plan-preview .preview-scroll::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb, var(--border-medium));
-  border-radius: 3px;
+  /* 外圈 5px 圆角扣除左右 2px 透明边框后，可视 6px 滑块两端保留 3px 圆角 */
+  border-radius: 5px;
   /* 左右 2px 透明边框 + padding-box 裁切：可视滑块保持 6px 宽，
      两侧各留空隙，不贴容器边缘与内容 */
   border-left: 2px solid transparent;
@@ -1154,6 +1176,7 @@ pre code.hljs,
 
 .agent-detail-scroll::-webkit-scrollbar-thumb:hover,
 .scrollbar-arrows::-webkit-scrollbar-thumb:hover,
+.scrollbar-chat::-webkit-scrollbar-thumb:hover,
 .plan-preview .preview-scroll::-webkit-scrollbar-thumb:hover {
   background-color: var(--text-secondary, #999);
   background-clip: padding-box;
@@ -1161,6 +1184,7 @@ pre code.hljs,
 
 .agent-detail-scroll::-webkit-scrollbar-corner,
 .scrollbar-arrows::-webkit-scrollbar-corner,
+.scrollbar-chat::-webkit-scrollbar-corner,
 .plan-preview .preview-scroll::-webkit-scrollbar-corner {
   background: transparent;
 }

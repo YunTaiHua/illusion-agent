@@ -984,9 +984,11 @@ export default function ChatArea({
     lastScrollTopRef.current = el.scrollHeight;
   }, [firstLoadedTurn, turns.length]);
 
-  // 内容变化时自动滚动到底部：
+  // 内容区域或底部输入覆盖层高度变化时自动滚动到底部：
   // 仅当 following 时才跟随（用户向上滚过即不打扰，不会因内容更新被拉回）；
   // 恢复跟随只能通过用户向下滚回底部附近或点击"回到底部"按钮。
+  // bottomInset 变化（输入框增行、待发送队列出现/收起）会改变内容区底部留白，
+  // 必须一并重新贴底，否则最后一条流式输出会被抬高的输入覆盖层遮住。
   // 卡片弹出时强制回到底部：模态卡片是交互元素，必须保证卡片可见。
   const prevModalRef = useRef<boolean | null>(null);
   useLayoutEffect(() => {
@@ -1019,6 +1021,7 @@ export default function ChatArea({
     streamingReasoning,
     pendingToolCalls,
     modal,
+    bottomInset,
   ]);
 
   // 每次提交后刷新视口锚点（声明在两个滚动编排 effect 之后，量取的是编排
@@ -1158,6 +1161,8 @@ export default function ChatArea({
         if (followingRef.current || shrank) {
           followingRef.current = true;
           setShowScrollDown(false);
+          // 运行中内容小幅增高（如队列面板出现）：阈值内也要补一次贴底
+          if (!shrank && busy && dist > 1) followBottom();
         }
         return;
       }
@@ -1240,7 +1245,7 @@ export default function ChatArea({
             px 任意值取整（rem 受 15px 根字号影响产生小数像素），sm 断点与导航条
             显隐保持一致 */}
         <div
-          className="flex-1 min-w-0 min-h-0 overflow-y-auto mr-1.5 sm:mr-[4px] sm:pr-[26px] scrollbar-arrows"
+          className="flex-1 min-w-0 min-h-0 overflow-y-auto mr-1.5 sm:mr-[4px] sm:pr-[26px] scrollbar-chat"
           ref={scrollRef}
           onScroll={handleScroll}
           style={{ scrollbarGutter: "stable" }}
@@ -1361,7 +1366,7 @@ export default function ChatArea({
           <button
             onClick={scrollToBottom}
             style={{ bottom: bottomInset + 12 }}
-            className="absolute left-[calc(50%-7px)] sm:left-[calc(50%-20px)] -translate-x-1/2 z-30 w-9 h-9 flex items-center justify-center rounded-full glass-surface glass-flat text-content-secondary hover:text-primary transition-colors duration-200 cursor-pointer animate-fade-in-up"
+            className="absolute left-[calc(50%-7px)] sm:left-[calc(50%-20px)] -translate-x-1/2 z-30 w-9 h-9 flex items-center justify-center rounded-full bg-surface-card border border-border-medium shadow-card text-content-secondary hover:text-primary hover:border-primary/50 transition-colors duration-200 cursor-pointer animate-fade-in-up"
             title={t(lang, "scroll_to_bottom")}
           >
             <svg

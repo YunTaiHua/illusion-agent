@@ -138,3 +138,29 @@ async def test_stop_session_work_pauses_active_goal_without_tasks(monkeypatch) -
     assert service.record is not None
     assert service.record.status == "paused"
     assert engine.flushed == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_session_work_can_keep_goal_active_for_preemption(monkeypatch) -> None:
+    """立即发送抢占回合时不得暂停 active goal。"""
+    class _Engine:
+        def __init__(self, service: GoalService) -> None:
+            self.goal_service = service
+            self.flushed = 0
+
+        async def flush_goal_state(self) -> None:
+            self.flushed += 1
+
+    service = GoalService(GoalSettings())
+    service.create("ship it")
+    engine = _Engine(service)
+    bundle = SimpleNamespace(engine=engine)
+    monkeypatch.setattr(
+        "illusion.tasks.manager.get_task_manager",
+        lambda: SimpleNamespace(list_tasks=list),
+    )
+
+    assert await stop_session_work(engine, bundle, None, pause_goal=False) is False
+    assert service.record is not None
+    assert service.record.status == "active"
+    assert engine.flushed == 0

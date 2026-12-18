@@ -187,3 +187,66 @@ class TestUsageCoverageComplete:
             if re.match(r"^Usage:", translated):
                 untranslated.append(command.name)
         assert not untranslated, f"以下命令的 Usage 行未配置中文翻译: {untranslated}"
+
+
+class TestI18nGoal:
+    """Goal 命令与错误消息翻译测试"""
+
+    def test_goal_disabled_toast_translated(self):
+        """目标功能关闭时返回给 toast 的裸消息必须有中文翻译"""
+        msg = "Goal feature is disabled (goal.enabled=false)."
+        assert translate_command_message(msg, locale="zh-CN") == "Goal 功能已禁用（goal.enabled=false）。"
+        assert translate_command_message(msg, locale="en-US") == msg
+
+    def test_goal_command_messages_translated(self):
+        """Goal 创建/恢复/替换/暂停校验等消息翻译完整"""
+        cases = {
+            "Goal set. Starting autonomous continuation…": "目标已设置。开始自动续跑…",
+            "Goal replaced. Starting autonomous continuation…": "目标已替换。开始自动续跑…",
+            "Goal resumed.": "目标已恢复。",
+            "Goal is not active (complete); nothing to pause.": "目标未处于活跃状态（已完成），无需暂停。",
+            "Goal is not paused (active); nothing to resume.": "目标未处于暂停状态（进行中），无需恢复。",
+            "Goal commands are unavailable in Plan mode. Switch mode first.": (
+                "Plan 模式下不可使用目标命令，请先切换模式。"
+            ),
+        }
+        for source, expected in cases.items():
+            assert translate_command_message(source, locale="zh-CN") == expected
+
+    def test_goal_status_block_translated(self):
+        """Goal 状态多行输出逐行翻译"""
+        status = (
+            "Objective: build it\n"
+            "Status: active\n"
+            "Continuations: 2 · tokens 1000/5000\n"
+            "Time used: 12s\n"
+            "Pause reason: user\n"
+            "Last verification: failed — needs work"
+        )
+        translated = translate_command_message(status, locale="zh-CN")
+        assert translated == (
+            "目标：build it\n"
+            "状态：进行中\n"
+            "续跑：2 次 · tokens 1000/5000\n"
+            "已用时间：12 秒\n"
+            "暂停原因：用户暂停\n"
+            "最近验证：未通过 — needs work"
+        )
+
+    def test_goal_errors_translated(self):
+        """GoalError 与 GoalBar 内联错误翻译"""
+        cases = {
+            "no goal is currently set": "当前未设置目标。",
+            "goal feature is disabled": "Goal 功能已禁用",
+            "Goal actions are unavailable in Plan mode.": "Plan 模式下不可使用目标操作。",
+            "objective must be a non-empty string": "目标内容不能为空。",
+            "cannot edit a completed goal": "无法编辑已完成的目标。",
+            "unknown goal action: pause": "未知的目标操作：pause",
+        }
+        for source, expected in cases.items():
+            assert translate_command_message(source, locale="zh-CN") == expected
+
+    def test_non_goal_status_line_not_translated(self):
+        """非 Goal 状态值（如 running）不得被 Goal 状态翻译正则误伤"""
+        line = "Status: running"
+        assert translate_command_message(line, locale="zh-CN") == line

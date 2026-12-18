@@ -107,6 +107,19 @@ MESSAGES: dict[str, dict[str, str]] = {
     "toast_title_ask": {"zh-CN": "等待你的回答", "en-US": "Waiting for your answer"},
     "toast_title_permission": {"zh-CN": "权限确认请求", "en-US": "Permission required"},
     "session_busy": {"zh-CN": "会话正忙，请稍后再试", "en-US": "Session is busy, please try again later"},
+    # --- 待发送队列（任务运行中提交与立即发送）---
+    "queue_item_not_found": {
+        "zh-CN": "待发送消息已不存在",
+        "en-US": "Queued message no longer exists",
+    },
+    "queue_action_invalid": {
+        "zh-CN": "不支持的队列操作",
+        "en-US": "Unsupported queue action",
+    },
+    "queue_full": {
+        "zh-CN": "待发送队列已满（最多 {max} 条）",
+        "en-US": "Queue is full (max {max} messages)",
+    },
     # --- memory / title 开关 ---
     "memory_usage": {
         "zh-CN": "用法: /memory [on|off|toggle|status|auto on|auto off]",
@@ -560,6 +573,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh-CN": "目标操作失败：{message}",
         "en-US": "Goal action failed: {message}",
     },
+    "goal_error_disabled": {
+        "zh-CN": "Goal 功能已禁用",
+        "en-US": "Goal feature is disabled",
+    },
+    "goal_error_no_session": {
+        "zh-CN": "没有活跃会话",
+        "en-US": "No active session",
+    },
     # 会话摘要缺失时的回退文本
     "session_summary_fallback": {
         "zh-CN": "(无摘要)",
@@ -729,9 +750,23 @@ _COMMAND_EXACT: dict[str, str] = {
     "No goal is currently set.": "当前未设置目标。",
     "Goal cleared.": "目标已清除。",
     "Goal paused.": "目标已暂停。",
-    "Goal resumed. Continuing autonomous rounds…": "目标已恢复。继续自动轮次…",
+    "Goal resumed.": "目标已恢复。",
     "Goal objective updated.": "目标内容已更新。",
-    "Goal set. Starting autonomous rounds…": "目标已设置。开始自动轮次…",
+    "Goal set. Starting autonomous continuation…": "目标已设置。开始自动续跑…",
+    "Goal replaced. Starting autonomous continuation…": "目标已替换。开始自动续跑…",
+    "Goal feature is disabled (goal.enabled=false).": "Goal 功能已禁用（goal.enabled=false）。",
+    "Goal commands are unavailable in Plan mode. Switch mode first.": "Plan 模式下不可使用目标命令，请先切换模式。",
+    "edit requires a new objective.": "edit 需要提供新的目标。",
+    "replace requires an objective.": "replace 需要提供目标。",
+    # Goal 域错误（命令输出 / GoalBar 内联错误共用）
+    "no goal is currently set": "当前未设置目标。",
+    "goal feature is disabled": "Goal 功能已禁用",
+    "Goal actions are unavailable in Plan mode.": "Plan 模式下不可使用目标操作。",
+    "objective must be a non-empty string": "目标内容不能为空。",
+    "a goal already exists; use /goal replace <objective>": "已存在目标，请使用 /goal replace <目标> 替换。",
+    "token_budget must be a positive integer": "token_budget 必须为正整数。",
+    "cannot edit a completed goal": "无法编辑已完成的目标。",
+    "no active session": "没有活跃会话",
     # 记忆与 hooks
     "No memory files.": "没有记忆文件。",
     "No hooks configured.": "未配置 hooks。",
@@ -808,6 +843,7 @@ _COMMAND_EXACT: dict[str, str] = {
         "用法：/memory add [user|feedback|project|reference] 标题 :: 内容",
     "Usage: /memory [list|show NAME|add [user|feedback|project|reference] TITLE :: CONTENT|remove NAME]":
         "用法：/memory [list|show 名称|add [user|feedback|project|reference] 标题 :: 内容|remove 名称]",
+    "Usage: /goal [<objective>|replace <objective>|edit <objective>|pause|resume|clear]": "用法：/goal [<目标>|replace <目标>|edit <目标>|pause|resume|clear]",
     "Usage: /goal [<objective>|clear|edit <objective>|pause|resume]": "用法：/goal [<目标>|clear|edit <目标>|pause|resume]",
     "Usage: /sandbox exclude <command pattern>": "用法：/sandbox exclude <命令模式>",
     "Example: /sandbox exclude npm test": "示例：/sandbox exclude npm test",
@@ -843,9 +879,41 @@ _COMMAND_EXACT: dict[str, str] = {
 
 # 命令消息正则替换表（pattern, replacement）
 # replacement 可以是字符串（含 \1 等反向引用）或 lambda(match) -> str
+_GOAL_STATUS_ZH = {
+    "active": "进行中",
+    "paused": "已暂停",
+    "complete": "已完成",
+    "budget_limited": "预算受限",
+}
+
+_GOAL_PAUSE_REASON_ZH = {
+    "user": "用户暂停",
+    "stopped": "用户停止",
+    "verification_failed": "完成验证未通过",
+    "round_limit": "达到续跑上限",
+    "budget": "token 预算耗尽",
+    "max_turns": "单轮达到最大轮次",
+}
+
 _COMMAND_SUBSTITUTIONS: list[tuple[str, str | Callable[[re.Match[str]], str]]] = [
     # 版本
     (r"^IllusionAgent (.+)$", r"IllusionAgent 版本 \1"),
+    # Goal 状态与动态消息
+    (r"^Goal is not active \((.+)\); nothing to pause\.$",
+     lambda m: f"目标未处于活跃状态（{_GOAL_STATUS_ZH.get(m.group(1), m.group(1))}），无需暂停。"),
+    (r"^Goal is not paused \((.+)\); nothing to resume\.$",
+     lambda m: f"目标未处于暂停状态（{_GOAL_STATUS_ZH.get(m.group(1), m.group(1))}），无需恢复。"),
+    (r"^unknown goal action: (.+)$", r"未知的目标操作：\1"),
+    (r"^Objective: (.+)$", r"目标：\1"),
+    (r"^Status: (active|paused|complete|budget_limited)$",
+     lambda m: f"状态：{_GOAL_STATUS_ZH.get(m.group(1), m.group(1))}"),
+    (r"^Continuations: (\d+) · tokens (\d+)/(.+)$",
+     lambda m: f"续跑：{m.group(1)} 次 · tokens {m.group(2)}/{'不限' if m.group(3) == 'none' else m.group(3)}"),
+    (r"^Time used: (\d+)s$", r"已用时间：\1 秒"),
+    (r"^Pause reason: (.+)$",
+     lambda m: f"暂停原因：{_GOAL_PAUSE_REASON_ZH.get(m.group(1), m.group(1))}"),
+    (r"^Last verification: (passed|failed) — (.*)$",
+     lambda m: f"最近验证：{'通过' if m.group(1) == 'passed' else '未通过'} — {m.group(2)}"),
     # 上下文窗口
     (r"^Context window: (\d[\d,]*) tokens$", r"上下文窗口：\1 tokens"),
     (r"^Context window set to (\d[\d,]*) tokens$", r"上下文窗口已设置为 \1 tokens"),

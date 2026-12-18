@@ -44,6 +44,8 @@ import type {
   PluginSnapshot,
   HookEntry,
   PreviewTab,
+  QueueAction,
+  QueuedInputItem,
   RuleSnapshot,
   SessionFileItem,
   SkillSnapshot,
@@ -295,6 +297,8 @@ interface SessionViewState {
   modal: Record<string, unknown> | null;
   /** 会话级待办事项 */
   todoItems: TodoItemSnapshot[];
+  /** 待发送队列（任务运行中提交的消息） */
+  queue: QueuedInputItem[];
   /** 会话级内联选项（B 通道多步选择） */
   inlineOptions: SelectRequestPayload | null;
   /** reasoning 是否正在流式（大脑脉冲动画跟随：流完即停，text 继续流不影响） */
@@ -451,6 +455,10 @@ export interface WebSocketSessionState {
   goalStarting: boolean;
   modal: Record<string, unknown> | null;
   todoItems: TodoItemSnapshot[];
+  /** 待发送队列（任务运行中提交的消息；活跃视图） */
+  queue: QueuedInputItem[];
+  /** 待发送队列操作：移除队列项或立即发送指定队列项 */
+  sendQueueAction: (action: QueueAction, queueItemId: string) => void;
   pendingToolCalls: PendingToolCall[];
   /** reasoning 是否正在流式（大脑脉冲动画跟随） */
   reasoningStreaming: boolean;
@@ -710,6 +718,7 @@ function createSessionView(id: string, cwd: string = ''): SessionViewState {
     status: {},
     modal: null,
     todoItems: [],
+    queue: [],
     inlineOptions: null,
     reasoningStreaming: false,
     stopping: false,
@@ -920,6 +929,9 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const buffersRef = useRef<Record<string, StreamBuffer>>({});
   // line_complete 没有请求 ID。同会话所有已发送的 submit_line 各消费一次回执或拒绝。
   const submittedLinesRef = useRef<Record<string, number>>({});
+  // 本端入队消息的 request_id → 队列项 id 映射：跨客户端移除时只扣减本端提交项
+  const ownQueueRequestIdsRef = useRef<Record<string, Set<string>>>({});
+  const ownQueueItemIdsRef = useRef<Record<string, Set<string>>>({});
   const showThinkingRef = useRef(true);
   // 会话级 stop 超时定时器（sendStop 15s 兜底，line_complete 时清理）
   const stopTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -1139,6 +1151,25 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   }, [discardBuffer, patchView]);
 
   /**
+   * 将当前活动轮记为终止轮（过程块保持展开）
+   *
+   * @param sid - 会话 ID
+   */
+  const markLiveTurnTerminated = useCallback((sid: string): void => {
+    const current = viewsRef.current[sid];
+    if (!current || current.liveTurnStartIndex === null || current.liveTurnStartIndex >= current.items.length) return;
+    const start = current.liveTurnStartIndex;
+    let ordinal = 0;
+    for (let i = 1; i <= start && i < current.items.length; i++) {
+      if (current.items[i]!.role === 'user') ordinal += 1;
+    }
+    const turnNumber = (current.firstLoadedTurn ?? 1) + ordinal;
+    if (!current.terminatedTurns.includes(turnNumber)) {
+      patchView(sid, { terminatedTurns: [...current.terminatedTurns, turnNumber] });
+    }
+  }, [patchView]);
+
+  /**
    * 行任务收尾
    *
    * @param sid - 会话 ID
@@ -1160,6 +1191,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     discardBuffer(sid);
     delete optimisticUserRef.current[sid];
     delete submittedLinesRef.current[sid];
+    delete ownQueueRequestIdsRef.current[sid];
+    delete ownQueueItemIdsRef.current[sid];
     const stopTimer = stopTimersRef.current[sid];
     if (stopTimer != null) clearTimeout(stopTimer);
     delete stopTimersRef.current[sid];
@@ -1281,6 +1314,19 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     // 显式 session_id 支持：侧边栏操作目标会话可能不是活跃会话
     // （如跨目录重命名），此时必须以目标会话 ID 路由到后端正确的工作区
     const sid = (payload.session_id as string | undefined) ?? activeSessionIdRef.current;
+    if (sid && payload.type === 'submit_line' && typeof payload.delivery === 'string') {
+      // 入队提交附带本端 request_id：队列快照据此标记本端队列项
+      const requestId = typeof payload.request_id === 'string' ? payload.request_id : genRequestId('queue');
+      payload.request_id = requestId;
+      const ids = ownQueueRequestIdsRef.current[sid] ?? new Set<string>();
+      ids.add(requestId);
+      ownQueueRequestIdsRef.current[sid] = ids;
+    }
+    if (sid && payload.type === 'submit_line' && payload.delivery === 'now'
+      && viewsRef.current[sid]?.busy) {
+      // 立即发送会中断当前回合：标记为终止轮，过程块保持展开
+      lineHadErrorRef.current[sid] = true;
+    }
     if (sid && (payload.type === 'submit_line' || (payload.type === 'apply_select_command' && !viewsRef.current[sid]?.busy))
       && wsRef.current?.readyState === WebSocket.OPEN) {
       submittedLinesRef.current[sid] = (submittedLinesRef.current[sid] ?? 0) + 1;
@@ -2148,6 +2194,22 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     setGoalActionError(null);
   }, []);
 
+  /** 待发送队列操作：移除队列项或立即发送指定队列项 */
+  const sendQueueAction = useCallback((action: QueueAction, queueItemId: string): void => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const view = viewsRef.current[sid];
+    if (action === 'send_now') {
+      // 立即发送会中断当前回合：标记为终止轮，过程块保持展开
+      if (view?.busy) lineHadErrorRef.current[sid] = true;
+    }
+    if (view) {
+      // 乐观移除：后端快照到达后以权威列表覆盖
+      patchView(sid, { queue: view.queue.filter((item) => item.id !== queueItemId) });
+    }
+    sendRequest({ type: 'web_queue_action', queue_action: action, queue_item_id: queueItemId });
+  }, [patchView, sendRequest]);
+
   /** 请求初始化 agent 向导（全局） */
   const sendAgentWizardInit = useCallback((): void => {
     sendRequest({ type: 'agent_wizard_init' });
@@ -2372,6 +2434,36 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           if (view.bgAgentLabel) patch.bgAgentLabel = null;
           if (Object.keys(patch).length > 0) patchView(sid, patch);
         };
+        // 待发送队列快照（入队/移除/消费/切换会话恢复后推送）
+        if (evt.type === 'web_queue') {
+          const queue = evt.web_queue ?? [];
+          const ownRequests = ownQueueRequestIdsRef.current[sid];
+          if (ownRequests && ownRequests.size > 0 && queue.length > 0) {
+            const ownItems = ownQueueItemIdsRef.current[sid] ?? new Set<string>();
+            for (const item of queue) {
+              if (item.request_id && ownRequests.has(item.request_id)) ownItems.add(item.id);
+            }
+            if (ownItems.size > 0) ownQueueItemIdsRef.current[sid] = ownItems;
+          }
+          patchView(sid, { queue });
+          return;
+        }
+        if (evt.type === 'web_queue_action_result') {
+          if (evt.success && evt.queue_action === 'remove') {
+            // 队列项被移除后不会产生 line_complete：仅本端提交项扣减待收尾计数
+            const ownItems = ownQueueItemIdsRef.current[sid];
+            const removedId = evt.queue_item_id;
+            const isOwnQueued = !!removedId && !!ownItems?.has(removedId);
+            if (removedId) ownItems?.delete(removedId);
+            if (isOwnQueued) {
+              const waiting = submittedLinesRef.current[sid] ?? 0;
+              if (waiting > 0) submittedLinesRef.current[sid] = waiting - 1;
+            }
+          } else if (evt.success === false && evt.error) {
+            onCommandResultRef.current?.(evt.error, 'error');
+          }
+          return;
+        }
         // 后端发起的新行（后台完成恢复 / goal 续跑）：没有本地提交事件，
         // 立即进入运行态；命令查询占用 busy 对象时不覆盖其所有权，仅记录
         // 行在途与动态起点（查询回执后由 lineRunning 决定是否保持 busy）
@@ -2479,6 +2571,19 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           const waiting = submittedLinesRef.current[sid] ?? 0;
           if (waiting > 1) {
             submittedLinesRef.current[sid] = waiting - 1;
+            // 立即发送/立即引导中断的旧行：仍记入终止轮
+            if (lineHadErrorRef.current[sid]) {
+              markLiveTurnTerminated(sid);
+            }
+            lineHadErrorRef.current[sid] = false;
+            const stopTimer = stopTimersRef.current[sid];
+            if (stopTimer != null) clearTimeout(stopTimer);
+            delete stopTimersRef.current[sid];
+            // 释放上一行的临时态，队列中的下一条即将接管会话
+            patchView(sid, {
+              pendingToolCalls: [], retryStatus: null, compactionMessage: null,
+              bgAgentLabel: null, stopping: false, lineRunning: false,
+            });
             return; // 前一条命令收尾，后一条真实 user 仍在等回执
           }
           finishLine(sid);
@@ -2758,6 +2863,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           }
           patchView(sid, {
             items: restoredItems, liveTurnStartIndex: restoredStart, pendingToolCalls: calls,
+            queue: evt.web_queue ?? [],
             retryStatus: null, compactionMessage: null,
             ...(liveStart === null ? { assistantBuffer: '', streamingReasoning: '', reasoningStreaming: false, terminatedTurns: [] } : {}),
             busy: running ? 'line' : false,
@@ -3412,6 +3518,8 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       goalStarting: !!view?.goalStarting,
       modal: view?.modal ?? null,
       todoItems: view?.todoItems ?? [],
+      queue: view?.queue ?? [],
+      sendQueueAction,
       pendingToolCalls: view?.pendingToolCalls ?? [],
       reasoningStreaming: view?.reasoningStreaming ?? false,
       retryStatus: view?.retryStatus ?? null,
@@ -3520,6 +3628,7 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
     requestSelectCommand, setEffortValue, setModelValue,
     sendRequest, sendStop, clearStaticItems, optimisticSubmit,
     goalActionError, sendGoalAction, clearGoalActionError,
+    sendQueueAction,
     setOnSelectRequest, setOnCommandResult, setOnUpdateAvailable, setOnRewindRestored,
     setOnToast, setOnRetryFailed,
     modelSwitching, setModelSwitching,

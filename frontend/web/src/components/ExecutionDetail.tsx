@@ -13,7 +13,7 @@
  * @module ExecutionDetail
  */
 
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import MessageBubble from './MessageBubble';
 import { TaskCompleteSection, ThinkingIndicator } from './ChatArea';
@@ -345,9 +345,10 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
   // 与底部之间，会被误判为用户上滑）。即时自动贴底不需要抑制：它产生的
   // 滚动事件 distance≈0，本就会维持跟随；用户上滑的滚动事件则立即打断。
   const smoothScrollUntilRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
   const [showJump, setShowJump] = useState(false);
 
-  const scrollToBottom = (smooth: boolean) => {
+  const scrollToBottom = useCallback((smooth: boolean) => {
     const el = scrollRef.current;
     if (!el) return;
     if (smooth) {
@@ -356,16 +357,19 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     }
     const prevTop = el.scrollTop;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
     if (el.scrollTop !== prevTop) programmaticScrollRef.current = true;
-  };
+  }, []);
   // RO 回调仅挂载时建立，用 ref 读取最新运行态（避免闭包捕获旧值）
   const runningRef = useRef(running);
   runningRef.current = running;
   useLayoutEffect(() => {
-    if (followRef.current) scrollToBottom(false);
-    // 仅挂载时初始化：标签页切换由外层 key 重置整个详情组件
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!running) return;
+    // 进入运行态（含打开时状态尚未解析、后续恢复运行）：恢复跟随并贴底
+    followRef.current = true;
+    setShowJump(false);
+    scrollToBottom(false);
+  }, [running, scrollToBottom]);
 
   useEffect(() => {
     const content = contentRef.current;
@@ -382,9 +386,16 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
       prevClientWidth = clientWidth;
       const distance = scrollHeight - el.scrollTop - el.clientHeight;
       if (distance <= 80) {
-        // 触底（含内容折叠/视口钳制回落）：恢复跟随并隐藏按钮
-        followRef.current = true;
-        setShowJump(false);
+        if (followRef.current || shrank) {
+          // 触底（含内容折叠/视口钳制回落）：恢复跟随并隐藏按钮
+          followRef.current = true;
+          setShowJump(false);
+          // 运行中单次增量常小于阈值：阈值内也立即贴底，避免积压到超过阈值才追赶
+          if (!shrank && runningRef.current && distance > 1) scrollToBottom(false);
+        } else {
+          // 用户主动上滑后停在阈值内：保持脱离跟随，不把视口拉回
+          setShowJump(true);
+        }
         return;
       }
       if (!followRef.current) {
@@ -412,20 +423,28 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
     return () => {
       observer.disconnect();
     };
-  }, []);
+  }, [scrollToBottom]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    // 平滑滚动动画期间的事件不参与「用户脱离底部」判定
-    if (performance.now() < smoothScrollUntilRef.current) return;
+    const top = el.scrollTop;
+    // 平滑滚动动画期间的事件不参与「用户脱离底部」判定，但保持位置基线更新
+    if (performance.now() < smoothScrollUntilRef.current) {
+      lastScrollTopRef.current = top;
+      return;
+    }
     // 程序滚动（自动贴底）派生的事件不参与跟随状态判定
     if (programmaticScrollRef.current) {
       programmaticScrollRef.current = false;
+      lastScrollTopRef.current = top;
       return;
     }
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const following = distance <= 80;
+    const distance = el.scrollHeight - top - el.clientHeight;
+    // 用户上滑即使仍在阈值内也视为脱离跟随，避免流式增量把视口立刻吸回
+    const scrolledUp = top < lastScrollTopRef.current - 1 && distance > 1;
+    lastScrollTopRef.current = top;
+    const following = !scrolledUp && distance <= 80;
     followRef.current = following;
     setShowJump(!following);
   };
@@ -548,7 +567,7 @@ function AgentDetail({ lang, events, input, taskStatus, toolUseId, onRequestExec
             onClick={jumpToBottom}
             title={t(lang, 'scroll_to_bottom')}
             aria-label={t(lang, 'scroll_to_bottom')}
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-9 h-9 flex items-center justify-center rounded-full glass-surface glass-flat text-content-secondary hover:text-primary transition-colors duration-200 cursor-pointer"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-9 h-9 flex items-center justify-center rounded-full bg-surface-card border border-border-medium shadow-card text-content-secondary hover:text-primary hover:border-primary/50 transition-colors duration-200 cursor-pointer"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M12 4v16m-6-6 6 6 6-6" />

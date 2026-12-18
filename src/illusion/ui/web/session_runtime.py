@@ -20,11 +20,35 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from illusion.engine.messages import ImageAttachment
 from illusion.engine.query_engine import QueryEngine
 from illusion.ui.runtime import RuntimeBundle
 
 # 内存会话运行时上限：超过后淘汰最旧的非 busy 非 active 会话（防内存膨胀）
 MAX_MATERIALIZED_SESSIONS = 8
+# 单会话待发送输入队列上限：防止运行中无限排队（含图片附件）占用内存
+MAX_PENDING_INPUTS = 20
+
+
+@dataclass
+class QueuedInput:
+    """会话待发送输入。
+
+    Attributes:
+        id: 队列项 ID（前端立即发送/移除的定位键）
+        line: 用户输入文本
+        images: 随输入提交的图片附件
+        treat_as_text: 是否为用户文本通道（跳过命令注册表）
+        request_id: 原始请求 ID（命令结果回传用）
+        immediate: 是否为立即发送项（不进入待发送队列展示）
+    """
+
+    id: str
+    line: str
+    images: list[ImageAttachment] = field(default_factory=list)
+    treat_as_text: bool = False
+    request_id: str | None = None
+    immediate: bool = False
 
 
 @dataclass
@@ -57,9 +81,10 @@ class SessionRuntime:
     bundle: RuntimeBundle
     workspace_cwd: str = ""
     busy: bool = False
-    auto_busy: bool = False
     stopping: bool = False
-    pending_inputs: list[Any] = field(default_factory=list)
+    # 待发送输入队列（任务运行中提交的消息）；空闲后按 FIFO 自动消费
+    # 仅会话内存持有，后端重启不保留（随运行中回合同生命周期）
+    pending_inputs: list[QueuedInput] = field(default_factory=list)
     active_line_task: asyncio.Task[None] | None = None
     phase: str = "idle"
     awaiting_input: bool = False

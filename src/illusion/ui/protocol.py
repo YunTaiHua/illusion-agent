@@ -104,6 +104,7 @@ class FrontendRequest(BaseModel):
         "web_read_session_file",
         "web_request_file_mentions",
         "web_query",
+        "web_queue_action",
         "web_request_workspaces",
         "web_add_workspace",
         "web_remove_workspace",
@@ -187,6 +188,11 @@ class FrontendRequest(BaseModel):
     doc_dir: str | None = None
     # submit_line 专属：为 True 时跳过命令注册表，直接当 user 消息提交给 LLM
     treat_as_text: bool | None = None
+    # submit_line 专属：queue=忙碌时进入待发送队列（默认），now=中断当前回合立即发送
+    delivery: Literal["queue", "now"] | None = None
+    # === 待发送队列操作（web_queue_action）===
+    queue_action: Literal["remove", "send_now"] | None = None
+    queue_item_id: str | None = None
     # === agent 向导专属字段 ===
     prompt: str | None = None  # agent_generate_request 的自然语言描述
     model: str | None = None  # agent_generate_request 使用的模型
@@ -372,6 +378,8 @@ class BackendEvent(BaseModel):
         "web_restore_completed",
         "web_history",
         "web_query_result",
+        "web_queue",
+        "web_queue_action_result",
         "web_workspaces",
         # === agent 管理（web 设置表单 AgentsTab）===
         "web_agents",
@@ -482,6 +490,11 @@ class BackendEvent(BaseModel):
     first_loaded_turn: int | None = None                # web_restore_completed 携带的已载入最小轮号（1-based）
     total_turns: int | None = None                      # web_restore_completed / web_history 携带的总轮数
     web_history: dict[str, Any] | None = None           # web_history 推送的更早轮次分页（items + first_turn + has_more）
+    # === 待发送队列（web_queue 推送 / web_restore_completed 附带）===
+    web_queue: list[dict[str, Any]] | None = None
+    # === web_queue_action_result 专属字段 ===
+    queue_action: str | None = None
+    queue_item_id: str | None = None
     # === agent 向导响应专属字段 ===
     request_id: str | None = None
     error: str | None = None

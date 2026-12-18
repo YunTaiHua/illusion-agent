@@ -188,8 +188,8 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
           className="flex-1 min-w-0 h-[26px] px-2 rounded-md border border-border-light bg-black/5 dark:bg-white/5 text-[13px] leading-5 text-content-primary outline-none focus:border-primary"
         />
         {actionError !== null && (
-          <span role="alert" className="min-w-0 max-w-[40%] shrink truncate text-xs text-danger">
-            {actionError.message} ({actionError.code})
+          <span role="alert" title={actionError.code} className="min-w-0 max-w-[40%] shrink truncate text-xs text-danger">
+            {actionError.message}
           </span>
         )}
         <div className="flex items-center gap-2 shrink-0">
@@ -234,8 +234,8 @@ export function GoalBar({ goal, lang, actionError, onEdit, onPause, onResume, on
         {goal.continuations}
       </span>
       {actionError !== null && (
-        <span role="alert" className="min-w-0 max-w-[40%] shrink truncate text-xs text-danger">
-          {actionError.message} ({actionError.code})
+        <span role="alert" title={actionError.code} className="min-w-0 max-w-[40%] shrink truncate text-xs text-danger">
+          {actionError.message}
         </span>
       )}
       <div className="flex items-center gap-2 shrink-0">

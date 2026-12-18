@@ -338,6 +338,7 @@ class WebApiDispatcher:
             "web_read_session_file": self.handle_web_read_session_file,
             "web_request_file_mentions": self.handle_web_request_file_mentions,
             "web_query": self.handle_web_query,
+            "web_queue_action": self.handle_web_queue_action,
             "web_request_workspaces": self.handle_web_request_workspaces,
             "web_add_workspace": self.handle_web_add_workspace,
             "web_remove_workspace": self.handle_web_remove_workspace,
@@ -406,6 +407,7 @@ class WebApiDispatcher:
             session_id=session.session_id,
             items=[],
             state=host._session_state_payload(session),
+            web_queue=[],
         ), session_id=session.session_id)
         await host._push_sessions()
         # 新会话所在工作区的资源/模型选项随激活同步刷新（右栏配置联动）
@@ -497,6 +499,7 @@ class WebApiDispatcher:
             session_id=session_id,
             items=page_items,  # type: ignore[arg-type]
             state=host._session_state_payload(session) if session is not None else {},
+            web_queue=host._queue_payload(session) if session is not None else [],
             web_error=error_msg,
             turn_outline=outline,
             first_loaded_turn=first_loaded_turn,
@@ -656,6 +659,7 @@ class WebApiDispatcher:
             session_id=sid,
             items=page_items,  # type: ignore[arg-type]
             state=host._session_state_payload(session),
+            web_queue=host._queue_payload(session),
             turn_outline=outline,
             first_loaded_turn=first_turn,
             total_turns=len(outline),
@@ -829,6 +833,7 @@ class WebApiDispatcher:
                 session_id=session.session_id,
                 items=[],
                 state=host._session_state_payload(session),
+                web_queue=[],
             ), session_id=session.session_id)
         # 删除后推送刷新的会话列表与状态快照
         await host._push_sessions()
@@ -2167,6 +2172,14 @@ class WebApiDispatcher:
             web_command=request.command or "", web_query_kind="text",
             web_query_payload=message, is_error=True,
         ), session_id=request.session_id)
+
+    async def handle_web_queue_action(self, request: FrontendRequest) -> None:
+        """待发送队列操作（移除 / 立即发送）。
+
+        Args:
+            request: 前端请求（queue_action + queue_item_id 必填）
+        """
+        await self._host._handle_queue_action(request)
 
     async def handle_web_query(self, request: FrontendRequest) -> None:
         """B 通道精细化指令处理。

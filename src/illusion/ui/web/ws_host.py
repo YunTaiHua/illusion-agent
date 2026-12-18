@@ -108,7 +108,12 @@ from illusion.ui.runtime import (
 )
 from illusion.ui.status_events import compaction_status_events, status_toast_event
 from illusion.ui.web.security import assert_trusted_authority
-from illusion.ui.web.session_runtime import MAX_MATERIALIZED_SESSIONS, SessionRuntime
+from illusion.ui.web.session_runtime import (
+    MAX_MATERIALIZED_SESSIONS,
+    MAX_PENDING_INPUTS,
+    QueuedInput,
+    SessionRuntime,
+)
 from illusion.ui.web.ws_web_api import (
     build_replay_items,
     is_plugin_toggle_command,
@@ -547,6 +552,7 @@ class WebBackendHost:
                 session_id=active_session.session_id,
                 items=_page_items,  # type: ignore[arg-type]
                 state=self._session_state_payload(active_session),
+                web_queue=self._queue_payload(active_session),
                 turn_outline=_outline,
                 first_loaded_turn=_first_turn,
                 total_turns=len(_outline),
@@ -783,17 +789,29 @@ class WebBackendHost:
             return True
         if not line and not request.images:
             return True
-        if session.busy:
-            if session.auto_busy:
-                session.pending_inputs.append(request)
+        if session.busy or session.stopping:
+            if len(session.pending_inputs) >= MAX_PENDING_INPUTS:
+                from illusion.config.i18n import t as _t
+
+                await self._emit_command_error(
+                    _t("queue_full", max=MAX_PENDING_INPUTS),
+                    session_id=session.session_id,
+                    finish=False,
+                )
                 return True
-            await self._emit(
-                BackendEvent(type="error", message="Session is busy"),
-                session_id=session.session_id,
-            )
+            queued = self._make_queued_input(request, immediate=request.delivery == "now")
+            if request.delivery == "now":
+                # 立即发送排到已有立即项之后，随后中断当前回合并消费队首
+                self._insert_immediate_input(session, queued)
+                if session.busy and not session.stopping:
+                    self._create_background_task(
+                        self._preempt_active_line(session, expected_task=session.active_line_task)
+                    )
+            else:
+                session.pending_inputs.append(queued)
+                await self._emit_queue(session)
             return True
         session.busy = True
-        session.auto_busy = False
         # 文本通道仅跳过内置命令分派；资源、引用、转录与队列提交使用相同入口。
         session.current_request_id = request.request_id or None
         self._spawn_session_line(
@@ -803,6 +821,154 @@ class WebBackendHost:
             ),
         )
         return True
+
+    def _make_queued_input(self, request: FrontendRequest, immediate: bool = False) -> QueuedInput:
+        """由提交请求构造队列项。"""
+        return QueuedInput(
+            id=f"q-{uuid4().hex[:12]}",
+            line=(request.line or "").strip(),
+            images=list(request.images or []),
+            treat_as_text=bool(request.treat_as_text) or bool(request.images),
+            request_id=request.request_id,
+            immediate=immediate,
+        )
+
+    def _insert_immediate_input(self, session: SessionRuntime, item: QueuedInput) -> None:
+        """把立即发送项插到已有序立即项之后、普通排队项之前，保持先后顺序。"""
+        item.immediate = True
+        index = 0
+        while index < len(session.pending_inputs) and session.pending_inputs[index].immediate:
+            index += 1
+        session.pending_inputs.insert(index, item)
+
+    def _queue_payload(self, session: SessionRuntime) -> list[dict[str, Any]]:
+        """序列化会话待发送队列（不含图片 base64 数据）。"""
+        items: list[dict[str, Any]] = []
+        for item in session.pending_inputs:
+            if item.immediate:
+                continue
+            items.append({
+                "id": item.id,
+                "text": item.line,
+                "request_id": item.request_id or "",
+                "images": [
+                    {
+                        "id": image.id,
+                        "filename": image.filename,
+                        "mime": image.mime,
+                        "size": image.size,
+                    }
+                    for image in item.images
+                ],
+            })
+        return items
+
+    async def _emit_queue(self, session: SessionRuntime) -> None:
+        """推送会话待发送队列快照。"""
+        await self._emit(
+            BackendEvent(type="web_queue", web_queue=self._queue_payload(session)),
+            session_id=session.session_id,
+        )
+
+    async def _handle_queue_action(self, request: FrontendRequest) -> None:
+        """处理待发送队列操作：删除队列项或立即发送指定项。"""
+        from illusion.config.i18n import t as _t
+
+        session = self._resolve_session(request.session_id)
+        if session is None:
+            return
+        action = request.queue_action or ""
+        item_id = request.queue_item_id or ""
+
+        async def _emit_result(success: bool, error: str | None = None) -> None:
+            await self._emit(
+                BackendEvent(
+                    type="web_queue_action_result",
+                    queue_action=action,
+                    queue_item_id=item_id,
+                    success=success,
+                    error=error,
+                ),
+                session_id=session.session_id,
+            )
+
+        index = next(
+            (i for i, item in enumerate(session.pending_inputs) if item.id == item_id),
+            -1,
+        )
+        if index < 0 or action not in ("remove", "send_now"):
+            await self._emit_queue(session)
+            await _emit_result(False, _t("queue_item_not_found" if index < 0 else "queue_action_invalid"))
+            return
+        if action == "remove":
+            session.pending_inputs.pop(index)
+            await self._emit_queue(session)
+            await _emit_result(True)
+            return
+        # send_now：标记为立即项并排到已有立即项之后，占有会话时中断当前回合
+        item = session.pending_inputs.pop(index)
+        self._insert_immediate_input(session, item)
+        await _emit_result(True)
+        if session.busy:
+            if not session.stopping:
+                self._create_background_task(
+                    self._preempt_active_line(session, expected_task=session.active_line_task)
+                )
+        else:
+            self._schedule_followup(session)
+
+    async def _preempt_active_line(
+        self, session: SessionRuntime, *, expected_task: asyncio.Task[Any] | None = None
+    ) -> None:
+        """中断当前回合并立即消费队首输入（不发停止提示）。"""
+        from illusion.ui.runtime import stop_session_work
+
+        if session.stopping:
+            return
+        if expected_task is None:
+            # 发起抢占时无独立行任务占用（如 cron 委托回合）：不抢占之后可能开启的新行
+            if not session.busy:
+                self._schedule_followup(session)
+            return
+        # 发起抢占时记录的回合已结束或已被替换：后续队列由正常收尾流程消费
+        if session.active_line_task is not expected_task:
+            if not session.busy:
+                self._schedule_followup(session)
+            return
+        # 当前回合已结束（正在收尾）：直接按队列顺序消费
+        if not session.busy:
+            self._schedule_followup(session)
+            return
+        session.stopping = True
+        try:
+            await stop_session_work(
+                session.engine,
+                session.bundle,
+                session.active_line_task,
+                session_ids=[session.session_id],
+                pause_goal=False,
+            )
+            session.busy = False
+            await self._update_phase(session, "idle")
+            await self._emit(
+                BackendEvent(type="modal_request", modal=None),
+                session_id=session.session_id,
+            )
+            await self._emit(
+                BackendEvent(type="state_snapshot", state=self._session_state_payload(session)),
+                session_id=session.session_id,
+            )
+            await self._emit(self._status_snapshot())
+            await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
+            await self._emit(
+                BackendEvent(type="line_complete"),
+                session_id=session.session_id,
+            )
+            await self._push_sessions()
+        finally:
+            session.stopping = False
+        if session.pending_inputs and not session.busy:
+            self._schedule_followup(session)
 
     async def _read_requests(self) -> None:
         """从 WebSocket 读取请求。"""
@@ -1254,17 +1420,17 @@ class WebBackendHost:
         if session.busy or session.stopping or self._bundle is None:
             return
         if session.pending_inputs:
-            request = session.pending_inputs.pop(0)
+            queued = session.pending_inputs.pop(0)
             session.busy = True
-            session.auto_busy = False
-            session.current_request_id = request.request_id or None
+            session.current_request_id = queued.request_id or None
+            self._create_background_task(self._emit_queue(session))
             self._spawn_session_line(
                 session,
                 self._process_line(
                     session,
-                    (request.line or "").strip(),
-                    treat_as_text=bool(request.treat_as_text) or bool(request.images),
-                    images=request.images,
+                    queued.line,
+                    treat_as_text=queued.treat_as_text or bool(queued.images),
+                    images=queued.images,
                 ),
             )
             return
@@ -1275,7 +1441,6 @@ class WebBackendHost:
         if session.busy or session.stopping:
             return
         session.busy = True
-        session.auto_busy = True
         session.active_line_task = asyncio.current_task()
         cancelled = False
         did_work = False
@@ -1321,7 +1486,6 @@ class WebBackendHost:
             # 仅当当前任务仍持有会话时清理状态并继续调度，避免并发回合
             owns_session = session.active_line_task is asyncio.current_task()
             if owns_session:
-                session.auto_busy = False
                 session.active_line_task = None
                 session.busy = False
             tracker = getattr(session.engine, "_background_tracker", None)
@@ -1429,7 +1593,7 @@ class WebBackendHost:
 
         先复位 session.busy 再发 line_complete——前端收到 line_complete 后
         可能立即发起下一次请求（如重新生成的自动重发、连续撤销），若
-        busy 尚未复位会被 submit_line 的忙碌检查拒绝（"Session is busy"）。
+        busy 尚未复位，新提交会进入待发送队列而非立即执行。
         line_complete 提前后 busy 在回合结束瞬间释放，其余收尾事件
         （列表刷新/状态快照）随后发送，顺序无副作用。
         """
@@ -1868,6 +2032,8 @@ class WebBackendHost:
         finally:
             session.busy = False
             self._create_background_task(self._push_sessions())
+            if session.pending_inputs and not session.stopping:
+                self._schedule_followup(session)
         result["started_at"] = started_at.isoformat()
         result["ended_at"] = _now_local().isoformat()
         await report_delegated_result(job_id, result)
@@ -2629,6 +2795,7 @@ class WebBackendHost:
     async def _handle_goal_action(self, request: FrontendRequest) -> None:
         """处理 GoalBar 的 pause/resume/edit/clear 操作。"""
         from illusion.config.i18n import t as _t
+        from illusion.config.i18n import translate_command_message
 
         _RESULT_KEYS = {
             "pause": "goal_action_paused",
@@ -2643,7 +2810,7 @@ class WebBackendHost:
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": "no-session", "message": "no active session"},
+                goal_error={"code": "no-session", "message": _t("goal_error_no_session")},
             ))
             return
         engine = session.engine
@@ -2652,21 +2819,26 @@ class WebBackendHost:
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": "goal-disabled", "message": "goal feature is disabled"},
+                goal_error={"code": "goal-disabled", "message": _t("goal_error_disabled")},
             ), session_id=session.session_id)
             return
         ok, error = await apply_goal_ui_action(engine, action, request.objective or "")
         if not ok:
+            locale = str(
+                session.bundle.app_state.get().ui_language
+                or session.bundle.current_settings().ui_language
+            )
+            localized_error = translate_command_message(error, locale=locale)
             await self._emit(BackendEvent(
                 type="goal_action_result",
                 success=False,
                 goal_action=action,
-                goal_error={"code": "goal-error", "message": error},
+                goal_error={"code": "goal-error", "message": localized_error},
             ), session_id=session.session_id)
             await self._emit(BackendEvent(
                 type="command_result",
                 command_result_data={
-                    "message": _t("goal_action_failed", message=error),
+                    "message": _t("goal_action_failed", message=localized_error),
                     "type": "error",
                 },
             ), session_id=session.session_id)
@@ -3905,34 +4077,34 @@ class WebBackendHost:
                     ),
                     session_id=session.session_id,
                 )
-                return
-            session.busy = False
-            await self._update_phase(session, "idle")
-            await self._emit(
-                BackendEvent(type="modal_request", modal=None),
-                session_id=session.session_id,
-            )
-            stopped_message = _t("task_stopped")
-            await self._emit(
-                BackendEvent(
-                    type="transcript_item",
-                    item=TranscriptItem(role="system", text=stopped_message),
-                ),
-                session_id=session.session_id,
-            )
-            await self._emit_toast(
-                "task_stopped",
-                "info",
-                _t("toast_title_task_stopped"),
-                session.summary or stopped_message,
-                session_id=session.session_id,
-            )
-            await self._emit(self._status_snapshot())
-            await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
-            await self._emit(
-                BackendEvent(type="line_complete"), session_id=session.session_id
-            )
-            await self._push_sessions()
+            else:
+                session.busy = False
+                await self._update_phase(session, "idle")
+                await self._emit(
+                    BackendEvent(type="modal_request", modal=None),
+                    session_id=session.session_id,
+                )
+                stopped_message = _t("task_stopped")
+                await self._emit(
+                    BackendEvent(
+                        type="transcript_item",
+                        item=TranscriptItem(role="system", text=stopped_message),
+                    ),
+                    session_id=session.session_id,
+                )
+                await self._emit_toast(
+                    "task_stopped",
+                    "info",
+                    _t("toast_title_task_stopped"),
+                    session.summary or stopped_message,
+                    session_id=session.session_id,
+                )
+                await self._emit(self._status_snapshot())
+                await self._emit(BackendEvent.tasks_snapshot(get_task_manager().list_tasks()))
+                await self._emit(
+                    BackendEvent(type="line_complete"), session_id=session.session_id
+                )
+                await self._push_sessions()
         finally:
             session.stopping = False
         if session.pending_inputs and not session.busy:

@@ -36,6 +36,7 @@ import { SetupForm, prefetchSetupFormCache } from './components/SetupForm';
 import type { SetupTabKey } from './components/SetupForm';
 import type { ModuleToggleKind } from './components/ExtensionModulesTab';
 import { GoalBar } from './components/GoalBar';
+import { QueuePanel } from './components/QueuePanel';
 import { ToastMarkdown } from './components/ToastMarkdown';
 import type { AgentTaskItem, GoalStatus, PluginSnapshot, UserSubmission } from './types/protocol';
 import { useImageAttachments } from './hooks/useImageAttachments';
@@ -759,8 +760,9 @@ export default function App() {
    * 输入框不识别，落入文本通道。
    *
    * @param line - 用户输入的命令
+   * @param options.immediate - 忙碌时中断当前任务并立即发送
    */
-  const handleSubmit = (line: string) => {
+  const handleSubmit = (line: string, options?: { immediate?: boolean }) => {
     if (!session.connected || (!line.trim() && !imageAttachments.images.length && !webElementContexts.hasContexts)) return;
     const trimmed = line.trim();
 
@@ -842,9 +844,20 @@ export default function App() {
     const composed = buildPromptWithWebElementContexts(trimmed, contexts);
     const images = [...imageAttachments.images];
     if (contexts.length > 0) webElementContexts.clearContexts();
-    session.setBusyTrue();
-    session.optimisticSubmit(composed, images);
-    session.sendRequest({ type: 'submit_line', line: composed, images, treat_as_text: true });
+    if (session.busy) {
+      // 任务运行中提交：默认进入待发送队列；immediate 为真时中断当前回合立即发送
+      session.sendRequest({
+        type: 'submit_line',
+        line: composed,
+        images,
+        treat_as_text: true,
+        delivery: options?.immediate ? 'now' : 'queue',
+      });
+    } else {
+      session.setBusyTrue();
+      session.optimisticSubmit(composed, images);
+      session.sendRequest({ type: 'submit_line', line: composed, images, treat_as_text: true });
+    }
     imageAttachments.consume(images.map(image => image.id));
     // 用户发送消息时清空持久化回退草稿，避免非欢迎态 rewind 残留影响后续
     setRewindDraft(null);
@@ -1712,6 +1725,10 @@ export default function App() {
                 onResume={() => session.sendGoalAction('resume')}
                 onClear={() => session.sendGoalAction('clear')}
                 onDismissError={session.clearGoalActionError} />
+              <QueuePanel lang={lang}
+                items={session.queue}
+                onSendNow={(id) => session.sendQueueAction('send_now', id)}
+                onRemove={(id) => session.sendQueueAction('remove', id)} />
               {composer}
             </div>
           </div>

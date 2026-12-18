@@ -27,6 +27,18 @@ export interface UserSubmission {
   images: ImageAttachment[];
 }
 
+/** 待发送队列项（任务运行中提交的消息，不含图片 base64 数据） */
+export interface QueuedInputItem {
+  id: string;
+  text: string;
+  /** 提交方客户端生成的请求 ID（用于多客户端场景识别本端入队项） */
+  request_id?: string;
+  images: { id: string; filename: string; mime: string; size: number }[];
+}
+
+/** 待发送队列操作类型 */
+export type QueueAction = 'remove' | 'send_now';
+
 export interface TranscriptItem {
   /**
    * 消息角色类型：
@@ -585,7 +597,7 @@ export interface ExecutionEvent {
  * submit_line/apply_select_command 等类型隔离。
  */
 export type FrontendRequest =
-  | { type: 'submit_line'; line: string; treat_as_text?: boolean; request_id?: string; session_id?: string }
+  | { type: 'submit_line'; line: string; treat_as_text?: boolean; delivery?: 'queue' | 'now'; request_id?: string; session_id?: string }
   | { type: 'stop'; session_id?: string }
   | { type: 'permission_response'; request_id: string; allowed: boolean; session_allow?: boolean; tool_name?: string; session_id?: string }
   | { type: 'question_response'; request_id: string; answer: string; session_id?: string }
@@ -615,6 +627,7 @@ export type FrontendRequest =
   | { type: 'web_read_session_file'; path: string; session_id?: string }
   | { type: 'web_request_file_mentions'; query?: string; request_id?: string; session_id?: string; cwd?: string }
   | { type: 'web_query'; command: string; args?: string; request_id: string; session_id?: string }
+  | { type: 'web_queue_action'; queue_action: QueueAction; queue_item_id: string; session_id?: string }
   | { type: 'web_request_workspaces' }
   | { type: 'web_add_workspace'; path: string }
   | { type: 'web_remove_workspace'; path: string }
@@ -885,6 +898,12 @@ export interface BackendEvent {
   web_command?: string;
   /** web_restore_completed 等事件的错误信息（非空表示操作失败）（可选） */
   web_error?: string;
+  /** web_queue 推送 / web_restore_completed 携带的待发送队列（可选） */
+  web_queue?: QueuedInputItem[];
+  /** web_queue_action_result 回执的操作名（可选） */
+  queue_action?: QueueAction;
+  /** web_queue_action_result 回执的队列项 ID（可选） */
+  queue_item_id?: string;
   // === agent 向导响应专属字段 ===
   /** 关联的请求 ID（可选，agent_generate_response 携带） */
   request_id?: string;
