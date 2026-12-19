@@ -48,9 +48,9 @@ a cron scheduler for unattended automation — spanning Feishu, WeChat, and QQ.
 ### Interface Preview
 
 <div align="center">
-  <p>Welcome screen & rich text rendering</p>
+  <p>Welcome screen & file preview</p>
   <img src="docs/images/image1.png" alt="IllusionAgent welcome screen" width="48%" />
-  <img src="docs/images/image2.png" alt="IllusionAgent rich text rendering" width="48%" />
+  <img src="docs/images/image2.png" alt="IllusionAgent file preview with Markdown rendering" width="48%" />
 </div>
 
 <div align="center">

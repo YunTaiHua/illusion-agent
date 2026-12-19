@@ -45,9 +45,9 @@ IllusionAgent 是一款开源的 AI 智能体平台。它将多模型语言模�
 ### 界面展示
 
 <div align="center">
-  <p>欢迎界面 & 富文本渲染</p>
+  <p>欢迎界面 & 文件预览</p>
   <img src="docs/images/image1.png" alt="IllusionAgent 欢迎界面" width="48%" />
-  <img src="docs/images/image2.png" alt="IllusionAgent 富文本渲染" width="48%" />
+  <img src="docs/images/image2.png" alt="IllusionAgent 文件预览（Markdown 渲染）" width="48%" />
 </div>
 
 <div align="center">
