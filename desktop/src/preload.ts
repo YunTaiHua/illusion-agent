@@ -28,8 +28,9 @@ contextBridge.exposeInMainWorld('illusionDesktop', {
   maximize: () => ipcRenderer.send('window-maximize'),
   /** 关闭窗口（主进程 close 事件 → 最小化到托盘） */
   close: () => ipcRenderer.send('window-close'),
-  /** 应用主题（light/dark/system）：经 nativeTheme 传播到内置浏览器 guest */
-  setAppTheme: (theme: 'light' | 'dark' | 'system') =>
+  /** 应用主题模式（light/dark/system）：经 nativeTheme 传播到内置浏览器
+   *  guest；返回当前实际深浅（system 时即系统偏好） */
+  setAppTheme: (theme: 'light' | 'dark' | 'system'): Promise<boolean> =>
     ipcRenderer.invoke('app-set-theme', theme),
   /** 清除内置浏览器分区全部数据（Cookie/缓存/站点数据） */
   clearBrowserData: () => ipcRenderer.invoke('browser-clear-data'),

@@ -11,6 +11,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
 import { settingsApi, type SettingsResponse } from '../api';
+import { useOptimisticToggle } from '../hooks/useOptimisticToggle';
 import ToggleSwitch from './ToggleSwitch';
 import { inputClass, labelClass, cardTitleClass, FieldLabel } from './settingsUi';
 import { TrashIcon } from './icons';
@@ -93,7 +94,11 @@ export function BrowserTab({ lang, browserUse, onToggle, sendSetting, isDesktop 
     clearedTimerRef.current = setTimeout(() => setCleared(null), 2000);
   };
 
-  const enabled = browserUse?.enabled === true;
+  /** 内置浏览器开关（浏览器插件启停）：乐观翻转 + 快照确认，推送丢失时 2s 兜底回落 */
+  const { checked: enabled, pending, handleToggle } = useOptimisticToggle(
+    browserUse?.enabled === true,
+    (value) => { if (browserUse) onToggle(value); },
+  );
 
   return (
     <div className="w-full">
@@ -104,8 +109,8 @@ export function BrowserTab({ lang, browserUse, onToggle, sendSetting, isDesktop 
           </div>
           <ToggleSwitch
             checked={enabled}
-            disabled={!browserUse}
-            onChange={onToggle}
+            disabled={!browserUse || pending}
+            onChange={handleToggle}
             label="browser-use"
             title={enabled ? t(lang, 'plugin_disable_hint') : t(lang, 'plugin_enable_hint')}
           />

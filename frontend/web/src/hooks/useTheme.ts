@@ -99,6 +99,10 @@ export function useTheme() {
   // 实际应用的主题：先从本地缓存读取（与 index.html 内联脚本一致，避免首帧闪烁），
   // 待 API 返回 settings.json 的真实 theme 后校正
   const [resolved, setResolved] = useState<ResolvedTheme>(readCachedResolved);
+  // settings.json 是否已加载：桌面壳的 nativeTheme 同步必须等设置加载后再做，
+  // 否则初始默认的 light 会先强制 nativeTheme，导致后续 theme=system 时
+  // matchMedia 读到的不是真实系统偏好而是被强制的值
+  const [loaded, setLoaded] = useState(false);
 
   // 初始加载：从 settings.json 读取 theme 字段
   useEffect(() => {
@@ -109,9 +113,11 @@ export function useTheme() {
         if (cancelled) return;
         setThemeState(resp.theme);
         setResolved(resolveTheme(resp.theme));
+        setLoaded(true);
       })
       .catch(() => {
         // 读取失败时保留默认值 light
+        if (!cancelled) setLoaded(true);
       });
     return () => {
       cancelled = true;
@@ -126,9 +132,31 @@ export function useTheme() {
     } catch {
       // localStorage 不可用时忽略
     }
-    // 桌面壳：nativeTheme 同步，内置浏览器 guest 的深浅随之切换
-    window.illusionDesktop?.setAppTheme?.(resolved)?.catch(() => undefined);
   }, [resolved]);
+
+  // 桌面壳：把「主题模式」而不是解析后的深浅同步到 nativeTheme。
+  // - themeSource 只接受 light/dark/system；若传 resolved，theme=system 时
+  //   nativeTheme 会被锁死成某个固定深浅，渲染进程 matchMedia 随之被强制，
+  //   读不到系统真实偏好（表现为跟随主题与电脑相反且不再变化）。
+  // - 等设置加载后再同步，避免初始默认 light 在 API 返回 system 之前污染
+  //   matchMedia 的系统偏好判断。
+  // - 主进程返回当前实际深浅（system 模式即系统偏好），用它直接校正
+  //   resolved，不依赖 nativeTheme 异步传播到 matchMedia 的时序。
+  useEffect(() => {
+    if (!loaded) return;
+    const bridge = window.illusionDesktop?.setAppTheme;
+    if (!bridge) return;
+    let cancelled = false;
+    bridge(theme)
+      .then((dark) => {
+        if (cancelled || theme !== 'system' || typeof dark !== 'boolean') return;
+        setResolved(dark ? 'dark' : 'light');
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [theme, loaded]);
 
   // 监听系统主题变化：仅当 theme === 'system' 时跟随
   useEffect(() => {

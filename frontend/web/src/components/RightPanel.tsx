@@ -17,6 +17,7 @@
 
 import { useEffect, useId, useRef, useState } from 'react';
 import { t, type UiLanguage } from '../i18n';
+import { useOptimisticToggle } from '../hooks/useOptimisticToggle';
 import AutoScrollText from './AutoScrollText';
 import TodoPanel, { TodoList } from './TodoPanel';
 import FileTreeSection from './FileTreeSection';
@@ -502,28 +503,15 @@ function PluginRow({ plugin, lang, onToggle, onOpenFile }: {
   onToggle?: (plugin: PluginSnapshot, enabled: boolean) => void;
   onOpenFile?: (path: string) => void;
 }) {
-  const [pending, setPending] = useState(false);
-  /** 乐观值：点击立即翻转，资源快照回推后以服务端状态为准 */
-  const [optimistic, setOptimistic] = useState<boolean | null>(null);
-  // 仅当服务端值确认了乐观目标时才清除（过期快照不回弹），失败由 10s 兜底
-  useEffect(() => {
-    setOptimistic((cur) => (cur !== null && plugin.enabled === cur ? null : cur));
-  }, [plugin.enabled]);
+  /** 乐观开关：点击即翻转，服务端快照确认后清除；推送丢失时 2s 兜底回落 */
+  const { checked, pending, handleToggle } = useOptimisticToggle(
+    plugin.enabled,
+    (value) => { onToggle?.(plugin, value); },
+  );
   const path = plugin.path ?? undefined;
   const clickable = !!path && !!onOpenFile;
   // 悬浮提示：描述 + 插件清单路径分行展示，长描述不丢失
   const title = [plugin.description?.trim(), path].filter(Boolean).join('\n') || plugin.name;
-
-  const handleToggle = (v: boolean) => {
-    if (!onToggle) return;
-    setOptimistic(v);
-    setPending(true);
-    onToggle(plugin, v);
-    setTimeout(() => setPending(false), 300);
-    // 兜底：推送丢失时才回落到服务端值。插件启停同样要等写盘与资源
-    // 刷新完成后才推快照，超时过短会让开关先回弹旧值再被新快照改回
-    window.setTimeout(() => setOptimistic((cur) => (cur === v ? null : cur)), 10000);
-  };
 
   return (
     <div
@@ -538,16 +526,16 @@ function PluginRow({ plugin, lang, onToggle, onOpenFile }: {
           {plugin.name}
         </AutoScrollText>
       </button>
-      {!plugin.enabled && (
+      {!checked && (
         <span className="text-[10px] text-content-secondary bg-[var(--badge-bg-subtle)] px-1.5 py-0.5 rounded-full font-medium shrink-0">{t(lang, 'off_label')}</span>
       )}
       <ToggleSwitch
-        checked={optimistic ?? plugin.enabled}
+        checked={checked}
         onChange={handleToggle}
         disabled={!onToggle || pending}
         label={plugin.name}
         title={[
-          plugin.enabled ? t(lang, 'plugin_disable_hint') : t(lang, 'plugin_enable_hint'),
+          checked ? t(lang, 'plugin_disable_hint') : t(lang, 'plugin_enable_hint'),
           plugin.scope && (plugin.scope === 'project' ? '.illusion/permissions.json' : 'settings.json'),
         ].filter(Boolean).join(' · ')}
       />

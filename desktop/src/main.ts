@@ -412,11 +412,15 @@ ipcMain.on('window-toggle-maximize', () => {
 });
 ipcMain.on('window-close', () => mainWindow?.close());
 // 应用主题 → nativeTheme（Electron 传播到全部 webContents，内置浏览器
-// guest 的 prefers-color-scheme 随之切换）
+// guest 的 prefers-color-scheme 随之切换）。themeSource 语义对应渲染进程
+// 的主题模式（含 system），不可传解析后的 light/dark——否则 system 会被
+// 固定成某个深浅，渲染进程的 matchMedia 读到的将是强制值而非系统偏好。
+// 返回当前实际深浅（system 时即系统偏好），供渲染进程校正解析结果。
 ipcMain.handle('app-set-theme', (_event, theme: unknown) => {
   if (theme === 'light' || theme === 'dark' || theme === 'system') {
     nativeTheme.themeSource = theme;
   }
+  return nativeTheme.shouldUseDarkColors;
 });
 // 清除内置浏览器分区数据（persist:illusion-browser）；clearStorageData
 // 不含磁盘缓存，需一并 clearCache/clearCodeCaches

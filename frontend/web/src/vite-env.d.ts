@@ -75,8 +75,9 @@ interface IllusionDesktopBridge {
     /** 面板 guest 表面挂载数量（0 = 面板关闭）：0 时主进程导航不再等 attach */
     setPanelSurfaces?: (count: number) => void;
   };
-  /** 应用主题（light/dark/system）；经 nativeTheme 传播到内置浏览器 guest */
-  setAppTheme?: (theme: 'light' | 'dark' | 'system') => Promise<void>;
+  /** 应用主题模式（light/dark/system）；经 nativeTheme 传播到内置浏览器
+   *  guest；返回当前实际深浅（system 时即系统偏好） */
+  setAppTheme?: (theme: 'light' | 'dark' | 'system') => Promise<boolean>;
   /** 清除内置浏览器分区全部数据（Cookie/缓存/站点数据） */
   clearBrowserData?: () => Promise<void>;
   /** 仅清除内置浏览器缓存（保留 Cookie 与站点数据） */

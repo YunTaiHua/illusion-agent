@@ -426,6 +426,41 @@ function splitHtmlLines(html: string): string[] {
   return lines;
 }
 
+/** 行号槽宽度：按最大行号位数自适应（千行 4 位、万行 5 位……），
+ *  全列统一同一宽度（恒定不突变），数字右缘留 12px 呼吸 */
+function gutterWidth(maxLineNo: number): number {
+  return 24 + String(maxLineNo).length * 9;
+}
+
+/** 行号槽底色：内容文字色 7% 混入卡片底（中性色阶，不偏绿）；sticky 层
+ *  必须不透明，否则横向滚动时内容会从行号格下穿透 */
+const GUTTER_BG = 'color-mix(in srgb, var(--text-primary) 7%, var(--bg-card))';
+
+/**
+ * 行号槽格（sticky 固定左侧，逐行自带不透明底色）
+ *
+ * 行号槽底色必须按「行」铺而不是整列绝对定位块：横向滚动时绝对定位块
+ * 会随内容卷走，与 sticky 行号格错位（顶部/底部留白区的底色槽块会
+ * 出现位移）。每一行（含留白行）都是独立 flex 行，行号格 sticky 固定，
+ * 与 DiffView 的行号格结构保持一致。
+ */
+function GutterCell({ width, className = '', children }: {
+  width: number;
+  /** 附加样式类（对齐/文字色等；底色由组件统一提供） */
+  className?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`sticky left-0 z-10 shrink-0 select-none tabular-nums ${className}`}
+      style={{ width, backgroundColor: GUTTER_BG }}
+    >
+      {children}
+    </span>
+  );
+}
+
 /**
  * 代码视图：单一滚动容器（行号列 sticky left + 代码），
  * 纵向滚动行号同步翻动，横向滚动行号固定可见。
@@ -433,6 +468,8 @@ function splitHtmlLines(html: string): string[] {
  * 逐逻辑行渲染（行号格 + 内容格同行）：换行模式下内容格内部折行，行号
  * 始终与逻辑行首行对齐；不换行与换行共用同一行结构，只有内容格的
  * white-space 不同——两种模式的行号槽、内边距、字号、行高完全一致。
+ * 顶部/底部留白同样以 flex 行渲染（行号格 sticky 且带底色），横向滚动
+ * 时留白区的行号槽底色与行号格一同固定。
  * 字号/行高与全局 pre code.hljs 规则（13px / 1.7）严格一致。
  */
 export function CodeView({ content, path, truncated, truncatedLabel, wrap = false, autoFollow = false, showFade = true, autoHeight = false, startLine = 1 }: {
@@ -489,12 +526,8 @@ export function CodeView({ content, path, truncated, truncatedLabel, wrap = fals
     return <div className="h-full" />;
   }
 
-  // 行号槽宽度按最大行号位数自适应（千行文件 4 位、万行 5 位……）：
-  // 全列统一同一宽度（恒定不突变），数字右缘留 12px 呼吸
-  const gutterW = 24 + String(startLine + lines.length - 1).length * 9;
-  // 行号槽底色：内容文字色 7% 混入卡片底（中性色阶，不偏绿）；sticky 层
-  // 必须不透明，否则横向滚动时内容会从行号格下穿透
-  const gutterBg = 'color-mix(in srgb, var(--text-primary) 7%, var(--bg-card))';
+  // 行号槽宽度按最大行号位数自适应（千行文件 4 位、万行 5 位……）
+  const gutterW = gutterWidth(startLine + lines.length - 1);
 
   return (
     <div className={autoHeight ? "relative" : "relative h-full"}>
@@ -505,36 +538,35 @@ export function CodeView({ content, path, truncated, truncatedLabel, wrap = fals
             打开不同文件时内容右缘不左右跳动 */
         style={{ scrollbarGutter: 'stable' }}
       >
-        <div className={`relative min-h-full ${wrap ? 'w-full' : 'w-max min-w-full'} font-mono text-[13px] leading-[1.7]`}>
-          {/* 行号槽全长底色：内容高度内的整列都有底色（低于内容层；
-              横向滚动时随内容移出，sticky 行号格自带同色不透明底） */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 left-0 z-0"
-            style={{ width: gutterW, backgroundColor: gutterBg }}
-          />
-          <div className="relative z-[1] py-3">
-            {lines.map((_, i) => (
-              <div key={i} className="flex">
-                {/* 行号格：sticky 固定左侧；每个逻辑行一格，与首行对齐 */}
-                <span
-                  aria-hidden="true"
-                  className="sticky left-0 z-10 shrink-0 select-none text-right pr-3 text-content-disabled tabular-nums"
-                  style={{ width: gutterW, backgroundColor: gutterBg }}
-                >
-                  {startLine + i}
-                </span>
-                {/* 内容格：不换行 whitespace-pre / 换行 whitespace-pre-wrap；
-                    两者除折行行为外排版完全相同 */}
-                <span
-                  className={`block pl-3 pr-8 text-content-primary ${wrap ? 'flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]' : 'whitespace-pre'}`}
-                  dangerouslySetInnerHTML={{ __html: lineHtml[i] ?? '' }}
-                />
-              </div>
-            ))}
-            {truncated && (
-              <div className="text-xs text-content-disabled mt-2 font-sans pl-3">{truncatedLabel}</div>
-            )}
+        <div className={`${wrap ? 'w-full' : 'w-max'} min-w-full min-h-full font-mono text-[13px] leading-[1.7]`}>
+          {/* 顶部留白行：与代码行同构（flex 行 + sticky 行号格），横向滚动时
+              留白区的行号槽底色与行号格一起固定，不被内容卷走 */}
+          <div className="flex h-3" aria-hidden="true">
+            <GutterCell width={gutterW} />
+          </div>
+          {lines.map((_, i) => (
+            <div key={i} className="flex">
+              {/* 行号格：sticky 固定左侧；每个逻辑行一格，与首行对齐 */}
+              <GutterCell width={gutterW} className="text-right pr-3 text-content-disabled">
+                {startLine + i}
+              </GutterCell>
+              {/* 内容格：不换行 whitespace-pre / 换行 whitespace-pre-wrap；
+                  两者除折行行为外排版完全相同 */}
+              <span
+                className={`block pl-3 pr-8 text-content-primary ${wrap ? 'flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]' : 'whitespace-pre'}`}
+                dangerouslySetInnerHTML={{ __html: lineHtml[i] ?? '' }}
+              />
+            </div>
+          ))}
+          {truncated && (
+            <div className="flex pt-2">
+              <GutterCell width={gutterW} />
+              <span className="block min-w-0 pl-3 pr-8 text-xs text-content-disabled font-sans">{truncatedLabel}</span>
+            </div>
+          )}
+          {/* 底部留白行 */}
+          <div className="flex h-3" aria-hidden="true">
+            <GutterCell width={gutterW} />
           </div>
         </div>
       </div>
@@ -645,8 +677,8 @@ function diffLineStyles(type: DiffLine['type']): {
     };
   }
   return {
-    // diff 上下文行：中性色阶（内容文字色 7% 混入卡片底，不偏绿），不透明防滚动穿透
-    gutterStyle: { backgroundColor: 'color-mix(in srgb, var(--text-primary) 7%, var(--bg-card))' },
+    // diff 上下文行：中性色阶，不透明防滚动穿透
+    gutterStyle: { backgroundColor: GUTTER_BG },
     gutterTextCls: 'text-content-disabled',
     textCls: 'text-content-primary',
   };
@@ -685,7 +717,7 @@ export function DiffView({ content, emptyHint, truncated, truncatedLabel, wrap =
   const maxLineNo = hunks.reduce((m, h) => Math.max(
     m, ...h.lines.map((r) => Math.max(r.oldNo ?? 0, r.newNo)),
   ), 0);
-  const gutterW = 24 + String(maxLineNo).length * 9;
+  const gutterW = gutterWidth(maxLineNo);
   if (hunks.length === 0) {
     return <div className={`${autoHeight ? "py-6" : "h-full"} flex items-center justify-center text-sm text-content-secondary`}>{emptyHint}</div>;
   }

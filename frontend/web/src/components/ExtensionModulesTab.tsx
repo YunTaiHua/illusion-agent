@@ -15,8 +15,9 @@
  * @module ExtensionModulesTab
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { t, type UiLanguage } from '../i18n';
+import { useOptimisticToggle } from '../hooks/useOptimisticToggle';
 import ToggleSwitch from './ToggleSwitch';
 import { labelClass } from './settingsUi';
 import { AgentsTab, type AgentsSessionApi } from './AgentsTab';
@@ -148,27 +149,12 @@ function ModuleRow({
   /** 徽标右侧附加元信息（MCP 类型/传输、钩子匹配器等，等宽小字） */
   meta?: string;
 }) {
-  /** 乐观值：点击立即翻转，后端快照回推后以服务端状态为准 */
-  const [optimistic, setOptimistic] = useState<boolean | null>(null);
-  /** 防连点（短暂，不阻塞视觉反馈） */
-  const [pending, setPending] = useState(false);
-  // 仅当服务端值确认了乐观目标时才清除乐观值。若收到与目标不同的值
-  // （写入完成前采集的过期快照、其它客户端的并发改动），保持乐观显示，
-  // 避免"关→回弹开→再关"的闪烁；真正的失败由 10s 兜底回落
-  useEffect(() => {
-    setOptimistic((cur) => (cur !== null && enabled === cur ? null : cur));
-  }, [enabled]);
+  /** 乐观开关：点击即翻转，服务端快照确认后清除；推送丢失时 2s 兜底回落 */
+  const { checked, pending, handleToggle: optimisticToggle } = useOptimisticToggle(enabled, onToggle);
   const badge = scopeBadge(source);
   const handleToggle = (value: boolean) => {
     if (toggleDisabled) return;
-    setOptimistic(value);
-    setPending(true);
-    onToggle(value);
-    setTimeout(() => setPending(false), 300);
-    // 兜底：推送丢失时才回落到服务端值。超时不能太短——模块启停要等
-    // 写盘 + 钩子/提示词刷新完成后才推快照，2s 内到达不了会让开关
-    // 先回落成旧值、再被新快照改回来（视觉上"关→开→关"重复动画）
-    window.setTimeout(() => setOptimistic((cur) => (cur === value ? null : cur)), 10000);
+    optimisticToggle(value);
   };
   return (
     <div
@@ -197,7 +183,7 @@ function ModuleRow({
         {!hideToggle && (
           <div className={`shrink-0 ${description ? 'pt-0.5' : ''}`}>
             <ToggleSwitch
-              checked={optimistic ?? enabled}
+              checked={checked}
               onChange={handleToggle}
               disabled={pending || toggleDisabled}
               title={toggleTitle}
