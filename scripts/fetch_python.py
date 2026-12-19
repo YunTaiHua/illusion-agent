@@ -34,7 +34,7 @@ from pathlib import Path
 DESKTOP_ROOT = Path(__file__).resolve().parent.parent / "desktop"
 RESOURCES = DESKTOP_ROOT / "resources"
 
-DEFAULT_VERSION = "3.12.13"
+DEFAULT_VERSION = "3.12.16"
 
 # python-build-standalone 命名约定的平台三元组
 TRIPLE_MAP = {

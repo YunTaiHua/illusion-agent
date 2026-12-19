@@ -90,7 +90,7 @@ def _find_bundled_python() -> Path | None:
         base_dir / "bin" / "python3",
     ]
     python_exe = next((p for p in candidates if p.exists()), None)
-    # 兜底：rglob 搜索（兼容非标准顶层目录名，如 cpython-3.12.13+...）
+    # 兜底：rglob 搜索（兼容非标准顶层目录名，如 cpython-3.12.16+...）
     if python_exe is None:
         for name in ("python3", "python.exe"):
             for match in base_dir.rglob(name):
