@@ -67,6 +67,10 @@ class BrowserManager:
         # 页面事件合并：窗口内发生导航的 tab 集合 + 排水任务（见 _on_page_change）
         self._pending_page_tabs: set[str] = set()
         self._page_change_flush: asyncio.Task[None] | None = None
+        # 后台抓帧合并（schedule_capture）：进行中的 key、待补抓 key→最新 source、任务表
+        self._capture_inflight: set[str] = set()
+        self._capture_repeat: dict[str, str] = {}
+        self._capture_tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
     # 后端与生命周期
@@ -139,6 +143,15 @@ class BrowserManager:
                 清了会让用户浏览器会话凭空消失。托管模式无论 purge 与否都关
                 浏览器进程（无跨连接存活的宿主）。
         """
+        # 取消在途后台抓帧：避免关闭后仍向已释放后端取帧
+        tasks = list(self._capture_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._capture_tasks.clear()
+        self._capture_inflight.clear()
+        self._capture_repeat.clear()
         if purge and self._backend is not None:
             close_all = getattr(self._backend, "close_all", None)
             if close_all is not None:
@@ -221,11 +234,16 @@ class BrowserManager:
         if self._open and self._backend is backend and tab.id in tabs:
             await self.capture_frame(tab.id)
 
-    async def capture_frame(self, tab_id: str) -> None:
+    async def capture_frame(self, tab_id: str, *, source: str = "panel") -> None:
         """捕获一帧并缓存 + 推送（右栏可视化数据源）。
 
         pending tab（guest 未 attach）拍不到帧：跳过而非抛出——panel_open
         等路径对新建 tab 补拍，抛错会把"打开浏览器"整体变成失败。
+
+        Args:
+            source: 帧来源（"tool"=agent 工具操作产生；"panel"=面板/页面
+                事件等非 agent 捕获）。前端只对 "tool" 帧自动切换预览标签页，
+                避免加载完成后的面板补拍把用户从其他标签页抢回浏览器。
         """
         backend = self._require_backend()
         try:
@@ -245,6 +263,7 @@ class BrowserManager:
             "url": active.url if active else "",
             "title": active.title if active else "",
             "jpeg_base64": base64.b64encode(shot.data).decode("ascii"),
+            "source": source,
         }
         if not self._open or self._backend is not backend:
             # 捕获期间后端可能已被替换/关闭：过期帧不得覆盖新会话画面
@@ -267,10 +286,9 @@ class BrowserManager:
         """
         backend = await self.ensure_started()
         await self.notify_state()
-        state = await backend.get_state()
-        if state.tabs:
-            active = next((t for t in state.tabs if t.active), state.tabs[0])
-            await self.capture_frame(active.id)
+        # 抓帧由调用方（handle_web_browser_open → handle_web_browser_capture）
+        # 统一经 schedule_capture 调度：此处再拍会与面板 capture 请求并发且 key
+        # 不同（tab_id vs __active__）无法合并，桌面桥下就是双份截图
         return {"open": True, "mode": backend.mode}
 
     async def panel_close(self) -> dict[str, Any]:
@@ -288,7 +306,7 @@ class BrowserManager:
             except Exception:
                 logger.debug("[browser] closed-state push failed", exc_info=True)
 
-    async def panel_capture(self, tab_id: str | None = None) -> dict[str, Any]:
+    async def panel_capture(self, tab_id: str | None = None, *, source: str = "panel") -> dict[str, Any]:
         """面板打开/刷新时主动拉一帧。"""
         backend = self._require_backend()
         if tab_id is None:
@@ -297,8 +315,57 @@ class BrowserManager:
             tab_id = active.id if active else (state.tabs[0].id if state.tabs else None)
         if tab_id is None:
             raise BrowserCommandError("No browser tab available")
-        await self.capture_frame(tab_id)
+        await self.capture_frame(tab_id, source=source)
         return self.last_frame or {}
+
+    def schedule_capture(self, tab_id: str | None = None, *, source: str = "panel") -> None:
+        """后台抓帧（不阻塞调用方），同 key 请求合并。
+
+        桌面桥截图（HTTP → Electron capturePage）在页面加载慢/首帧未合成时
+        可阻塞数秒乃至超时；若在 WS 串行分发循环里同步等待，会拖住后续全部
+        请求（新 tab 状态迟到、用户切走标签页后仍被抢回）。这里改为后台任务：
+        同一 key 正在抓帧时不再并发排队，只记一次重跑标记，完成后补抓最新画面。
+
+        Args:
+            tab_id: 目标 tab（None = 当前激活 tab，每次补抓时重新解析）
+            source: 帧来源标记（"panel" / "tool"）
+        """
+        key = tab_id or "__active__"
+        if key in self._capture_inflight:
+            # 进行中再请求：只记一次补抓，并采用最新请求的 source 标记
+            self._capture_repeat[key] = source
+            return
+        self._capture_inflight.add(key)
+        task = asyncio.create_task(self._run_scheduled_capture(key, tab_id, source))
+        self._capture_tasks.add(task)
+        task.add_done_callback(self._capture_tasks.discard)
+
+    async def _run_scheduled_capture(self, key: str, tab_id: str | None, source: str) -> None:
+        """执行后台抓帧；期间有新请求则完成后按最新 source 补抓一次。"""
+        current_source = source
+        try:
+            while True:
+                try:
+                    target = tab_id
+                    if target is None:
+                        backend = self._require_backend()
+                        state = await backend.get_state()
+                        active = next((t for t in state.tabs if t.active), None)
+                        target = active.id if active else (state.tabs[0].id if state.tabs else None)
+                    if target is not None:
+                        await self.capture_frame(target, source=current_source)
+                except BrowserCommandError:
+                    break  # 浏览器未运行 / tab 已关闭：没有可抓的画面
+                except Exception:
+                    logger.debug("[browser] scheduled capture failed", exc_info=True)
+                    break
+                repeat_source = self._capture_repeat.pop(key, None)
+                if repeat_source is None:
+                    break
+                current_source = repeat_source
+        finally:
+            self._capture_inflight.discard(key)
+            self._capture_repeat.pop(key, None)
 
     # ------------------------------------------------------------------
     # Web 面板交互转发（web 版截图流上的点击/滚动/键盘）
@@ -340,7 +407,9 @@ class BrowserManager:
         else:
             raise BrowserCommandError(f"Unknown interaction: {kind}")
         if kind in ("click", "dblclick", "scroll"):
-            await self.capture_frame(tab_id)
+            # 后台补拍：交互回执不等待截图（web 模式下 CDP 截图在慢页上也会
+            # 拖住 WS 串行分发循环），抓帧完成后再推帧
+            self.schedule_capture(tab_id)
 
     # ------------------------------------------------------------------
     # 供工具层使用的便捷封装（带事件推送）

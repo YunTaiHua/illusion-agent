@@ -903,6 +903,83 @@ class TestBrowserPickAndTabsHandlers:
         assert state["tabs"][0]["url"] == "https://slow.example"
         assert state["error"] == "Navigation timed out"
 
+    @pytest.mark.parametrize("message", [
+        "Unknown tab: t1",
+        "Navigation failed: Target page, context or browser has been closed",
+        "Navigation failed: Page.goto: net::ERR_ABORTED; maybe frame was detached?",
+        "Navigation failed: tab was closed",
+        "Navigation failed: Target crashed",
+        "Navigation failed: Tab t1 guest is not attached (browser panel is closed)",
+    ])
+    async def test_navigation_failure_after_tab_closed_is_silent(self, tmp_path, message):
+        """导航期间用户关闭标签页/浏览器：关闭引发的异常静默处理，不弹 toast。"""
+        from illusion.browser.base import BrowserCommandError, PageState
+
+        manager = MagicMock()
+        manager.is_open = True
+        manager.panel_capture = AsyncMock(side_effect=BrowserCommandError("Unknown tab: t1"))
+        backend = MagicMock(mode="managed")
+        backend.navigate = AsyncMock(side_effect=BrowserCommandError(message))
+        backend.get_state = AsyncMock(return_value=PageState(tabs=[
+            TabInfo(id="t2", url="about:blank", active=True),
+        ]))
+        manager.ensure_started = AsyncMock(return_value=backend)
+        dispatcher = self._make_dispatcher(tmp_path, manager)
+        await dispatcher._background_navigate(manager, backend, "t1", "https://slow.example")
+        events = [call.args[0] for call in dispatcher._host._emit.call_args_list]
+        assert not [e for e in events if e.type == "error"]
+        state = next(event.browser for event in events if event.type == "browser_state")
+        assert "error" not in state
+
+    @pytest.mark.asyncio
+    async def test_aborted_navigation_without_close_marker_still_toasts(self, tmp_path):
+        """仅含 ERR_ABORTED（无 frame detached/closed 标记）可能是真实失败，仍提示。"""
+        from illusion.browser.base import BrowserCommandError, PageState
+
+        manager = MagicMock()
+        manager.is_open = True
+        manager.panel_capture = AsyncMock()
+        backend = MagicMock(mode="managed")
+        backend.navigate = AsyncMock(side_effect=BrowserCommandError(
+            "Navigation failed: Page.goto: net::ERR_ABORTED at https://goal.example"))
+        backend.get_state = AsyncMock(return_value=PageState(tabs=[
+            TabInfo(id="t1", url="https://goal.example", active=True),
+        ]))
+        manager.ensure_started = AsyncMock(return_value=backend)
+        dispatcher = self._make_dispatcher(tmp_path, manager)
+        await dispatcher._background_navigate(manager, backend, "t1", "https://goal.example")
+        events = [call.args[0] for call in dispatcher._host._emit.call_args_list]
+        assert any(event.type == "error" and "ERR_ABORTED" in event.message for event in events)
+
+    @pytest.mark.parametrize("message,expect_toast", [
+        ("New tab failed: Target page, context or browser has been closed", False),
+        ("New tab failed: Target crashed", False),
+        ("New tab failed: boom", True),
+    ])
+    @pytest.mark.parametrize("mode", ["desktop", "managed"])
+    async def test_tabs_new_browser_error_toast_policy(self, tmp_path, message, expect_toast, mode):
+        """tabs new 路径同样应用关闭类错误静默策略；真实错误仍弹 toast/写 state.error。"""
+        from illusion.browser.base import BrowserCommandError, PageState
+
+        manager = MagicMock()
+        manager.is_open = True
+        backend = MagicMock(mode=mode)
+        backend.new_tab = AsyncMock(side_effect=BrowserCommandError(message))
+        backend.get_state = AsyncMock(return_value=PageState(tabs=[]))
+        manager.ensure_started = AsyncMock(return_value=backend)
+        dispatcher = self._make_dispatcher(tmp_path, manager)
+        await dispatcher.handle(
+            FrontendRequest(type="web_browser_tabs", browser_action="new", url="https://x.example"))
+        events = [c.args[0] for c in dispatcher._host._emit.call_args_list]
+        errs = [e for e in events if e.type == "error"]
+        state = next(e.browser for e in events if e.type == "browser_state")
+        if expect_toast:
+            assert [e.message for e in errs] == [message]
+            assert state["error"] == message
+        else:
+            assert not errs
+            assert "error" not in state
+
     @pytest.mark.parametrize("request_type,action", [
         ("web_browser_reload", "reload"), ("web_browser_back", "go_back"),
         ("web_browser_forward", "go_forward"),
@@ -950,6 +1027,53 @@ class TestBrowserPickAndTabsHandlers:
         dispatcher._host._create_background_task.assert_not_called()
         evts = [c.args[0] for c in dispatcher._host._emit.call_args_list]
         assert any(e.type == "browser_state" for e in evts)
+
+    @pytest.mark.asyncio
+    async def test_capture_does_not_block_on_frame(self, tmp_path):
+        """真实 BrowserManager：抓帧阻塞期间请求立即返回，完成后任务自行收尾。"""
+        import asyncio
+        from types import SimpleNamespace
+
+        from illusion.browser.base import PageState, ScreenshotData
+        from illusion.browser.manager import BrowserManager
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def capture_panel_frame(tab_id):
+            started.set()
+            await release.wait()
+            return ScreenshotData(data=b"jpeg")
+
+        tab = TabInfo(id="t1", url="https://x.example", active=True)
+        backend = SimpleNamespace(
+            mode="managed",
+            get_state=AsyncMock(return_value=PageState(tabs=[tab])),
+            list_tabs=AsyncMock(return_value=[tab]),
+            capture_panel_frame=capture_panel_frame,
+            aclose=AsyncMock(),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        manager._open = True
+        dispatcher = self._make_dispatcher(tmp_path, manager)
+        await asyncio.wait_for(
+            dispatcher.handle(FrontendRequest(type="web_browser_capture", tab_id="t1")),
+            timeout=1,
+        )
+        await started.wait()
+        # 截图仍在阻塞中，但 WS 传输路径已返回且状态已推送
+        assert "t1" in manager._capture_inflight
+        evts = [c.args[0] for c in dispatcher._host._emit.call_args_list]
+        assert any(e.type == "browser_state" for e in evts)
+        release.set()
+        for _ in range(50):
+            if not manager._capture_tasks:
+                break
+            await asyncio.sleep(0.005)
+        assert not manager._capture_tasks
+        assert not manager._capture_inflight
+        await manager.aclose()
 
 
 def _install_web_test_plugin(root: Path, name: str = "notes", **manifest) -> None:

@@ -150,7 +150,17 @@ class PlaywrightBackend(BrowserBackend):
     async def start(self) -> None:
         async with self._lock:
             if self._browser is not None:
-                return
+                # 浏览器进程异常退出/断连（崩溃、被外部关闭）时清理后重建：
+                # 残留的已断开 browser/context 会让后续 new_page 恒定报
+                # "Target page, context or browser has been closed"
+                alive = False
+                try:
+                    alive = self._context is not None and bool(self._browser.is_connected())
+                except Exception:  # noqa: BLE001 — 探测失败按已断开处理
+                    alive = False
+                if alive:
+                    return
+                await self._teardown()
             from playwright.async_api import async_playwright
 
             from illusion.browser.executable import resolve_proxy
@@ -185,6 +195,24 @@ class PlaywrightBackend(BrowserBackend):
             # popup 收编挂在逐页 "popup" 事件上（new_tab 建页时注册）：
             # 不用 context.on("page")——它对 new_page() 创建的页面同样触发，
             # 与 new_tab 的注册存在竞态，会导致同一页面双重编号
+
+    async def _ensure_alive(self) -> None:
+        """惰性健康门：浏览器已启动但断连时触发 start() 重建。
+
+        读路径（get_state/list_tabs）与导航不经过 new_tab/get_active_tab：
+        浏览器崩溃/被外部关闭后若只在那两处恢复，这些入口会继续在已断开的
+        context/pages 上返回过期 tab 或抛 target-closed。从未启动
+        （_browser is None）时不在此拉起，保持只读探测语义。
+        """
+        if self._browser is None:
+            return
+        alive = False
+        try:
+            alive = self._context is not None and bool(self._browser.is_connected())
+        except Exception:  # noqa: BLE001 — 探测失败按已断开处理
+            alive = False
+        if not alive:
+            await self.start()
 
     async def _teardown(self) -> None:
         self._pages.clear()
@@ -290,6 +318,7 @@ class PlaywrightBackend(BrowserBackend):
         return info
 
     async def list_tabs(self) -> list[TabInfo]:
+        await self._ensure_alive()
         # 元数据读取期间页面可能被关闭/替换：取快照遍历，结果落地前再校验
         # 一次，避免把已失效 tab 混进列表（导航事件竞态窗口）
         tabs = []
@@ -303,7 +332,12 @@ class PlaywrightBackend(BrowserBackend):
 
     async def new_tab(self, url: str | None = None, wait_load: bool = True) -> TabInfo:
         await self.start()
-        page = await self._context.new_page()
+        try:
+            page = await self._context.new_page()
+        except Exception as exc:
+            # 裸 Playwright 异常（如浏览器被外部关闭）归一化为 BrowserCommandError，
+            # 由调用方按浏览器错误处理而不是冒泡成通用请求失败
+            raise BrowserCommandError(f"New tab failed: {exc}") from exc
         page.on("dialog", lambda d: asyncio.ensure_future(self._auto_dismiss(d)))
         # popup → 自动收编为受控 tab
         page.on("popup", lambda p: asyncio.ensure_future(self._adopt_page(p)))
@@ -380,6 +414,7 @@ class PlaywrightBackend(BrowserBackend):
             return ""
 
     async def navigate(self, tab_id: str, url: str) -> TabInfo:
+        await self._ensure_alive()
         page = self._page(tab_id)
         self._active_id = tab_id
         info = await self._navigate_page(page, url)
@@ -387,6 +422,7 @@ class PlaywrightBackend(BrowserBackend):
         return info
 
     async def reload(self, tab_id: str) -> TabInfo:
+        await self._ensure_alive()
         page = self._page(tab_id)
         try:
             await page.reload(wait_until="domcontentloaded", timeout=NAVIGATE_TIMEOUT_MS)
@@ -395,6 +431,7 @@ class PlaywrightBackend(BrowserBackend):
         return TabInfo(id=tab_id, url=page.url, title=await self._safe_title(page), active=True)
 
     async def go_back(self, tab_id: str) -> TabInfo:
+        await self._ensure_alive()
         page = self._page(tab_id)
         try:
             await page.go_back(wait_until="domcontentloaded", timeout=NAVIGATE_TIMEOUT_MS)
@@ -403,6 +440,7 @@ class PlaywrightBackend(BrowserBackend):
         return TabInfo(id=tab_id, url=page.url, title=await self._safe_title(page), active=True)
 
     async def go_forward(self, tab_id: str) -> TabInfo:
+        await self._ensure_alive()
         page = self._page(tab_id)
         try:
             await page.go_forward(wait_until="domcontentloaded", timeout=NAVIGATE_TIMEOUT_MS)

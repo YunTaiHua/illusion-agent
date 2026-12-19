@@ -107,7 +107,7 @@ export default function FileViewerModal({ lang, payload, loading, onClose, rootD
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="relative bg-surface-card border border-border-light rounded-2xl shadow-card w-full max-w-5xl h-[82vh] flex flex-col overflow-hidden modal-origin-center animate-scale-in"
+        className="file-viewer-card relative bg-surface-card border border-border-light rounded-2xl shadow-card w-full max-w-5xl h-[82vh] flex flex-col overflow-hidden modal-origin-center animate-scale-in"
       >
         {/* 头部：路径 + 关闭 */}
         <div className="px-5 py-3 border-b border-border-light flex items-center gap-3 shrink-0">

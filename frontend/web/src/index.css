@@ -115,6 +115,9 @@
 
   /* 行内代码背景：浅色下比聊天背景(#e9ecf2)更深一档，清晰可辨 */
   --inline-code-bg: #d5dce6;
+  /* 白底预览卡片（右栏预览 / 弹窗预览）行内代码背景：卡片底色比聊天区
+     浅得多，沿用 --inline-code-bg 会显脏，改用更浅一档 */
+  --inline-code-bg-soft: #eef1f5;
 }
 
 /* ========== 深色模式变量覆盖 ========== */
@@ -188,6 +191,7 @@
 
   /* 行内代码背景：深色下保留 hover 背景 */
   --inline-code-bg: var(--bg-hover);
+  --inline-code-bg-soft: var(--inline-code-bg);
 }
 
 * {
@@ -852,6 +856,11 @@ pre code.hljs,
 /* 文件预览卡：去线框，与其他卡片风格一致 */
 .panel-card.preview-card {
   border: none;
+}
+/* 右栏预览卡与弹窗预览为白底浅色卡片：行内代码改用浅一档底色，避免显脏 */
+.preview-card,
+.file-viewer-card {
+  --inline-code-bg: var(--inline-code-bg-soft);
 }
 
 /* 右栏 ↔ 折叠窄条切换：放大 / 缩小过渡（origin 靠右，贴合右侧停靠位置） */

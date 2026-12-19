@@ -1658,12 +1658,33 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
   const BROWSER_PLACEHOLDER_KEY = browserPreviewPlaceholderKey;
   // 「+ 输入网址」流程：新 tab 落地后自动激活它（显式用户动作，不算抢前台）
   const activateNewestBrowserTabRef = useRef(false);
+  // 新建并激活的基准键：发起请求时切到的标签页键。新 tab 落地时若用户已手动
+  // 切到其他标签页（activeKey 不再等于基准键），只后台挂载不抢焦点——
+  // 防止后端抓帧阻塞导致 tab 状态迟到时把用户从本地文件等标签页拽回浏览器
+  const activateNewestBaseKeyRef = useRef<string | null>(null);
+  // 打开浏览器后的首个状态作为已知基线：桌面宿主 tab 可跨连接/跨会话存活，
+  // 前端处于 open=false 时并不知道这些旧 tab；若把它们当"新建落地"会抢先
+  // 激活旧 tab 并消耗 activateNewest。首个 open 状态只记基线，之后的新 tab 才激活
+  const activateNewestBaselinePendingRef = useRef(false);
   // 在途关闭的浏览器 tab：本地已移除顶栏标签页、后端状态尚未回推的窗口内，
   // 对账跳过后端列表里的这些 id（否则会被"补回缺失标签页"重新添加）
   const closingBrowserTabsRef = useRef<Set<string>>(new Set());
   // + 新建基准快照：置位时刻已知的后端 tab id（对账只认集合之外的新 tab，
   // 防止 open 状态回推提前消费标记、焦点不迁移）
   const knownBrowserTabIdsRef = useRef<Set<string>>(new Set());
+  // 新建激活等待超时：tab 创建失败/请求异常时不让标记长期滞留，避免之后
+  // 无关的新 tab 落地被误当作本次新建而抢焦点
+  const activateNewestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearActivateNewest = useCallback((): void => {
+    activateNewestBrowserTabRef.current = false;
+    activateNewestBaseKeyRef.current = null;
+    activateNewestBaselinePendingRef.current = false;
+    knownBrowserTabIdsRef.current = new Set();
+    if (activateNewestTimerRef.current !== null) {
+      clearTimeout(activateNewestTimerRef.current);
+      activateNewestTimerRef.current = null;
+    }
+  }, []);
 
   /**
    * 顶栏标签页对账：后端 tab 列表 → 预览卡片顶栏的浏览器标签页。
@@ -1673,6 +1694,11 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
    */
   const syncBrowserPreviewTabs = useCallback((state: BrowserState | null): void => {
     const activeKey = activePreviewKeyRef.current;
+    if (activateNewestBrowserTabRef.current && activateNewestBaselinePendingRef.current && state?.open) {
+      // 首个 open 状态里的 tab 均为发起新建前就存在的旧 tab：记为已知基线
+      activateNewestBaselinePendingRef.current = false;
+      knownBrowserTabIdsRef.current = new Set(state.tabs.map((tb) => tb.id));
+    }
     const result = reconcileBrowserPreviewTabs({
       tabs: previewTabsRef.current,
       state,
@@ -1680,14 +1706,18 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       activateNewest: activateNewestBrowserTabRef.current,
       activeKey,
       knownBrowserTabIds: knownBrowserTabIdsRef.current,
+      activateNewestBaseKey: activateNewestBaseKeyRef.current,
       placeholderHeld: state?.open === true || browserStartingRef.current,
     });
     closingBrowserTabsRef.current = result.closingIds;
     activateNewestBrowserTabRef.current = result.activateNewest;
-    if (result.activateNewest === false) knownBrowserTabIdsRef.current = new Set();
+    if (result.activateNewest === false) clearActivateNewest();
     if (result.tabs !== previewTabsRef.current) applyPreviewTabs([...result.tabs]);
-    if (result.activateKey !== undefined) setActivePreviewKey(result.activateKey);
-  }, [applyPreviewTabs]);
+    if (result.activateKey !== undefined) {
+      activePreviewKeyRef.current = result.activateKey;
+      setActivePreviewKey(result.activateKey);
+    }
+  }, [applyPreviewTabs, clearActivateNewest]);
 
   /**
    * 在预览卡片中打开/激活内置浏览器 Tab。
@@ -1695,16 +1725,54 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
    * 顶栏标签页与后端 tab 一一对应（。后端浏览器未运行时随 web_browser_open 启动；
    * 激活目标按优先级：显式 tabId（区块行点击的是哪一行就显示哪一行）→ 当前
    * 后端激活 tab 对应者 → 最后一个浏览器标签页；activateNewestBrowserTab=true
-   * （+ 面板输入网址）时等新 tab 状态到达后激活最新一个。
+   * （+ 面板输入网址 / 点击外链）时保持当前内容可见，等新 tab 状态到达后
+   * 激活最新一个（用户中途切走则不抢焦点，只后台挂载）。
    */
   const openBrowserPreview = useCallback(
     (options?: { activateNewestBrowserTab?: boolean; tabId?: string }): void => {
-      if (options?.activateNewestBrowserTab) {
+      const wantsActivateNewest = options?.activateNewestBrowserTab === true;
+      if (wantsActivateNewest) {
         activateNewestBrowserTabRef.current = true;
-        knownBrowserTabIdsRef.current = new Set(
-          (browserStateRef.current?.tabs ?? []).map((tb) => tb.id),
-        );
+        activateNewestBaseKeyRef.current = null;
+        if (activateNewestTimerRef.current !== null) clearTimeout(activateNewestTimerRef.current);
+        activateNewestTimerRef.current = setTimeout(() => {
+          activateNewestTimerRef.current = null;
+          activateNewestBrowserTabRef.current = false;
+          activateNewestBaseKeyRef.current = null;
+          activateNewestBaselinePendingRef.current = false;
+          knownBrowserTabIdsRef.current = new Set();
+        }, 30000);
+        const currentState = browserStateRef.current;
+        if (currentState?.open === true) {
+          knownBrowserTabIdsRef.current = new Set(
+            (currentState.tabs ?? []).map((tb) => tb.id),
+          );
+          activateNewestBaselinePendingRef.current = false;
+        } else {
+          // 前端以为浏览器未打开：桌面宿主可能仍有旧 tab，首个 open 状态先记基线
+          knownBrowserTabIdsRef.current = new Set();
+          activateNewestBaselinePendingRef.current = true;
+        }
       }
+      /** 切换预览标签页并同步 ref（对账事件可能早于 React 提交） */
+      const showTabKey = (key: string): void => {
+        activePreviewKeyRef.current = key;
+        setActivePreviewKey(key);
+      };
+      /**
+       * 「新建并激活」：新 tab 落地前保持当前内容可见（不提前切到占位页/旧浏览器
+       * tab，避免占位页闪现后又消失），基准键记为当前停留的标签页；落地时若用户
+       * 已切走（activeKey 变了）则只后台挂载，不抢焦点。
+       */
+      const keepCurrentForNewTab = (fallbackKey: string): void => {
+        const currentKey = activePreviewKeyRef.current;
+        if (currentKey === null) {
+          showTabKey(fallbackKey);
+          activateNewestBaseKeyRef.current = fallbackKey;
+        } else {
+          activateNewestBaseKeyRef.current = currentKey;
+        }
+      };
       const browserTabs = previewTabsRef.current.filter((tb) => tb.kind === 'browser' && tb.browserTabId);
       if (browserTabs.length > 0) {
         // 已有浏览器标签页：显式 tabId 优先，其次当前后端激活 tab 对应者
@@ -1714,18 +1782,28 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
           : undefined)
           ?? browserTabs.find((tb) => tb.browserTabId === activeBrowserId)
           ?? browserTabs[browserTabs.length - 1]!;
-        setActivePreviewKey(target.key);
+        if (wantsActivateNewest) keepCurrentForNewTab(target.key);
+        else showTabKey(target.key);
         // 显式指定行：同时把后端激活 tab 切到该 tab（否则画面/工具栏仍是旧 tab）
         if (options?.tabId && options.tabId !== activeBrowserId) {
           sendRequest({ type: 'web_browser_tabs', browser_action: 'select', tab_id: options.tabId });
         }
       } else if (!previewTabsRef.current.some((tb) => tb.key === BROWSER_PLACEHOLDER_KEY)) {
-        // 零 tab：占位标签页承接引导层（新 tab 到达后自动接管激活）
-        applyPreviewTabs([...previewTabsRef.current, {
-          key: BROWSER_PLACEHOLDER_KEY, path: 'browser', kind: 'browser',
-          payload: null, loading: false, synthetic: true,
-        }]);
-        setActivePreviewKey(BROWSER_PLACEHOLDER_KEY);
+        if (wantsActivateNewest && activePreviewKeyRef.current !== null) {
+          // 当前有文件/摘要等内容可见：保留至新 tab 落地，不插占位页
+          keepCurrentForNewTab(BROWSER_PLACEHOLDER_KEY);
+        } else {
+          // 零 tab 且无可见内容：占位标签页承接引导层（新 tab 到达后自动接管激活）
+          applyPreviewTabs([...previewTabsRef.current, {
+            key: BROWSER_PLACEHOLDER_KEY, path: 'browser', kind: 'browser',
+            payload: null, loading: false, synthetic: true,
+          }]);
+          showTabKey(BROWSER_PLACEHOLDER_KEY);
+          if (wantsActivateNewest) activateNewestBaseKeyRef.current = BROWSER_PLACEHOLDER_KEY;
+        }
+      } else if (wantsActivateNewest) {
+        // 占位页已存在（如慢加载期间重复点击链接）：基准键=当前停留的标签页
+        keepCurrentForNewTab(BROWSER_PLACEHOLDER_KEY);
       }
       // 后端浏览器未运行时点亮启动指示（首个 open 状态到达或超时熄灭）
       if (browserStateRef.current?.open !== true) {
@@ -1843,14 +1921,13 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
       sendRequest({ type: 'web_browser_close' });
     }
     // 清空新建 tab 激活基准：本次关闭后的状态回推不得迁移焦点/补回标签页
-    activateNewestBrowserTabRef.current = false;
-    knownBrowserTabIdsRef.current = new Set();
+    clearActivateNewest();
     applyPreviewTabs([]);
     setTaskOutputs({});
     // 迟到响应由 "agentview-" 前缀分支静默丢弃，这里可直接清空在途记录
     agentViewRef.current.clear();
     setActivePreviewKey(null);
-  }, [applyPreviewTabs, sendRequest]);
+  }, [applyPreviewTabs, sendRequest, clearActivateNewest]);
 
   /**
    * 原地切换指定 tab 的视图类型（内容 ↔ diff）
@@ -1883,11 +1960,12 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
 
   /** 关闭全部标签页（切换会话/目录时由 App 触发，实现 tab 随会话隔离） */
   const closeFilePreview = useCallback((): void => {
+    clearActivateNewest();
     applyPreviewTabs([]);
     setTaskOutputs({});
     agentViewRef.current.clear();
     setActivePreviewKey(null);
-  }, [applyPreviewTabs]);
+  }, [applyPreviewTabs, clearActivateNewest]);
 
   /** 读取 Markdown 内嵌媒体（相对文档目录解析，不打开预览标签页） */
   const readMedia = useCallback((path: string, docDir?: string): Promise<{ mime: string; data: string } | null> => {
@@ -3131,11 +3209,11 @@ export function useWebSocketSession(url: string): WebSocketSessionState {
         // 预览叶子组件通过 useSyncExternalStore 订阅，按帧更新自己的 img。
         const frame = (evt.frame as BrowserFrame) ?? null;
         browserFrameStore.set(frame);
-        // 自动跟随：帧属于哪个后端 tab，就把预览卡片切到哪个标签页——
-        // agent 截图/操作的目标 tab 即用户应看到的内容（仅本地切换，
-        // 不回发 select，agent 的后端激活 tab 不被打扰）
+        // 自动跟随：仅 agent 工具操作产生的帧（source='tool'）才把预览卡片
+        // 切到对应浏览器标签页。面板补拍（加载完成回调、onNavigated 抓帧等）
+        // 不抢前台——否则用户切到本地文件后，慢页加载完会把标签页抢回浏览器
         const tabId = frame?.tab_id;
-        if (tabId) {
+        if (frame?.source === 'tool' && tabId) {
           const key = `browser|${tabId}`;
           const present = previewTabsRef.current.some((tb) => tb.key === key);
           if (present && activePreviewKeyRef.current !== key) {

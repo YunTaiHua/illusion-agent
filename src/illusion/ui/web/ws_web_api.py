@@ -251,6 +251,18 @@ def paginate_replay_page(
     return outline, page, first
 
 
+# 浏览器错误里由「标签页/浏览器被用户关闭或桌面面板已关」引起的一类：后台
+# 导航/抓帧与关闭操作并发（页面加载中关闭标签页/浏览器等）时会抛出，属于
+# 用户主动关闭的连带中断，不应作为错误 toast 打扰用户（关闭结果本身已由
+# browser_state 推送表达）。ERR_ABORTED 不单独匹配——被后续导航抢占的
+# ERR_ABORTED 可能是真实失败，只在带 frame detached 等关闭特征时才静默。
+_TAB_CLOSED_ERROR_RE = re.compile(
+    r"Unknown tab:|Target (?:page|browser|tab).*(?:closed|crashed)|Target crashed"
+    r"|(?:has been|was) closed|frame was detached|guest is not attached",
+    re.IGNORECASE,
+)
+
+
 class WebApiDispatcher:
     """Web 专属请求分发器。
 
@@ -268,6 +280,27 @@ class WebApiDispatcher:
             host: WebBackendHost 实例
         """
         self._host = host
+
+    @staticmethod
+    def _browser_error_message(exc: Exception) -> str | None:
+        """把浏览器异常转成 toast 文案；用户关闭引发的连带错误返回 None。"""
+        message = str(exc)
+        if _TAB_CLOSED_ERROR_RE.search(message):
+            return None
+        return message
+
+    async def _report_browser_error(self, exc: Exception) -> None:
+        """浏览器错误统一上报入口（关闭类连带错误静默）。"""
+        message = self._browser_error_message(exc)
+        if message is not None:
+            await self._emit(BackendEvent(type="error", message=message))
+
+    async def _schedule_browser_capture(self, manager: Any, tab_id: str | None) -> None:
+        """后台抓帧 + 轻量状态推送（URL 栏同步）；抓帧不阻塞分发循环。"""
+        if manager is None or not manager.is_open:
+            return
+        manager.schedule_capture(tab_id)
+        await self._push_browser_state(manager)
 
     async def handle(self, request: FrontendRequest) -> None:
         """分发 web_* 请求到对应的 handle_* 方法。
@@ -2306,7 +2339,7 @@ class WebApiDispatcher:
         try:
             await manager.panel_open()
         except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
+            await self._report_browser_error(exc)
             return
         await self._push_browser_state(manager)
         await self.handle_web_browser_capture(request)
@@ -2331,8 +2364,12 @@ class WebApiDispatcher:
             else:
                 await getattr(backend, action)(tab_id)
         except BrowserCommandError as exc:
-            error = str(exc)
-            await self._emit(BackendEvent(type="error", message=error))
+            # 导航期间用户关闭了标签页/浏览器：失败由关闭引起，静默丢弃——
+            # 不弹 error toast，也不把错误写进 browser_state
+            if manager.is_open:
+                error = self._browser_error_message(exc)
+                if error is not None:
+                    await self._emit(BackendEvent(type="error", message=error))
         await self._push_browser_state(manager, error=error)
         if manager.is_open:
             try:
@@ -2356,7 +2393,7 @@ class WebApiDispatcher:
             try:
                 await manager.panel_open()
             except BrowserCommandError as exc:
-                await self._emit(BackendEvent(type="error", message=str(exc)))
+                await self._report_browser_error(exc)
                 return
         backend = await manager.ensure_started()
         url = request.url or "about:blank"
@@ -2376,12 +2413,14 @@ class WebApiDispatcher:
                     try:
                         await backend.new_tab(url)
                     except BrowserCommandError as exc:
-                        await self._emit(BackendEvent(type="error", message=str(exc)))
-                        await self._push_browser_state(manager, error=str(exc))
+                        error = self._browser_error_message(exc)
+                        if error is not None:
+                            await self._emit(BackendEvent(type="error", message=error))
+                        await self._push_browser_state(manager, error=error)
                         return
                     await self._push_browser_state(manager)
                     tab = await backend.get_active_tab()
-                    await manager.panel_capture(tab.id)
+                    manager.schedule_capture(tab.id)
                     return
                 created = await backend.new_tab(None)
                 await self._push_browser_state(manager)
@@ -2499,20 +2538,17 @@ class WebApiDispatcher:
         try:
             await backend.open_devtools(tab_id)
         except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
+            await self._report_browser_error(exc)
 
     async def handle_web_browser_capture(self, request: FrontendRequest) -> None:
-        """面板打开/刷新时主动拉取一帧截图（同时推送状态，URL 栏同步）。"""
-        from illusion.browser.base import BrowserCommandError
+        """面板打开/刷新时主动拉取一帧截图（同时推送状态，URL 栏同步）。
+
+        抓帧走后台（schedule_capture）：桌面桥截图可能等待页面首帧/加载数秒，
+        在串行分发循环里同步等待会阻塞后续请求（新 tab 状态迟到、用户切到
+        其他标签页后又被抢回）。状态推送为轻量 getState，保持同步。
+        """
         manager = self._browser_manager(request)
-        if manager is None or not manager.is_open:
-            return
-        try:
-            await manager.panel_capture(request.tab_id)
-        except BrowserCommandError:
-            # 浏览器尚未打开/无 tab：静默（前端显示占位）
-            pass
-        await self._push_browser_state(manager)
+        await self._schedule_browser_capture(manager, request.tab_id)
 
     async def handle_web_browser_tabs(self, request: FrontendRequest) -> None:
         """面板 Tab 条操作（new/close/select）。
@@ -2535,7 +2571,7 @@ class WebApiDispatcher:
                 try:
                     await manager.panel_open()
                 except BrowserCommandError as exc:
-                    await self._emit(BackendEvent(type="error", message=str(exc)))
+                    await self._report_browser_error(exc)
                     return
             else:
                 return
@@ -2547,8 +2583,10 @@ class WebApiDispatcher:
                 try:
                     await backend.new_tab(request.url)
                 except BrowserCommandError as exc:
-                    await self._emit(BackendEvent(type="error", message=str(exc)))
-                    await self._push_browser_state(manager, error=str(exc))
+                    error = self._browser_error_message(exc)
+                    if error is not None:
+                        await self._emit(BackendEvent(type="error", message=error))
+                    await self._push_browser_state(manager, error=error)
                     return
                 await self._push_browser_state(manager)
                 await self.handle_web_browser_capture(request)
@@ -2556,15 +2594,17 @@ class WebApiDispatcher:
             try:
                 info = await backend.new_tab(None)
             except BrowserCommandError as exc:
-                await self._emit(BackendEvent(type="error", message=str(exc)))
-                await self._push_browser_state(manager, error=str(exc))
+                error = self._browser_error_message(exc)
+                if error is not None:
+                    await self._emit(BackendEvent(type="error", message=error))
+                await self._push_browser_state(manager, error=error)
                 return
             await self._push_browser_state(manager)
             if request.url:
                 self._host._create_background_task(
                     self._background_navigate(manager, backend, info.id, request.url))
             else:
-                await manager.panel_capture(info.id)
+                manager.schedule_capture(info.id)
             return
         try:
             if action == "close" and request.tab_id:
@@ -2572,10 +2612,11 @@ class WebApiDispatcher:
             elif action == "select" and request.tab_id:
                 await backend.select_tab(request.tab_id)
         except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
+            await self._report_browser_error(exc)
             return
-        await self._push_browser_state(manager)
-        await self.handle_web_browser_capture(request)
+        # close 后 request.tab_id 已失效（原 tab 不存在），select 后新 tab 即
+        # active：统一传 None 让后台抓帧解析当前激活 tab，避免抓已关闭 tab
+        await self._schedule_browser_capture(manager, None)
 
     async def handle_web_browser_resize(self, request: FrontendRequest) -> None:
         """面板视口调节。"""
@@ -2584,11 +2625,11 @@ class WebApiDispatcher:
         if manager is None or not manager.is_open:
             return
         backend = await manager.ensure_started()
-        tab = await backend.get_active_tab()
         try:
+            tab = await backend.get_active_tab()
             await backend.resize(tab.id, request.width or 1280, request.height or 720)
         except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
+            await self._report_browser_error(exc)
             return
         await self._push_browser_state(manager)
 
@@ -2610,7 +2651,7 @@ class WebApiDispatcher:
                 text=request.query or "",
             )
         except BrowserCommandError as exc:
-            await self._emit(BackendEvent(type="error", message=str(exc)))
+            await self._report_browser_error(exc)
 
     # === 插件启用/禁用开关（右栏插件列表 + 设置页插件 Tab）===
 

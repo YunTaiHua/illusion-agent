@@ -451,7 +451,10 @@ export default function App() {
     const newTab = ids.some((id) => !prev.ids.has(id));
     browserPhaseRef.current = { open: state.open === true, ids: new Set([...prev.ids, ...ids]) };
     const noBrowserTab = !session.previewTabs.some((tb) => tb.kind === 'browser');
-    if (state.open && !document.hidden && noBrowserTab && (reopened || newTab)) {
+    // 需至少已有 tab 才自动展开：用户点外链/输入网址会先推 open=true tabs=[]，
+    // 此后的新 tab 状态会由 openBrowserPreview 正常接管；空 tabs 阶段误触发
+    // 会补一个占位「浏览器」tab 并重发 web_browser_open（占位页闪没 + 干扰激活）
+    if (state.open && !document.hidden && noBrowserTab && ids.length > 0 && (reopened || newTab)) {
       setBrowserPaneOpen(true);
       openBrowserPaneLight();
     }

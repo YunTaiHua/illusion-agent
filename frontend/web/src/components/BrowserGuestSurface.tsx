@@ -140,6 +140,11 @@ export function BrowserGuestSurface({
     let disposed = false;
     bridge.browser.getTabs?.().then((existing) => {
       if (disposed || !existing?.length) return;
+      // 晚挂载恢复：现存 tab 的 URL 同样记入 createUrlsRef，保证 guest 首挂
+      // 直接加载目标页（缺 URL 时不再退化 about:blank）
+      for (const tb of existing) {
+        if (tb.url && tb.url !== 'about:blank') createUrlsRef.current.set(tb.id, tb.url);
+      }
       setGuestOrder((prev) => {
         const next = [...prev];
         for (const tb of existing) {
@@ -153,7 +158,9 @@ export function BrowserGuestSurface({
       if (cmd.kind === 'create') {
         if (cmd.url && cmd.url !== 'about:blank') createUrlsRef.current.set(cmd.tabId, cmd.url);
         else createUrlsRef.current.delete(cmd.tabId);
-        setGuestOrder((prev) => (prev.includes(cmd.tabId) ? prev : [...prev, cmd.tabId]));
+        // 始终返回新数组：若该 tab 已入队但此前因 URL 未就绪而暂缓挂载，
+        // 本次 create 带来的 URL 需要触发一次重渲染让挂载 effect 重新执行
+        setGuestOrder((prev) => (prev.includes(cmd.tabId) ? [...prev] : [...prev, cmd.tabId]));
       } else if (cmd.kind === 'close') {
         createUrlsRef.current.delete(cmd.tabId);
         setGuestOrder((prev) => prev.filter((id) => id !== cmd.tabId));
@@ -309,8 +316,12 @@ export function BrowserGuestSurface({
     for (const tabId of guestOrder) {
       if (liveRef.current.has(tabId)) continue;
       const backend = tabsRef.current.find((tb) => tb.id === tabId);
-      const initial = createUrlsRef.current.get(tabId)
-        ?? backend?.url ?? 'about:blank';
+      // URL 来源：create 指令 / getTabs 恢复 / browserState tab 列表。
+      // 三者均未知该 tab 的 URL 时先不挂载，等 browserState（tabs 依赖）或
+      // create 指令补齐后再挂——此前直接回退 about:blank，会在首挂与状态
+      // 推送的竞态里把本应加载目标页的 tab 永久挂成空白 about:blank。
+      const initial = createUrlsRef.current.get(tabId) ?? backend?.url;
+      if (!initial) continue;
       mountGuest(tabId, initial);
     }
     for (const [tabId, live] of [...liveRef.current]) {
@@ -325,7 +336,7 @@ export function BrowserGuestSurface({
       window.illusionDesktop?.browser?.guestClosed?.(tabId);
     }
     applyActive();
-  }, [guestOrder, mountGuest, applyActive]);
+  }, [guestOrder, tabs, mountGuest, applyActive]);
 
   // 组件卸载 = guest 全部销毁（弹窗查看/会话切换）——逐个回报，注册表清零
   useEffect(() => () => {
@@ -351,8 +362,8 @@ export function BrowserGuestSurface({
         live.wrapper.remove();
         liveRef.current.delete(tabId);
         const url = createUrlsRef.current.get(tabId)
-          ?? tabsRef.current.find((tb) => tb.id === tabId)?.url
-          ?? 'about:blank';
+          ?? tabsRef.current.find((tb) => tb.id === tabId)?.url;
+        if (!url) continue; // URL 仍未知：不重建为 about:blank，等状态补齐后自然挂载
         mountGuest(tabId, url);
         const fresh = liveRef.current.get(tabId);
         if (fresh) fresh.remounts = live.remounts + 1;

@@ -38,6 +38,9 @@ export interface ReconcileInput {
   /** 标记置位时刻已知的后端 tab id（+ 新建基准：只有出现集合之外的
    *  tab 才算新 tab 落地；undefined = 视全部已知） */
   knownBrowserTabIds?: ReadonlySet<string>;
+  /** 发起「新建并激活」时切到的基准标签页键：只有当前激活键仍等于它
+   *  （用户没手动切走）才激活落地的新 tab；迟到事件仅后台挂载，不抢焦点 */
+  activateNewestBaseKey?: string | null;
   /** 占位标签页（零 tab 引导层）是否可保留：浏览器 open 或启动中。
    *  浏览器已关闭（open=false 且不在启动中）时占位页必须让位——
    *  否则关掉浏览器后卡片仍停留为"清空网址"的引导层，看起来关不掉 */
@@ -63,7 +66,7 @@ export interface ReconcileResult {
  * - 后端已关闭 → 移除标签页
  * - 在途关闭的 id 不补回
  * - 零 tab 占位页在新 tab 到达后由真实标签页接管（并激活真实标签页）
- * - activateNewest（+ 面板显式新建）→ 激活最新浏览器标签页
+ * - activateNewest（+ 面板显式新建）→ 用户未切走时激活最新浏览器标签页
  * - 正在查看的浏览器 tab 被关闭 → 顺延最后一个浏览器标签页
  *
  * @param input - 当前标签页、后端状态与激活上下文
@@ -133,16 +136,25 @@ export function reconcileBrowserPreviewTabs(input: ReconcileInput): ReconcileRes
       const newest = browserNext.find((tb) => tb.browserTabId === newestId) ?? null;
       if (newest) {
         nextActivateNewest = false;
-        activateKey = newest.key;
+        // 仅在用户未切走时激活：请求发出到新 tab 落地之间用户可能已切到
+        // 其他标签页（如本地文件），此时新 tab 只后台挂载，不抢当前焦点。
+        const baseKey = input.activateNewestBaseKey;
+        if (!baseKey || activeKey === baseKey) activateKey = newest.key;
       }
     }
     // 未落地：标记保留，激活占位页（引导层）等待新 tab 接管。
     // 占位页承担"正在启动"的可视状态，绝不能清空激活键——激活键为空会让预览列
     // 判定为"无激活 tab"而整列离屏，表现为面板展开后瞬间塌陷；且激活键一旦为空，
     // 真实 tab 到达时既不匹配占位键也没有 dropped 标记，面板将永久停留在离屏态。
-    activateKey = activateKey === undefined
-      ? (next.some((tb) => tb.key === BROWSER_PLACEHOLDER_KEY) ? BROWSER_PLACEHOLDER_KEY : undefined)
-      : activateKey;
+    // 但仅在用户无有效激活项、或本就停在占位页时才回落到占位页：
+    // 用户已手动切到本地文件等其他标签页时不得把焦点拉回占位页。
+    if (activateKey === undefined) {
+      const hasPlaceholder = next.some((tb) => tb.key === BROWSER_PLACEHOLDER_KEY);
+      const activeStillThere = activeKey !== null && next.some((tb) => tb.key === activeKey);
+      if (hasPlaceholder && (!activeStillThere || activeKey === BROWSER_PLACEHOLDER_KEY)) {
+        activateKey = BROWSER_PLACEHOLDER_KEY;
+      }
+    }
   } else if (activeKey === BROWSER_PLACEHOLDER_KEY) {
     // 占位页已被让位（浏览器关闭）时回落到最后一个真实标签页
     activateKey = browserNext[0]?.key ?? next[next.length - 1]?.key ?? null;

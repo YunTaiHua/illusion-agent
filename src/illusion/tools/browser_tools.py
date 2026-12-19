@@ -210,14 +210,14 @@ class BrowserNavigateTool(BaseTool[BrowserNavigateInput]):
                 try:
                     await manager.notify_state()
                     current = await backend.get_active_tab()
-                    await manager.panel_capture(current.id)
+                    await manager.panel_capture(current.id, source="tool")
                 except Exception:
                     logger.debug("[browser] post-navigation sync failed", exc_info=True)
                 raise
             # 成功路径契约：info.id 即本次导航的目标 tab，补拍它而非激活 tab
             #（未来若支持后台 tab 导航，激活 tab 可能是别的页面）。
             await manager.notify_state()
-            await manager.panel_capture(info.id)
+            await manager.panel_capture(info.id, source="tool")
             return ToolResult(output=f"Navigated: {_tab_line(info)}")
         except BrowserCommandError as exc:
             return _error(exc)
@@ -302,6 +302,9 @@ class BrowserScreenshotTool(BaseTool[BrowserScreenshotInput]):
                 "url": tab.url,
                 "title": tab.title,
                 "jpeg_base64": base64.b64encode(shot.data).decode("ascii"),
+                # 帧来源标记：与 capture_frame 对齐，前端仅对 source='tool'
+                # 的帧自动跟随（agent 截图/操作目标即用户应看到的内容）
+                "source": "tool",
             }
             if manager.on_frame is not None:
                 try:
@@ -360,7 +363,7 @@ class BrowserClickTool(BaseTool[BrowserClickInput]):
             tab = await backend.get_active_tab()
             await backend.click(tab.id, ref=arguments.ref, x=arguments.x, y=arguments.y,
                                 double=arguments.double)
-            await manager.panel_capture(tab.id)
+            await manager.panel_capture(tab.id, source="tool")
             target = f"ref {arguments.ref}" if arguments.ref else f"({arguments.x}, {arguments.y})"
             return ToolResult(output=f"Clicked {target} on {tab.url}")
         except BrowserCommandError as exc:
@@ -401,7 +404,7 @@ class BrowserTypeTool(BaseTool[BrowserTypeInput]):
             tab = await backend.get_active_tab()
             note = await backend.type_text(tab.id, arguments.text, ref=arguments.ref,
                                            submit=arguments.submit)
-            await manager.panel_capture(tab.id)
+            await manager.panel_capture(tab.id, source="tool")
             summary = note or f"typed {len(arguments.text)} chars"
             return ToolResult(output=f"{summary}" +
                               ("; pressed Enter" if arguments.submit else ""))
@@ -437,7 +440,7 @@ class BrowserPressKeyTool(BaseTool[BrowserPressKeyInput]):
             backend = await manager.ensure_started()
             tab = await backend.get_active_tab()
             await backend.press_key(tab.id, arguments.key)
-            await manager.panel_capture(tab.id)
+            await manager.panel_capture(tab.id, source="tool")
             return ToolResult(output=f"Pressed {arguments.key}")
         except BrowserCommandError as exc:
             return _error(exc)
@@ -489,7 +492,7 @@ class BrowserScrollTool(BaseTool[BrowserScrollInput]):
                 )
             dx, dy = deltas[arguments.direction]
             note = await backend.scroll(tab.id, x, y, dx, dy)
-            await manager.panel_capture(tab.id)
+            await manager.panel_capture(tab.id, source="tool")
             return ToolResult(output=note or f"Scrolled {arguments.direction} by {arguments.amount}px")
         except BrowserCommandError as exc:
             return _error(exc)
@@ -580,12 +583,12 @@ class BrowserTabsTool(BaseTool[BrowserTabsInput]):
                     try:
                         await manager.notify_state()
                         current = await backend.get_active_tab()
-                        await manager.panel_capture(current.id)
+                        await manager.panel_capture(current.id, source="tool")
                     except Exception:
                         logger.debug("[browser] post-navigation sync failed", exc_info=True)
                     raise
                 await manager.notify_state()
-                await manager.panel_capture(info.id)
+                await manager.panel_capture(info.id, source="tool")
                 return ToolResult(output=f"Opened new tab: {_tab_line(info)}")
             if action == "close":
                 if not arguments.tab_id:
@@ -598,7 +601,7 @@ class BrowserTabsTool(BaseTool[BrowserTabsInput]):
                     return ToolResult(output="select requires tab_id", is_error=True)
                 info = await backend.select_tab(arguments.tab_id)
                 await manager.notify_state()
-                await manager.panel_capture(info.id)
+                await manager.panel_capture(info.id, source="tool")
                 return ToolResult(output=f"Selected tab: {_tab_line(info)}")
             return ToolResult(output=f"Unknown action: {arguments.action} (use list/new/close/select)",
                               is_error=True)

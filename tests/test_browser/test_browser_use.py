@@ -492,7 +492,7 @@ class TestScrollGuard:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
 
-        from illusion.browser.playwright_backend import PlaywrightBackend, SCROLL_OBSERVER_SCRIPT
+        from illusion.browser.playwright_backend import SCROLL_OBSERVER_SCRIPT, PlaywrightBackend
 
         probe = SimpleNamespace(
             evaluate=AsyncMock(side_effect=[
@@ -532,8 +532,9 @@ class TestScrollGuard:
         probe.dispose.assert_awaited_once()
 
     async def test_panel_wheel_does_not_use_tool_guard(self) -> None:
+        import asyncio
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
         from illusion.browser.base import PageState
 
@@ -543,11 +544,14 @@ class TestScrollGuard:
         )
         manager = BrowserManager()
         manager._backend = backend
-        manager.capture_frame = AsyncMock()
+        manager.schedule_capture = MagicMock()
         await manager.interact("scroll", 20, 30, dy=100)
         backend.wheel.assert_awaited_once_with("t1", 20, 30, 0.0, 100)
         backend.scroll.assert_not_awaited()
-        manager.capture_frame.assert_awaited_once_with("t1")
+        manager.schedule_capture.assert_called_once_with("t1")
+        # 后台抓帧已调度；清理任务避免遗留 pending
+        await asyncio.sleep(0)
+        await manager.aclose()
 
     async def test_panel_wheel_keeps_real_browser_errors(self) -> None:
         from types import SimpleNamespace
@@ -736,7 +740,7 @@ class TestNavigationRecovery:
         )
         assert result.is_error and result.output == "Navigation timed out"
         manager.notify_state.assert_awaited_once()
-        manager.panel_capture.assert_awaited_once_with("t1")
+        manager.panel_capture.assert_awaited_once_with("t1", source="tool")
 
     async def test_tabs_new_timeout_synchronizes_state_and_frame(self, tmp_path):
         from types import SimpleNamespace
@@ -760,7 +764,7 @@ class TestNavigationRecovery:
         assert result.is_error and result.output == "Navigation timed out"
         backend.new_tab.assert_awaited_once_with("https://slow.example", wait_load=True)
         manager.notify_state.assert_awaited_once()
-        manager.panel_capture.assert_awaited_once_with("t1")
+        manager.panel_capture.assert_awaited_once_with("t1", source="tool")
 
     async def test_late_page_event_restores_state_and_frame(self):
         import asyncio
@@ -835,12 +839,91 @@ class TestNavigationRecovery:
         manager.on_state_change.assert_awaited_once()
         manager.capture_frame.assert_awaited_once_with("t1")
 
+    async def test_frame_source_defaults_panel_and_tool_marks_tool(self):
+        """帧来源标记：面板/页面事件补拍为 panel，agent 工具操作为 tool。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.base import ScreenshotData
+
+        tab = TabInfo("t1", url="https://example.com", active=True)
+        backend = SimpleNamespace(
+            capture_panel_frame=AsyncMock(return_value=ScreenshotData(data=b"jpeg")),
+            list_tabs=AsyncMock(return_value=[tab]),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        manager._open = True
+        frames = []
+
+        async def on_frame(frame):
+            frames.append(frame)
+
+        manager.on_frame = on_frame
+        await manager.capture_frame("t1")
+        await manager.panel_capture("t1", source="tool")
+        assert [f["source"] for f in frames] == ["panel", "tool"]
+        assert [f["tab_id"] for f in frames] == ["t1", "t1"]
+
+    async def test_schedule_capture_coalesces_requests_per_tab(self):
+        """进行中同 tab 的重复抓帧请求合并为完成后补抓一次。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.base import ScreenshotData
+
+        calls = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def capture_panel_frame(tab_id):
+            calls.append(tab_id)
+            started.set()
+            await release.wait()
+            return ScreenshotData(data=b"jpeg")
+
+        backend = SimpleNamespace(
+            capture_panel_frame=capture_panel_frame,
+            list_tabs=AsyncMock(return_value=[TabInfo("t1", url="https://example.com", active=True)]),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        manager._open = True
+        manager.schedule_capture("t1")
+        await started.wait()
+        manager.schedule_capture("t1")  # 重复请求不叠加
+        manager.schedule_capture("t1", source="tool")  # 最新请求的 source 生效
+        release.set()
+        for _ in range(50):
+            if not manager._capture_tasks:
+                break
+            await asyncio.sleep(0.005)
+        assert calls == ["t1", "t1"]
+        # 合并后的补抓采用最新请求的 source 标记
+        assert manager.last_frame is not None and manager.last_frame["source"] == "tool"
+        assert not manager._capture_inflight
+        assert not manager._capture_repeat
+
+    async def test_schedule_capture_silent_when_browser_closed(self):
+        """浏览器未运行时不抛错（后台任务静默结束）。"""
+        import asyncio
+
+        manager = BrowserManager()
+        manager.schedule_capture("t1")
+        for _ in range(50):
+            if not manager._capture_tasks:
+                break
+            await asyncio.sleep(0.005)
+        assert not manager._capture_tasks
+        assert not manager._capture_inflight
+
     @pytest.mark.parametrize("action", ["navigate", "reload", "go_back", "go_forward"])
     async def test_navigation_uses_same_dom_ready_budget(self, action):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
 
-        from illusion.browser.playwright_backend import PlaywrightBackend, NAVIGATE_TIMEOUT_MS
+        from illusion.browser.playwright_backend import NAVIGATE_TIMEOUT_MS, PlaywrightBackend
 
         page = SimpleNamespace(url="https://slow.example", title=AsyncMock(return_value="Slow"))
         method = "goto" if action == "navigate" else action
@@ -998,3 +1081,158 @@ class TestPlanModeBlocksBrowserInteractions:
         for name in ("browser_snapshot", "browser_screenshot", "browser_wait"):
             decision = checker.evaluate(name, is_read_only=True)
             assert decision.allowed, f"{name} should remain allowed in plan mode"
+
+
+class TestPlaywrightRecoveryAndToolFrames:
+    async def test_read_paths_rebuild_disconnected_browser(self):
+        """浏览器断连后读路径（list_tabs/get_state）也会触发 start() 重建。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        backend = PlaywrightBackend()
+        backend._browser = SimpleNamespace(is_connected=lambda: False, close=AsyncMock())
+        backend._context = SimpleNamespace(close=AsyncMock())
+        backend._pages["t1"] = SimpleNamespace()
+        start = AsyncMock()
+        start.side_effect = lambda: backend._pages.clear()
+        backend.start = start
+
+        assert await backend.list_tabs() == []
+        start.assert_awaited_once()
+
+        start.reset_mock()
+        state = await backend.get_state()
+        assert state.tabs == []
+        start.assert_awaited_once()
+
+    async def test_connected_browser_skips_rebuild(self):
+        """浏览器仍连接时不重建（避免无谓启动）。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        backend = PlaywrightBackend()
+        backend._browser = SimpleNamespace(is_connected=lambda: True)
+        backend._context = SimpleNamespace()
+        backend.start = AsyncMock()
+        assert await backend.list_tabs() == []
+        backend.start.assert_not_awaited()
+
+    async def test_navigation_paths_check_liveness(self):
+        """navigate/reload/go_back/go_forward 入口同样执行惰性健康检查。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        page = SimpleNamespace(
+            url="https://example.com",
+            title=AsyncMock(return_value="T"),
+            goto=AsyncMock(), reload=AsyncMock(), go_back=AsyncMock(), go_forward=AsyncMock(),
+        )
+        backend = PlaywrightBackend()
+        backend._browser = SimpleNamespace(is_connected=lambda: True)
+        backend._context = SimpleNamespace()
+        backend._pages["t1"] = page
+        backend.start = AsyncMock()
+        await backend.navigate("t1", "https://other.example")
+        await backend.reload("t1")
+        await backend.go_back("t1")
+        await backend.go_forward("t1")
+        backend.start.assert_not_awaited()
+
+    async def test_new_tab_wraps_playwright_error(self):
+        """new_page 的裸 Playwright 异常归一化为 BrowserCommandError。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        backend = PlaywrightBackend()
+        backend.start = AsyncMock()
+        backend._context = SimpleNamespace(
+            new_page=AsyncMock(side_effect=RuntimeError("Target page, context or browser has been closed")),
+        )
+        with pytest.raises(BrowserCommandError, match="New tab failed: Target page"):
+            await backend.new_tab(None)
+
+    async def test_start_rebuilds_disconnected_browser(self, monkeypatch):
+        """start() 检测断连浏览器：teardown 旧对象并重建新上下文。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import playwright.async_api as pw_api
+
+        import illusion.browser.playwright_backend as pb_mod
+        from illusion.browser import executable as exe
+        from illusion.browser.playwright_backend import PlaywrightBackend
+
+        old_browser = SimpleNamespace(is_connected=lambda: False, close=AsyncMock())
+        old_context = SimpleNamespace(close=AsyncMock())
+        old_pw = SimpleNamespace(stop=AsyncMock())
+
+        new_context = SimpleNamespace(new_page=AsyncMock(), close=AsyncMock())
+        new_browser = SimpleNamespace(
+            is_connected=lambda: True,
+            new_context=AsyncMock(return_value=new_context),
+            close=AsyncMock(),
+        )
+        new_pw = SimpleNamespace(
+            chromium=SimpleNamespace(launch=AsyncMock(return_value=new_browser)),
+            stop=AsyncMock(),
+        )
+
+        class FakePlaywright:
+            async def start(self):
+                return new_pw
+
+        monkeypatch.setattr(pw_api, "async_playwright", lambda: FakePlaywright())
+        monkeypatch.setattr(pb_mod, "resolve_launch_kwargs", AsyncMock(return_value={}))
+        monkeypatch.setattr(exe, "resolve_proxy", lambda setting: None)
+
+        backend = PlaywrightBackend()
+        backend._browser = old_browser
+        backend._context = old_context
+        backend._pw = old_pw
+        backend._pages["t1"] = object()
+        await backend.start()
+        old_context.close.assert_awaited_once()
+        old_browser.close.assert_awaited_once()
+        old_pw.stop.assert_awaited_once()
+        assert backend._browser is new_browser
+        assert backend._context is new_context
+        assert backend._pages == {}
+
+    async def test_browser_screenshot_frame_marks_tool_source(self, tmp_path):
+        """browser_screenshot 推送的帧必须带 source='tool'（前端据此自动跟随）。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from illusion.browser.base import ScreenshotData
+        from illusion.tools.base import ToolExecutionContext
+        from illusion.tools.browser_tools import BrowserScreenshotInput, BrowserScreenshotTool
+
+        tab = TabInfo("t1", url="https://example.com", title="Example", active=True)
+        backend = SimpleNamespace(
+            get_active_tab=AsyncMock(return_value=tab),
+            screenshot=AsyncMock(return_value=ScreenshotData(data=b"jpeg", mime="image/jpeg", width=10, height=10)),
+        )
+        manager = BrowserManager()
+        manager._backend = backend
+        frames = []
+
+        async def on_frame(frame):
+            frames.append(frame)
+
+        manager.on_frame = on_frame
+        result = await BrowserScreenshotTool().execute(
+            BrowserScreenshotInput(),
+            ToolExecutionContext(cwd=tmp_path, metadata={"browser_manager": manager}),
+        )
+        assert not result.is_error
+        assert len(frames) == 1
+        assert frames[0]["source"] == "tool"
+        assert frames[0]["tab_id"] == "t1"
